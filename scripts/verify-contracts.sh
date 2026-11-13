@@ -10,6 +10,10 @@ test -f crates/chain-owner-sdk/Cargo.toml
 test -f services/centralized-chain/Cargo.toml
 test -f configs/chain-owner-sdk.toml.example
 test -f configs/centralized-chain.toml.example
+test -f docs/ChainOwnerSdk-Interface-Contract.md
+test -f docs/CentralizedChain-Service-Contract.md
+test -f docs/Wire-Compatibility.md
+test -f docs/openapi.yaml
 
 if [[ -f ../chain-sdk/src/lib.rs ]]; then
   if grep -q 'fn register_participant' ../chain-sdk/src/lib.rs; then
@@ -23,4 +27,4 @@ if grep -RIn --include='*.rs' 'PRIVATE KEY' crates services >/dev/null 2>&1; the
   exit 1
 fi
 
-echo "[OK] M0 contracts"
+echo "[OK] M0/M1 contracts"

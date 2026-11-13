@@ -684,6 +684,7 @@ dependencies = [
  "async-trait",
  "chain-sdk",
  "did-sdk",
+ "hex",
  "keyvault-core",
  "serde",
  "serde_json",

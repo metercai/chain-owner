@@ -6,9 +6,10 @@
 //!
 //! # Status
 //!
-//! M0 skeleton. The public contract (`ChainOwnerSdk`), Mock/Centralized/Chain
-//! backends and the embedded governance engine are implemented in M1–M5 per
-//! `docs/00-initialization-plan-v1.md`.
+//! M1 freezes the shared domain: canonical JSON, governance proofs, pure
+//! governance rules and the did-sdk delegation authorization integration.
+//! Mock/Centralized/Chain backends and the embedded engine are implemented in
+//! M2–M5 per `docs/00-initialization-plan-v1.md`.
 //!
 //! # Boundaries
 //!
@@ -19,6 +20,20 @@
 
 /// Crate version from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub mod canonical;
+pub mod error;
+pub mod governance;
+pub mod proof;
+pub mod types;
+
+pub use error::ChainOwnerError;
+pub use types::{
+    AnchorRecord, AnchorType, BusinessType, ChainRole, DelegatedAnchorRequest,
+    ForceUpdateControllerDidRequest, GovernanceProof, OwnerIdentity, ParticipantRecord,
+    ProofPurpose, RegisterParticipantRequest, RegistrationChallenge, RegistrationFields,
+    UpdateOperatorRequest,
+};
 
 // Re-export the exact dependency surface so downstream crates can use a single
 // `chain-owner-sdk` dependency without guessing versions.

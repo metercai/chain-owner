@@ -1,0 +1,489 @@
+openapi: 3.1.0
+info:
+  title: Centralized Simulation Chain Service
+  version: 0.1.0
+  description: |
+    Centralized mode backend for ChainSdk / ChainOwnerSdk / DidSdk.
+    M1 contract skeleton; full schemas are frozen with M4/M5 implementation.
+servers:
+  - url: http://127.0.0.1:8080
+tags:
+  - name: health
+  - name: anchors
+  - name: participants
+  - name: dids
+  - name: governance
+  - name: admin
+paths:
+  /health:
+    get:
+      tags: [health]
+      summary: Health and current state summary
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [healthy, mode, detail, block_number]
+                properties:
+                  healthy: { type: boolean }
+                  mode: { type: string, const: centralized }
+                  detail: { type: string }
+                  block_number: { type: integer, format: int64 }
+                  version: { type: string }
+                  next_participant_id: { type: integer, format: int32 }
+                  audit_head: { type: string }
+                  state_hash: { type: string }
+  /anchors/{anchor_id}:
+    get:
+      tags: [anchors]
+      summary: Get one anchor
+      parameters:
+        - $ref: "#/components/parameters/AnchorId"
+      responses:
+        "200":
+          description: Anchor
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AnchorRecord" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /anchors:
+    get:
+      tags: [anchors]
+      summary: List anchors
+      parameters:
+        - name: anchor_type
+          in: query
+          schema: { type: string }
+        - name: type
+          in: query
+          schema: { type: string }
+        - name: submitter_id
+          in: query
+          schema: { type: integer, format: int32 }
+        - name: issuer_did
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Anchors
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/AnchorRecord" }
+    post:
+      tags: [anchors]
+      summary: Create a self-submitted anchor
+      parameters:
+        - $ref: "#/components/parameters/SignatureHeaders"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [anchor_type, payload_hash, valid_until]
+              properties:
+                anchor_type: {}
+                payload_hash: { type: string }
+                valid_until: { type: integer, format: int64 }
+                issuer_did: { type: string }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  anchor_id: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /anchors/{anchor_id}/revoke:
+    post:
+      tags: [anchors]
+      summary: Revoke an anchor
+      parameters:
+        - $ref: "#/components/parameters/AnchorId"
+        - $ref: "#/components/parameters/SignatureHeaders"
+      responses:
+        "200": { description: Revoked }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /anchors/{anchor_id}/renew:
+    post:
+      tags: [anchors]
+      summary: Renew an anchor
+      parameters:
+        - $ref: "#/components/parameters/AnchorId"
+        - $ref: "#/components/parameters/SignatureHeaders"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                valid_until: { type: integer, format: int64 }
+                new_valid_until: { type: integer, format: int64 }
+      responses:
+        "200": { description: Renewed }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /participants:
+    get:
+      tags: [participants]
+      summary: List participants
+      responses:
+        "200":
+          description: Participants
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/ParticipantRecord" }
+    post:
+      tags: [participants]
+      summary: Register a participant (root only)
+      parameters:
+        - $ref: "#/components/parameters/SignatureHeaders"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [controller_did, operator, chain_role, business_types, authorized_domains, did_signature]
+              properties:
+                controller_did: { type: string }
+                operator: { type: string }
+                chain_role: { type: string, enum: [Verifier, Issuer, ChainOwner] }
+                business_types:
+                  type: array
+                  items: { type: string }
+                authorized_domains:
+                  type: array
+                  items: { type: string }
+                did_signature: { type: string, description: hex-encoded GovernanceProof }
+      responses:
+        "201":
+          description: Registered
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  participant_id: { type: integer, format: int32 }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /participants/{participant_id}:
+    get:
+      tags: [participants]
+      summary: Get participant by id
+      parameters:
+        - $ref: "#/components/parameters/ParticipantId"
+      responses:
+        "200":
+          description: Participant
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ParticipantRecord" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /participants/by-did/{did}:
+    get:
+      tags: [participants]
+      summary: Get participant by controller DID
+      parameters:
+        - name: did
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Participant
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ParticipantRecord" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /participants/by-operator/{operator}:
+    get:
+      tags: [participants]
+      summary: Get participant by operator
+      parameters:
+        - name: operator
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Participant
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ParticipantRecord" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /participants/next-id:
+    get:
+      tags: [participants]
+      summary: Next participant id for registration challenges
+      responses:
+        "200":
+          description: Next id
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  participant_id: { type: integer, format: int32 }
+  /participants/{participant_id}/deactivate:
+    post:
+      tags: [participants]
+      summary: Deactivate participant (root only)
+      parameters:
+        - $ref: "#/components/parameters/ParticipantId"
+        - $ref: "#/components/parameters/SignatureHeaders"
+      responses:
+        "200": { description: Deactivated }
+  /participants/{participant_id}/domains:
+    post:
+      tags: [participants]
+      summary: Update authorized domains
+      parameters:
+        - $ref: "#/components/parameters/ParticipantId"
+        - $ref: "#/components/parameters/SignatureHeaders"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                domains:
+                  type: array
+                  items: { type: string }
+      responses:
+        "200": { description: Updated }
+  /participants/{participant_id}/controller-did:
+    post:
+      tags: [participants]
+      summary: Update controller DID (self or root)
+      parameters:
+        - $ref: "#/components/parameters/ParticipantId"
+        - $ref: "#/components/parameters/SignatureHeaders"
+      responses:
+        "200": { description: Updated }
+  /participants/{participant_id}/operator:
+    post:
+      tags: [participants]
+      summary: Rotate operator (root only)
+      parameters:
+        - $ref: "#/components/parameters/ParticipantId"
+        - $ref: "#/components/parameters/SignatureHeaders"
+      responses:
+        "200": { description: Updated }
+  /participants/{participant_id}/force-controller-did:
+    post:
+      tags: [participants]
+      summary: Force controller DID rotation (root only)
+      parameters:
+        - $ref: "#/components/parameters/ParticipantId"
+        - $ref: "#/components/parameters/SignatureHeaders"
+      responses:
+        "200": { description: Updated }
+  /anchor-types:
+    post:
+      tags: [governance]
+      summary: Register an anchor type (root only)
+      parameters:
+        - $ref: "#/components/parameters/SignatureHeaders"
+      responses:
+        "200": { description: Registered }
+  /business-types:
+    post:
+      tags: [governance]
+      summary: Register a business type (root only)
+      parameters:
+        - $ref: "#/components/parameters/SignatureHeaders"
+      responses:
+        "200": { description: Registered }
+  /delegated-anchors:
+    post:
+      tags: [governance]
+      summary: Submit a delegated anchor (root only)
+      parameters:
+        - $ref: "#/components/parameters/SignatureHeaders"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [issuer_did, subject_did, vc_type, vc_hash, authorization_signature, valid_until]
+              properties:
+                issuer_did: { type: string }
+                subject_did: { type: string }
+                vc_type: { type: string }
+                vc_hash: { type: string }
+                authorization_signature: { type: string, description: hex-encoded DelegationAuthorization }
+                valid_until: { type: integer, format: int64 }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  anchor_id: { type: string }
+  /dids/{did}:
+    get:
+      tags: [dids]
+      summary: Resolve DID record
+      parameters:
+        - name: did
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: DID record
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DidRecord" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /audit-log:
+    get:
+      tags: [admin]
+      summary: Query audit log
+      parameters:
+        - name: from
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: to
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: after_id
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: limit
+          in: query
+          schema: { type: integer, maximum: 1000 }
+      responses:
+        "200": { description: Audit entries }
+  /audit-log/head:
+    get:
+      tags: [admin]
+      summary: Audit hash-chain head
+      responses:
+        "200": { description: Head }
+  /snapshot:
+    post:
+      tags: [admin]
+      summary: Export state snapshot (admin token)
+      security:
+        - adminToken: []
+      responses:
+        "200": { description: Snapshot }
+  /restore:
+    post:
+      tags: [admin]
+      summary: Restore state snapshot (admin token)
+      security:
+        - adminToken: []
+      responses:
+        "200": { description: Restored }
+  /metrics:
+    get:
+      tags: [admin]
+      summary: Prometheus metrics
+      responses:
+        "200":
+          description: Metrics
+          content:
+            text/plain:
+              schema: { type: string }
+components:
+  securitySchemes:
+    adminToken:
+      type: http
+      scheme: bearer
+  parameters:
+    AnchorId:
+      name: anchor_id
+      in: path
+      required: true
+      schema: { type: string }
+    ParticipantId:
+      name: participant_id
+      in: path
+      required: true
+      schema: { type: integer, format: int32 }
+    SignatureHeaders:
+      name: x-chain-signer
+      in: header
+      required: true
+      schema: { type: string }
+  responses:
+    Unauthorized:
+      description: Unauthorized
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: Forbidden
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Not found
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: State conflict
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    AnchorRecord:
+      type: object
+      required: [anchor_id, anchor_type, submitter_id, issuer_did, payload_hash, revoked, created_at, valid_until]
+      properties:
+        anchor_id: { type: string }
+        anchor_type: {}
+        submitter_id: { type: integer, format: int32 }
+        issuer_did: { type: string }
+        delegated_by_did: { type: [string, "null"] }
+        payload_hash: { type: string }
+        revoked: { type: boolean }
+        created_at: { type: integer, format: int64 }
+        valid_until: { type: integer, format: int64 }
+    ParticipantRecord:
+      type: object
+      required: [participant_id, controller_did, operator, chain_role, business_types, authorized_domains, active]
+      properties:
+        participant_id: { type: integer, format: int32 }
+        controller_did: { type: string }
+        operator: { type: string }
+        chain_role: { type: string, enum: [Verifier, Issuer, ChainOwner] }
+        business_types:
+          type: array
+          items: { type: string }
+        authorized_domains:
+          type: array
+          items: { type: string }
+        active: { type: boolean }
+    DidRecord:
+      type: object
+      required: [did, method]
+      properties:
+        did: { type: string }
+        method: { type: string, enum: [key, peer, web] }
+        doc_hash: { type: [string, "null"] }
+        owner: { type: [string, "null"] }
+        block_number: { type: [integer, "null"], format: int64 }
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        request_id: { type: string }
+        details: {}

@@ -17,13 +17,13 @@ centralized-chain-service
 
 ## 当前状态
 
-**M0 工程基线已完成**：workspace、两个 crate 骨架、CI、配置样例与本地脚本已建立；
-`/health` 可启动；业务实现从 M1 开始。
+**M0 / M1 已完成**：workspace、两个 crate、CI、配置样例、M1 契约与共享域（proof / governance / frozen vectors）
+已建立；`/health` 可启动；下一步 M2（Mock 治理 + 密钥）。
 
 - 初始化计划：[`docs/00-initialization-plan-v1.md`](docs/00-initialization-plan-v1.md)
-- 接口契约（M1 冻结）：`docs/ChainOwnerSdk-Interface-Contract.md`、`docs/CentralizedChain-Service-Contract.md`
+- 接口契约（M1 冻结）：[`docs/ChainOwnerSdk-Interface-Contract.md`](docs/ChainOwnerSdk-Interface-Contract.md)、[`docs/CentralizedChain-Service-Contract.md`](docs/CentralizedChain-Service-Contract.md)
 - 依赖修订意见书：[`docs/10-chain-sdk-revision-request-v1.md`](docs/10-chain-sdk-revision-request-v1.md)、[`docs/11-did-sdk-revision-request-v1.md`](docs/11-did-sdk-revision-request-v1.md)
-- 验收记录：`docs/Acceptance-v0.1.md`（M1 起逐步填写）
+- 验收记录：[`docs/Acceptance-v0.1.md`](docs/Acceptance-v0.1.md)
 
 ## 快速开始
 
