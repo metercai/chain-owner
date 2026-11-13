@@ -1,0 +1,66 @@
+# chain-owner
+
+`chain-owner` 是 DID+VC 身份信任链的**链主侧**仓库，包含两个子项目：
+
+| 子项目 | 路径 | 说明 |
+|---|---|---|
+| `chain-owner-sdk` | `crates/chain-owner-sdk` | 链主专用 SDK：治理接口 + 委托锚定 + 链主两类密钥；内嵌 `chain-sdk`（后者内嵌 `did-sdk` / `keyvault-core`） |
+| `centralized-chain-service` | `services/centralized-chain` | 中心化模拟链独立 HTTP 服务，二进制 `centralized-state-service`；与 `chain-sdk` 的 `Centralized` 线协议兼容 |
+
+```text
+centralized-chain-service
+  └── chain-owner-sdk（内嵌治理引擎）
+        └── chain-sdk v0.1.1
+              ├── did-sdk v0.2.1
+              └── keyvault-core v0.2.1
+```
+
+## 当前状态
+
+**M0 工程基线已完成**：workspace、两个 crate 骨架、CI、配置样例与本地脚本已建立；
+`/health` 可启动；业务实现从 M1 开始。
+
+- 初始化计划：[`docs/00-initialization-plan-v1.md`](docs/00-initialization-plan-v1.md)
+- 接口契约（M1 冻结）：`docs/ChainOwnerSdk-Interface-Contract.md`、`docs/CentralizedChain-Service-Contract.md`
+- 依赖修订意见书：[`docs/10-chain-sdk-revision-request-v1.md`](docs/10-chain-sdk-revision-request-v1.md)、[`docs/11-did-sdk-revision-request-v1.md`](docs/11-did-sdk-revision-request-v1.md)
+- 验收记录：`docs/Acceptance-v0.1.md`（M1 起逐步填写）
+
+## 快速开始
+
+```bash
+# 1) 安装/复用 Rust 1.88（仓库内工具链，避免写 ~/.rustup）
+./scripts/bootstrap-rust.sh
+
+# 2) 本地开发：把 git 依赖 patch 到同级仓（可选；默认用已发布 tag）
+./scripts/use-local-deps.sh
+
+# 3) 构建与检查
+cargo fmt --all -- --check
+cargo check --locked --workspace --all-targets
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
+
+# 4) 启动中心化服务（M0 仅 /health）
+cargo run --locked -p centralized-chain-service --bin centralized-state-service
+curl http://127.0.0.1:8080/health
+```
+
+配置样例：
+
+```bash
+cp configs/centralized-chain.toml.example configs/centralized-chain.toml
+cp configs/chain-owner-sdk.toml.example configs/chain-owner-sdk.toml
+```
+
+> 密钥、密码、数据库与本地配置文件均被 `.gitignore` 排除，禁止提交。
+
+## 边界
+
+- 本仓**不**实现链上 pallet / extrinsic；`Chain` 模式在 v0.1 仅做连接、健康检查与角色门禁；
+- 本仓**不**把治理接口下沉到 `chain-sdk`，也不把 VC 存储放进 `chain-sdk`；
+- 中心化服务是独立进程，SDK 通过单一 HTTP 端点访问；服务内嵌治理引擎不走 HTTP 回环；
+- 所有服务端参与方（含链主）使用 `did:web` + `operator`，治理权限由 `chain_role` / `root_controller` 决定，`business_types` 不参与鉴权。
+
+## 许可
+
+Apache-2.0，见 [`LICENSE`](LICENSE)。

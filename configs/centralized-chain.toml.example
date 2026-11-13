@@ -1,0 +1,39 @@
+# centralized-state-service configuration (M0 draft; full schema frozen in M4).
+#
+# Secrets/tokens are read from the environment, never from this file.
+
+[service]
+listen = "127.0.0.1:8080"
+root_controller = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+admin_token_env = "CENTRALIZED_ADMIN_TOKEN"
+max_body_bytes = 65536
+
+[storage]
+backend = "sqlite"
+url = "sqlite://./data/centralized.db?mode=rwc"
+busy_timeout_ms = 5000
+
+[audit]
+enabled = true
+hash_chain = true
+log_failures = true
+max_query_limit = 1000
+
+[events]
+buffer = 1024
+
+[snapshot]
+include_audit = true
+path = "./data/snapshots"
+
+[genesis]
+root_controller = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+mode = "if-empty"
+
+[[genesis.participants]]
+participant_id = 0
+controller_did = "did:web:identity.example.com:chain-owner"
+operator = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+chain_role = "ChainOwner"
+business_types = ["ChainOwner"]
+authorized_domains = []

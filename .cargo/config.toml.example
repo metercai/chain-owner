@@ -1,0 +1,18 @@
+# Copy to .cargo/config.toml for local development (gitignored).
+# CI and released builds use the tags in the workspace manifest.
+
+[patch."https://github.com/metercai/chain-sdk"]
+chain-sdk = { path = "../chain-sdk" }
+
+[patch."https://github.com/metercai/did-sdk"]
+did-sdk = { path = "../did-sdk" }
+keyvault-core = { path = "../did-sdk/keyvault-core" }
+
+[source.crates-io]
+replace-with = "tuna-sparse"
+
+[source.tuna-sparse]
+registry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"
+
+[net]
+git-fetch-with-cli = true

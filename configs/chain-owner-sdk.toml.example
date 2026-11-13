@@ -1,0 +1,41 @@
+# chain-owner-sdk configuration (M0 draft; full schema frozen in M1).
+#
+# Secrets are never stored here: use CHAIN_OWNER_KEYSTORE_PASSWORD or a password
+# file (both are gitignored).
+
+[chain_owner_sdk]
+mode = "centralized"          # mock / centralized / chain
+
+[chain_owner_sdk.owner]
+participant_id = 0
+controller_did = "did:web:identity.example.com:chain-owner"
+operator = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+
+[chain_owner_sdk.key_vault]
+scheme = "file-keystore"
+path = "./chain-owner-keys"
+password_env = "CHAIN_OWNER_KEYSTORE_PASSWORD"
+password_file = "./chain-owner-keys/password"
+allow_auto_generate_password = false
+
+[chain_owner_sdk.key_vault.keys]
+# Generate with `cargo run --example mini_cli -- init-keys` (M2).
+operator = "chain-account/<SS58>"
+participant_did = "participant-did/did_key_<...>"
+
+[chain_owner_sdk.chain_sdk]
+cache_ttl_secs = 300
+
+[chain_owner_sdk.chain_sdk.did]
+vc_storage_path = "./chain-owner-vc-store"
+
+[chain_owner_sdk.centralized]
+endpoint = "http://127.0.0.1:8080"
+
+[chain_owner_sdk.chain]
+endpoint = "wss://rpc.identity-chain.com:9944"
+require_finalized_node = true
+
+[chain_owner_sdk.policy]
+allow_all_issuers = true
+# allowed_vc_types = ["EmailBindingVC", "IDCardVC"]

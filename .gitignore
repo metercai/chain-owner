@@ -1,0 +1,29 @@
+# Build output
+/target/
+/dist/
+**/*.rs.bk
+
+# Local toolchain and dependency caches (sandbox / offline development)
+/.rustup/
+/.cargo-home/
+/.cargo/config.toml
+/.dsh-tmp/
+
+# Local configuration and keys (never commit)
+.env
+*.log
+chain-owner-keys/
+participant-keys/
+participant-vc-store/
+data/
+*.password
+*.vc_password
+*.db
+*.db-shm
+*.db-wal
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

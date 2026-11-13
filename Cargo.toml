@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["crates/chain-owner-sdk", "services/centralized-chain"]
+default-members = ["crates/chain-owner-sdk", "services/centralized-chain"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/metercai/chain-owner"
+
+[workspace.dependencies]
+# Released dependencies. Cargo.lock records the exact commit behind each tag.
+# chain-sdk v0.1.1 -> b8e9bc5a21275c6f8b7b7e228ac11a1feb304366
+# did-sdk  v0.2.1 -> 6f8afb64dfd9e69206531313d16cdd7364916c0b
+chain-sdk = { git = "https://github.com/metercai/chain-sdk", tag = "v0.1.1" }
+did-sdk = { git = "https://github.com/metercai/did-sdk", tag = "v0.2.1" }
+keyvault-core = { git = "https://github.com/metercai/did-sdk", tag = "v0.2.1", package = "keyvault-core" }
+
+async-trait = "0.1.91"
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"

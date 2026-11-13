@@ -1,0 +1,33 @@
+[package]
+name = "centralized-chain-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Centralized simulation chain service for ChainSdk / ChainOwnerSdk (Centralized mode)"
+repository.workspace = true
+readme = "README.md"
+
+[lib]
+name = "centralized_chain_service"
+path = "src/lib.rs"
+
+[[bin]]
+name = "centralized-state-service"
+path = "src/main.rs"
+
+[dependencies]
+chain-owner-sdk = { path = "../../crates/chain-owner-sdk", default-features = false, features = ["embedded"] }
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

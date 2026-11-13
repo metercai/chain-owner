@@ -1,0 +1,31 @@
+[package]
+name = "chain-owner-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ChainOwnerSdk: chain-owner governance and delegated anchoring on top of chain-sdk"
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+chain-sdk.workspace = true
+did-sdk.workspace = true
+keyvault-core.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[features]
+default = ["mock", "centralized"]
+mock = []
+centralized = []
+chain = []
+embedded = []
+test-utils = []
+
+[lints]
+workspace = true

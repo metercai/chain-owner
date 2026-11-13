@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# M0 contract guards. The full guard set is added as contracts are frozen in M1.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+test -f Cargo.toml
+test -f crates/chain-owner-sdk/Cargo.toml
+test -f services/centralized-chain/Cargo.toml
+test -f configs/chain-owner-sdk.toml.example
+test -f configs/centralized-chain.toml.example
+
+if [[ -f ../chain-sdk/src/lib.rs ]]; then
+  if grep -q 'fn register_participant' ../chain-sdk/src/lib.rs; then
+    echo "chain-sdk must not expose governance methods" >&2
+    exit 1
+  fi
+fi
+
+if grep -RIn --include='*.rs' 'PRIVATE KEY' crates services >/dev/null 2>&1; then
+  echo "private key material must not appear in sources" >&2
+  exit 1
+fi
+
+echo "[OK] M0 contracts"
