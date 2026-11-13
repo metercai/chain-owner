@@ -37,3 +37,7 @@ operator = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
 chain_role = "ChainOwner"
 business_types = ["ChainOwner"]
 authorized_domains = []
+
+[policy]
+allow_all_issuers = true
+allowed_vc_types = []

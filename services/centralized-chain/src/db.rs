@@ -1,0 +1,265 @@
+//! SQLite persistence: one canonical state document plus the audit hash chain.
+//!
+//! v0.1 keeps the state as a JSON document in SQLite (single-writer POC). The
+//! in-memory [`State`](crate::state::State) remains the request-path source of
+//! truth; every write persists state + audit in one transaction.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+
+use crate::audit::{AuditEntry, AuditResult};
+use crate::error::ApiError;
+use crate::state::State;
+
+/// SQLite-backed store.
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+impl Db {
+    /// Open and migrate the SQLite database.
+    pub fn open(url: &str) -> Result<Self, ApiError> {
+        let path = sqlite_path(url);
+        if path != ":memory:"
+            && let Some(parent) = Path::new(&path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                ApiError::config(format!("create database dir {}: {error}", parent.display()))
+            })?;
+        }
+        let conn = Connection::open(&path)
+            .map_err(|error| ApiError::config(format!("open {path}: {error}")))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|error| ApiError::config(format!("busy_timeout: {error}")))?;
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        migrate(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, ApiError> {
+        self.conn
+            .lock()
+            .map_err(|_| ApiError::internal("database lock poisoned"))
+    }
+
+    /// Load the persisted state, if any.
+    pub fn load_state(&self) -> Result<Option<(State, String)>, ApiError> {
+        let conn = self.lock()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT json, state_hash FROM state WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((json, hash)) => {
+                let state: State = serde_json::from_str(&json)?;
+                Ok(Some((state, hash)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Current audit head, or the genesis hash.
+    pub fn audit_head(&self) -> Result<String, ApiError> {
+        let conn = self.lock()?;
+        let head: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'audit_head'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(head.unwrap_or_else(|| crate::audit::GENESIS_PREV_HASH.to_string()))
+    }
+
+    /// Next audit id.
+    pub fn next_audit_id(&self) -> Result<i64, ApiError> {
+        let conn = self.lock()?;
+        let id: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM audit", [], |row| {
+            row.get(0)
+        })?;
+        Ok(id)
+    }
+
+    /// Persist state and optionally append one audit entry in a transaction.
+    pub fn save(
+        &self,
+        state: &State,
+        state_hash: &str,
+        audit: Option<&AuditEntry>,
+    ) -> Result<(), ApiError> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction()?;
+        let json = serde_json::to_string(state)?;
+        transaction.execute(
+            "INSERT INTO state (id, json, state_hash, updated_at) VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET json = excluded.json, state_hash = excluded.state_hash,
+             updated_at = excluded.updated_at",
+            params![json, state_hash, now_unix() as i64],
+        )?;
+        if let Some(entry) = audit {
+            transaction.execute(
+                "INSERT INTO audit
+                 (id, timestamp, operation, operator, operator_did, params, result,
+                  state_hash_before, state_hash_after, prev_hash, hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    entry.id,
+                    entry.timestamp as i64,
+                    entry.operation,
+                    entry.operator,
+                    entry.operator_did,
+                    serde_json::to_string(&entry.params)?,
+                    serde_json::to_string(&entry.result)?,
+                    entry.state_hash_before,
+                    entry.state_hash_after,
+                    entry.prev_hash,
+                    entry.hash
+                ],
+            )?;
+            transaction.execute(
+                "INSERT INTO meta (key, value) VALUES ('audit_head', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![entry.hash],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Persist state without an audit entry (restore bootstrap).
+    pub fn save_state_only(&self, state: &State, state_hash: &str) -> Result<(), ApiError> {
+        self.save(state, state_hash, None)
+    }
+
+    /// Query audit entries.
+    pub fn list_audit(
+        &self,
+        from: Option<u64>,
+        to: Option<u64>,
+        after_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, ApiError> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, timestamp, operation, operator, operator_did, params, result,
+                    state_hash_before, state_hash_after, prev_hash, hash
+             FROM audit
+             WHERE (?1 IS NULL OR timestamp >= ?1)
+               AND (?2 IS NULL OR timestamp <= ?2)
+               AND (?3 IS NULL OR id > ?3)
+             ORDER BY id ASC LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![
+                from.map(|value| value as i64),
+                to.map(|value| value as i64),
+                after_id,
+                limit as i64
+            ],
+            |row| {
+                let params: String = row.get(5)?;
+                let result: String = row.get(6)?;
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    params,
+                    result,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, String>(9)?,
+                    row.get::<_, String>(10)?,
+                ))
+            },
+        )?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (
+                id,
+                timestamp,
+                operation,
+                operator,
+                operator_did,
+                params,
+                result,
+                state_hash_before,
+                state_hash_after,
+                prev_hash,
+                hash,
+            ) = row?;
+            let params: Value = serde_json::from_str(&params)?;
+            let result: AuditResult = serde_json::from_str(&result)?;
+            entries.push(AuditEntry {
+                id,
+                timestamp: timestamp as u64,
+                operation,
+                operator,
+                operator_did,
+                params,
+                result,
+                state_hash_before,
+                state_hash_after,
+                prev_hash,
+                hash,
+            });
+        }
+        Ok(entries)
+    }
+}
+
+fn migrate(conn: &Connection) -> Result<(), ApiError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS state (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            json TEXT NOT NULL,
+            state_hash TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS audit (
+            id INTEGER PRIMARY KEY,
+            timestamp INTEGER NOT NULL,
+            operation TEXT NOT NULL,
+            operator TEXT NOT NULL,
+            operator_did TEXT NOT NULL,
+            params TEXT NOT NULL,
+            result TEXT NOT NULL,
+            state_hash_before TEXT NOT NULL,
+            state_hash_after TEXT NOT NULL,
+            prev_hash TEXT NOT NULL,
+            hash TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+         );",
+    )
+    .map_err(|error| ApiError::config(format!("migrate: {error}")))
+}
+
+fn sqlite_path(url: &str) -> String {
+    let trimmed = url.strip_prefix("sqlite://").unwrap_or(url);
+    let trimmed = trimmed.split('?').next().unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        ":memory:".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+}

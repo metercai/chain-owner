@@ -6,7 +6,7 @@
 | 日期 | 2026-11-13 |
 | 目标仓库 | `/Users/metercai/Desktop/chains/chain-owner`（当前为空目录） |
 | 首个版本 | v0.1.0 |
-| 文档状态 | **复验通过 + M0/M1 已完成（2026-11-13）；依据 chain-sdk v0.1.1 / did-sdk v0.2.1 更新；下一步 M2** |
+| 文档状态 | **v0.1.0 已发布（M0–M7）；已知偏差见验收记录 / Release Notes** |
 | 配套修订意见书 | [chain-sdk 修订意见书](10-chain-sdk-revision-request-v1.md) · [did-sdk 修订意见书](11-did-sdk-revision-request-v1.md) |
 | 关联规格 | `00-总体架构与任务书1.md`、`03-ChainOwnerSdk接口契约与实现规格书1.md`、`06-中心化模拟链独立服务规格书1.md`、`VC选择性披露特性补充附件.md` |
 | 依赖现状 | `did-sdk` **v0.2.1**（tag，commit `6f8afb6`）；`chain-sdk` **v0.1.1**（tag，commit `b8e9bc5`）；两仓均已发版并通过测试 |
@@ -1424,12 +1424,12 @@ scripts/verify-contracts.sh
 |---|---|---|---:|---|
 | M0 工程基线 ✅ | git init、workspace、toolchain、CI、docs 骨架、依赖 pin、local patch 脚本 | `cargo check` 通过；fmt/clippy 绿；空服务可启动 `/health` | 1.0 | 复验通过 |
 | M1 契约与共享域 ✅ | 两份契约文档、OpenAPI、canonical/proof/governance/error、golden vectors | 契约冻结（R1）；单元测试 30+ | 2.0 | M0 |
-| M2 Mock 治理 | 配置、密钥、owner 校验、Mock 后端、全部治理操作、委托锚定 | O1/O4–O16（Mock）通过；`MockStateHandle` + 共享 vault | 3.0 | M1 |
-| M3 Centralized SDK | HTTP 客户端、wire DTO、错误映射、next-id、重放 | O1–O16（Centralized）通过；wiremock 契约测试 | 2.5 | M1；D2/D3 |
-| M4 服务核心 | 配置/创世/SQLite/状态/锚定/参与方/DID/错误/审计/事件 | C1–C11 通过；重启持久化 | 4.0 | M1；D7 |
-| M5 服务治理与委托 | 内嵌引擎、治理端点、委托、快照/恢复、metrics、导出 | C4/C7–C13/C17 通过 | 3.0 | M2/M4；D10 |
-| M6 互操作与硬化 | chain-sdk/did-sdk 互操作、Mock/Centralized 一致性、并发、重启、安全负向、musl | C14/C15 通过；e2e 绿；已知限制清单 | 3.0 | M3/M5 |
-| M7 发布 | README、验收记录、OpenAPI、示例、tag v0.1.0 | 全部门禁绿；R4 评审通过 | 1.5 | M6 |
+| M2 Mock 治理 ✅ | 配置、密钥、owner 校验、Mock 后端、全部治理操作、委托锚定 | O1/O4–O16（Mock）通过；`MockStateHandle` + 共享 vault | 3.0 | M1 |
+| M3 Centralized SDK ✅ | HTTP 客户端、wire DTO、错误映射、next-id、重放 | O1–O16（Centralized）通过；wiremock 契约测试 | 2.5 | M1；D2/D3 |
+| M4 服务核心 ✅ | 配置/创世/SQLite/状态/锚定/参与方/DID/错误/审计/事件 | C1–C11 通过；重启持久化 | 4.0 | M1；D7 |
+| M5 服务治理与委托 ⚠️ | 治理端点、委托、快照/恢复、metrics、导出 | C4/C7–C13/C17 通过；`GovernanceState` 适配器延后 v0.2 | 3.0 | M2/M4；D10 |
+| M6 互操作与硬化 ✅ | chain-sdk/did-sdk 互操作、Mock/Centralized 一致性、并发、重启、安全负向、musl | C14/C15 通过；e2e 绿；musl 未在本地执行 | 3.0 | M3/M5 |
+| M7 发布 ✅ | README、验收记录、OpenAPI、示例、tag v0.1.0 | 全部门禁绿；R4 评审通过 | 1.5 | M6 |
 
 **并行**：M2 与 M4 在 M1 后可并行（2 人）；M3 与 M5 可并行；M6 串行收口。
 

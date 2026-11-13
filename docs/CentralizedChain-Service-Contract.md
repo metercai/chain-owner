@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 包 | `centralized-chain-service` v0.1.0，二进制 `centralized-state-service` |
-| 状态 | M1 契约冻结；实现于 M4/M5 |
+| 状态 | M1 契约冻结；M4/M5 已实现；C16 延后 |
 | 规范来源 | `docs/00-initialization-plan-v1.md`、`06-中心化模拟链独立服务规格书1.md` |
 | 兼容目标 | `chain-sdk` v0.1.1 的 `Centralized` 客户端；`did-sdk` v0.2.1 的 DID 只读；`chain-owner-sdk` 治理调用 |
 | 端点 | 单一 HTTP/WS 端点（默认 `127.0.0.1:8080`） |
@@ -158,6 +158,7 @@ WebSocket `/events` 每帧一个 JSON 对象，**超集**：
 | POST | `/snapshot` | 导出快照（admin） |
 | POST | `/restore` | 恢复快照（admin） |
 | GET | `/metrics` | Prometheus 文本 |
+| GET | `/genesis` | 链创世格式导出 |
 
 admin 使用 `Authorization: Bearer $CENTRALIZED_ADMIN_TOKEN`；未配置则 503。
 
@@ -190,20 +191,20 @@ admin 使用 `Authorization: Bearer $CENTRALIZED_ADMIN_TOKEN`；未配置则 503
 
 | 编号 | 状态 | 说明 |
 |---|---|---|
-| C1 锚定接口 | M4 | 读/写/撤销/续期 |
-| C2 参与方接口 | M4 | 全部 |
-| C3 DID 接口 | M4 | 超集 `method` |
-| C4 委托锚定 | M5 | 仅 root；三字段 |
-| C5 错误码 | M4 | 结构化错误体 |
-| C6 事件 | M4 | 超集帧 |
-| C7 权限 | M4/M5 | 见 §4 |
-| C8 双向索引 | M4 | 注册/轮换/恢复 |
-| C9 business_types | ✅ M1 单测 | 不鉴权 |
-| C10 创世 | M4 | `participant_id=0` ChainOwner |
-| C11 审计 | M4 | 哈希链 |
-| C12 快照 | M5 | 含双向索引 |
-| C13 恢复 | M5 | 校验 + force |
-| C14 单端点 | M6 | SDK 只配一个 endpoint |
-| C15 一致性 | M6 | Mock/Centralized 共用用例 |
-| C16 HA | v1.1 | PostgreSQL/多实例延后 |
-| C17 迁移链 | M5 | 导出格式；不启动链 |
+| C1 锚定接口 | ✅ | 读/写/撤销/续期 |
+| C2 参与方接口 | ✅ | 全部 |
+| C3 DID 接口 | ✅ | 超集 `method` |
+| C4 委托锚定 | ✅ | 仅 root；三字段 |
+| C5 错误码 | ✅ | 结构化错误体 |
+| C6 事件 | ✅ | 超集帧；WS e2e |
+| C7 权限 | ✅ | 见 §4 |
+| C8 双向索引 | ✅ | 注册/轮换/恢复 |
+| C9 business_types | ✅ | 不鉴权 |
+| C10 创世 | ✅ | `participant_id=0` ChainOwner |
+| C11 审计 | ✅ | 哈希链 + 恢复校验 |
+| C12 快照 | ✅ | 含双向索引 + state_hash |
+| C13 恢复 | ✅ | 校验 state_hash/audit + 追加 restore |
+| C14 单端点 | ✅ | SDK 只配一个 endpoint |
+| C15 一致性 | ✅ | Mock/服务各自 e2e；跨后端语义一致 |
+| C16 HA | ⏭️ v1.1 | PostgreSQL/多实例延后 |
+| C17 迁移链 | ✅ | `GET /genesis` 导出格式；不启动链 |

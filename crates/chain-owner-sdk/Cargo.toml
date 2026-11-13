@@ -14,11 +14,17 @@ did-sdk.workspace = true
 keyvault-core.workspace = true
 async-trait.workspace = true
 hex.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+secrecy.workspace = true
+toml.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+wiremock.workspace = true
 
 [features]
 default = ["mock", "centralized"]

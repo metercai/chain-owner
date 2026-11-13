@@ -17,13 +17,23 @@ centralized-chain-service
 
 ## 当前状态
 
-**M0 / M1 已完成**：workspace、两个 crate、CI、配置样例、M1 契约与共享域（proof / governance / frozen vectors）
-已建立；`/health` 可启动；下一步 M2（Mock 治理 + 密钥）。
+**v0.1.0 已实现**：链主 SDK（Mock / Centralized / Chain POC）、中心化服务（锚定/参与方/DID/治理/委托/审计/事件/快照）、
+契约与 e2e 测试。真实链 extrinsic、`EmbeddedChainOwner` 状态适配器与 HA 属于 v0.2。
+
+| 能力 | 状态 |
+|---|---|
+| `chain-owner-sdk` Mock | ✅ |
+| `chain-owner-sdk` Centralized | ✅ |
+| `chain-owner-sdk` Chain POC（健康/门禁） | ⚠️ 写链 `Unsupported`（缺 pallet metadata） |
+| 中心化服务 | ✅ 单实例 SQLite |
+| 选择性披露兼容 | ✅ `anchor_payload_hash` / `vc_hash` 与 did-sdk 对齐 |
+| 多实例 HA | ⏭️ v1.1 |
 
 - 初始化计划：[`docs/00-initialization-plan-v1.md`](docs/00-initialization-plan-v1.md)
 - 接口契约（M1 冻结）：[`docs/ChainOwnerSdk-Interface-Contract.md`](docs/ChainOwnerSdk-Interface-Contract.md)、[`docs/CentralizedChain-Service-Contract.md`](docs/CentralizedChain-Service-Contract.md)
 - 依赖修订意见书：[`docs/10-chain-sdk-revision-request-v1.md`](docs/10-chain-sdk-revision-request-v1.md)、[`docs/11-did-sdk-revision-request-v1.md`](docs/11-did-sdk-revision-request-v1.md)
 - 验收记录：[`docs/Acceptance-v0.1.md`](docs/Acceptance-v0.1.md)
+- v0.1 已知限制：Chain 写链、`EmbeddedChainOwner` 状态适配器、PostgreSQL/多实例 HA 延后到 v0.2。
 
 ## 快速开始
 
@@ -40,8 +50,9 @@ cargo check --locked --workspace --all-targets
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 cargo test --locked --workspace --all-features
 
-# 4) 启动中心化服务（M0 仅 /health）
-cargo run --locked -p centralized-chain-service --bin centralized-state-service
+# 4) 启动中心化服务
+cp configs/centralized-chain.toml.example centralized-chain.toml
+cargo run --locked -p centralized-chain-service --bin centralized-state-service -- --config centralized-chain.toml
 curl http://127.0.0.1:8080/health
 ```
 

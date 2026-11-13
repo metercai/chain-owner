@@ -348,6 +348,12 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/DidRecord" }
         "404": { $ref: "#/components/responses/NotFound" }
+  /genesis:
+    get:
+      tags: [admin]
+      summary: Export chain-compatible genesis state
+      responses:
+        "200": { description: Genesis JSON }
   /audit-log:
     get:
       tags: [admin]

@@ -1,5 +1,10 @@
 # 内嵌集成契约（v0.1，M1 冻结）
 
+> **v0.1 实现说明**：`GovernanceState` trait + `EmbeddedChainOwner` 引擎已实现；
+> 中心化服务当前在进程内复用 `chain-owner-sdk` 的 `proof` / `governance` 模块
+> （不经过 HTTP 回环）。把服务端 `ServiceState` 适配为 `GovernanceState` 的接线
+> 计划在 v0.2 完成，行为规则不变。
+
 `chain-owner-sdk` 是库，不是进程。两种宿主：
 
 1. **中心化模拟链服务**：HTTP 治理接口在完成请求鉴权后，调用内嵌治理引擎写内存/SQLite 状态；

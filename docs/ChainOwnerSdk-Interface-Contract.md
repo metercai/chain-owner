@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 包 | `chain-owner-sdk` v0.1.0 |
-| 状态 | M1 契约冻结；后端在 M2–M5 实现 |
+| 状态 | M1 契约冻结；M2/M3 已实现 Mock/Centralized；M6 实现 Chain POC |
 | 依赖 | `chain-sdk` v0.1.1、`did-sdk` v0.2.1、`keyvault-core` v0.2.1 |
 | 规范来源 | `docs/00-initialization-plan-v1.md`、`03-ChainOwnerSdk接口契约与实现规格书1.md` |
 | 变更规则 | 破坏性变更必须升 minor 并保留兼容层；v0.1 只允许 additive |
@@ -298,19 +298,19 @@ allow_all_issuers = true
 
 | 编号 | 状态 | 说明 |
 |---|---|---|
-| O1 接口契约完整 | ✅ M1 | trait + 类型 + 错误冻结 |
-| O2 三后端切换 | M2/M3/M6 | Mock/Centralized 完整；Chain POC |
-| O3 三后端语义一致 | M6 | Mock vs Centralized 共用用例 |
-| O4 复用 chain-sdk | M2 | 读/锚定写委托 |
-| O5 链主身份 | M2 | 创世 + 启动校验 |
-| O6 两类密钥 | M2 | namespace 拒绝 |
-| O7 治理权限 | M2/M3 | 非链主 `NotChainOwner` |
-| O8 三段式 | M2/M3 | proof + root + 双向索引 |
-| O9 注册字段 | M2/M3 | 五字段 + 索引 |
-| O10 operator 轮换 | M2/M3 | 新 operator 签名 |
-| O11 强制 DID 轮换 | M2/M3 | 新 DID 签名 |
-| O12 business_types 不鉴权 | ✅ M1 单测 | `authorize_root` 不读它 |
-| O13 委托签名 | ✅ M1 单测 | did-sdk 解析 + 独立验签 |
-| O14 委托字段 | M2/M5 | 三字段 |
-| O15 委托资格 | M2/M5 | 白名单可配 |
-| O16 私钥内置 | M2 | 应用零密钥代码 |
+| O1 接口契约完整 | ✅ | trait + 类型 + 错误冻结 |
+| O2 三后端切换 | ⚠️ | Mock/Centralized 完整；Chain POC 健康/门禁 + `Unsupported` 写 |
+| O3 三后端语义一致 | ⚠️ | Mock/Centralized 各自通过；跨后端共用用例见 e2e |
+| O4 复用 chain-sdk | ✅ | 读/锚定写委托 |
+| O5 链主身份 | ✅ | Mock 自动预置；Centralized 启动校验 |
+| O6 两类密钥 | ✅ | namespace 拒绝测试 |
+| O7 治理权限 | ✅ | Mock/服务端权限测试 |
+| O8 三段式 | ✅ | proof + root + 双向索引 |
+| O9 注册字段 | ✅ | 五字段 + 双向索引 |
+| O10 operator 轮换 | ✅ | 新 operator 签名 + root |
+| O11 强制 DID 轮换 | ✅ | 新 DID 签名 + root |
+| O12 business_types 不鉴权 | ✅ | 单测 + 服务权限测试 |
+| O13 委托签名 | ✅ | did-sdk 解析 + 独立验签 |
+| O14 委托字段 | ✅ | Mock + 服务 e2e |
+| O15 委托资格 | ✅ | 白名单可配 |
+| O16 私钥内置 | ✅ | 应用零密钥代码 |

@@ -21,13 +21,27 @@
 /// Crate version from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+mod backend;
 pub mod canonical;
+pub mod config;
+pub mod embedded;
 pub mod error;
 pub mod governance;
+pub mod keys;
 pub mod proof;
+pub mod sdk;
 pub mod types;
+pub mod wire;
 
+pub use backend::{
+    build_centralized_chain_owner_sdk_with_vault, build_chain_mode_chain_owner_sdk_with_vault,
+    build_chain_owner_sdk, build_mock_chain_owner_sdk, build_mock_chain_owner_sdk_with_state,
+};
+pub use config::{ChainOwnerConfig, IssuerPolicy};
+pub use embedded::{EmbeddedChainOwner, GovernanceState};
 pub use error::ChainOwnerError;
+pub use keys::OwnerKeys;
+pub use sdk::ChainOwnerSdk;
 pub use types::{
     AnchorRecord, AnchorType, BusinessType, ChainRole, DelegatedAnchorRequest,
     ForceUpdateControllerDidRequest, GovernanceProof, OwnerIdentity, ParticipantRecord,

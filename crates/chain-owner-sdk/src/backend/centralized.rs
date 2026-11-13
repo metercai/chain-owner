@@ -1,0 +1,360 @@
+//! Centralized backend: governance writes go to the HTTP service with the
+//! `chain-sdk` wire signature; reads/self anchor writes use the wrapped
+//! `chain-sdk` Centralized client.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use chain_sdk::{
+    AnchorType, AssertionPurpose, BusinessType, ChainRole, ChainSdk, ChainSdkError,
+    Ed25519Signature,
+};
+use keyvault_core::KeyVault;
+use reqwest::{Client, StatusCode, Url};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::config::ChainOwnerConfig;
+use crate::error::ChainOwnerError;
+use crate::governance::{prepare_registration as build_challenge, validate_owner_identity};
+use crate::keys::OwnerKeys;
+use crate::proof::{DEFAULT_MAX_CLOCK_SKEW_SECS, encode_signature_hex};
+use crate::sdk::ChainOwnerSdk;
+use crate::types::{OwnerIdentity, RegistrationChallenge, RegistrationFields};
+use crate::wire::{
+    AnchorIdResponse, DeactivateParticipantBody, DelegatedAnchorBody, ForceUpdateControllerDidBody,
+    NextParticipantIdResponse, ParticipantIdResponse, RegisterAnchorTypeBody,
+    RegisterParticipantBody, ServiceErrorBody, UpdateOperatorBody,
+};
+
+/// Centralized HTTP chain-owner SDK.
+pub struct CentralizedChainOwnerSdk {
+    owner: OwnerIdentity,
+    keys: OwnerKeys,
+    inner: Arc<dyn ChainSdk>,
+    endpoint: String,
+    http: Client,
+}
+
+pub(crate) async fn build_with_vault(
+    config: &ChainOwnerConfig,
+    vault: Arc<dyn KeyVault>,
+) -> Result<Arc<dyn ChainOwnerSdk>, ChainOwnerError> {
+    let chain_config = config.to_chain_sdk_config();
+    let inner = chain_sdk::build_centralized_chain_sdk_with_vault(&chain_config, vault.clone())?;
+    let record = match inner.get_participant(config.owner.participant_id).await {
+        Ok(record) => record,
+        Err(ChainSdkError::ParticipantNotFound(_)) => {
+            return Err(ChainOwnerError::OwnerNotRegistered);
+        }
+        Err(error) => return Err(ChainOwnerError::ChainSdk(error)),
+    };
+    validate_owner_identity(&record, &config.owner)?;
+    let keys = OwnerKeys::new(
+        vault,
+        &config.key_vault.keys.operator,
+        &config.key_vault.keys.participant_did,
+    )?;
+    let http = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|error| ChainOwnerError::ConfigError(format!("build HTTP client: {error}")))?;
+    Ok(Arc::new(CentralizedChainOwnerSdk {
+        owner: config.owner.clone(),
+        keys,
+        inner,
+        endpoint: config
+            .centralized_endpoint
+            .trim_end_matches('/')
+            .to_string(),
+        http,
+    }))
+}
+
+impl CentralizedChainOwnerSdk {
+    async fn signed_post<T: Serialize>(
+        &self,
+        op: &str,
+        path: &str,
+        body: &T,
+    ) -> Result<reqwest::Response, ChainOwnerError> {
+        let canonical = chain_sdk::canonical_json(body)?;
+        let mut payload = Vec::with_capacity(op.len() + 1 + canonical.len());
+        payload.extend_from_slice(op.as_bytes());
+        payload.push(b'\n');
+        payload.extend_from_slice(&canonical);
+        let signature = self.keys.sign_extrinsic(&payload).await?;
+        let response = self
+            .http
+            .post(self.url(path)?)
+            .header("content-type", "application/json")
+            .header("x-chain-signer", &self.keys.chain_account.0)
+            .header("x-chain-signature", hex::encode(&signature.0))
+            .header("x-chain-op", op)
+            .body(canonical)
+            .send()
+            .await
+            .map_err(|error| {
+                ChainOwnerError::ChainSdk(ChainSdkError::NetworkError(error.to_string()))
+            })?;
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        Err(map_error(response, None).await)
+    }
+
+    fn url(&self, path: &str) -> Result<Url, ChainOwnerError> {
+        Url::parse(&format!("{}{}", self.endpoint, path))
+            .map_err(|error| ChainOwnerError::ConfigError(format!("invalid endpoint: {error}")))
+    }
+}
+
+async fn parse_json<T: DeserializeOwned>(
+    response: reqwest::Response,
+) -> Result<T, ChainOwnerError> {
+    response
+        .json::<T>()
+        .await
+        .map_err(|error| ChainOwnerError::ChainSdk(ChainSdkError::NetworkError(error.to_string())))
+}
+
+async fn map_error(response: reqwest::Response, participant_id: Option<u32>) -> ChainOwnerError {
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap_or_default();
+    let parsed = serde_json::from_str::<ServiceErrorBody>(&text).ok();
+    let Some(error) = parsed else {
+        return ChainOwnerError::Service {
+            status,
+            code: "HTTP".into(),
+            message: format!("HTTP {status}: {text}"),
+        };
+    };
+    map_code(status, &error, participant_id)
+}
+
+fn map_code(status: u16, error: &ServiceErrorBody, participant_id: Option<u32>) -> ChainOwnerError {
+    let message = if error.message.is_empty() {
+        error.code.clone()
+    } else {
+        error.message.clone()
+    };
+    match error.code.as_str() {
+        "NOT_CHAIN_OWNER" | "UNAUTHORIZED" => ChainOwnerError::NotChainOwner,
+        "INVALID_DID_SIGNATURE" => ChainOwnerError::InvalidDidSignature(message),
+        "INVALID_OPERATOR_SIGNATURE" => ChainOwnerError::InvalidOperatorSignature(message),
+        "INVALID_DELEGATION_SIGNATURE" => ChainOwnerError::InvalidDelegationSignature(message),
+        "ISSUER_NOT_AUTHORIZED" => ChainOwnerError::IssuerNotAuthorizedForVcType(message),
+        "PARTICIPANT_ALREADY_EXISTS" | "DID_ALREADY_BOUND" | "OPERATOR_ALREADY_BOUND" => {
+            ChainOwnerError::ParticipantAlreadyExists(message.clone(), message)
+        }
+        "PROOF_EXPIRED" => ChainOwnerError::ProofExpired,
+        "PROOF_REPLAY" => ChainOwnerError::ProofReplay,
+        "PARTICIPANT_NOT_FOUND" => match participant_id {
+            Some(id) => ChainOwnerError::ChainSdk(ChainSdkError::ParticipantNotFound(id)),
+            None => ChainOwnerError::Service {
+                status,
+                code: error.code.clone(),
+                message,
+            },
+        },
+        "PARTICIPANT_INACTIVE" => match participant_id {
+            Some(id) => ChainOwnerError::ChainSdk(ChainSdkError::ParticipantInactive(id)),
+            None => ChainOwnerError::Service {
+                status,
+                code: error.code.clone(),
+                message,
+            },
+        },
+        "ANCHOR_TYPE_NOT_REGISTERED" => {
+            let anchor_type = error
+                .details
+                .as_ref()
+                .and_then(|details| details.get("anchor_type"))
+                .and_then(|value| serde_json::from_value::<AnchorType>(value.clone()).ok());
+            match anchor_type {
+                Some(anchor_type) => {
+                    ChainOwnerError::ChainSdk(ChainSdkError::AnchorTypeNotRegistered(anchor_type))
+                }
+                None => ChainOwnerError::Service {
+                    status,
+                    code: error.code.clone(),
+                    message,
+                },
+            }
+        }
+        _ => ChainOwnerError::Service {
+            status,
+            code: error.code.clone(),
+            message,
+        },
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+}
+
+#[async_trait]
+impl ChainOwnerSdk for CentralizedChainOwnerSdk {
+    fn chain_sdk(&self) -> &Arc<dyn ChainSdk> {
+        &self.inner
+    }
+
+    fn owner_participant_id(&self) -> u32 {
+        self.owner.participant_id
+    }
+
+    fn owner_controller_did(&self) -> &str {
+        &self.owner.controller_did
+    }
+
+    fn owner_operator(&self) -> &str {
+        &self.owner.operator
+    }
+
+    async fn register_participant(
+        &self,
+        controller_did: &str,
+        operator: &str,
+        chain_role: ChainRole,
+        business_types: Vec<BusinessType>,
+        authorized_domains: Vec<String>,
+        did_signature: &[u8],
+    ) -> Result<u32, ChainOwnerError> {
+        let body = RegisterParticipantBody {
+            controller_did: controller_did.to_string(),
+            operator: operator.to_string(),
+            chain_role,
+            business_types,
+            authorized_domains,
+            did_signature: encode_signature_hex(did_signature),
+        };
+        let response = self
+            .signed_post("register_participant", "/participants", &body)
+            .await?;
+        let parsed: ParticipantIdResponse = parse_json(response).await?;
+        Ok(parsed.participant_id)
+    }
+
+    async fn deactivate_participant(&self, participant_id: u32) -> Result<(), ChainOwnerError> {
+        let body = DeactivateParticipantBody {};
+        let path = format!("/participants/{participant_id}/deactivate");
+        self.signed_post("deactivate_participant", &path, &body)
+            .await?;
+        Ok(())
+    }
+
+    async fn register_anchor_type(&self, anchor_type: AnchorType) -> Result<(), ChainOwnerError> {
+        let body = RegisterAnchorTypeBody { anchor_type };
+        self.signed_post("register_anchor_type", "/anchor-types", &body)
+            .await?;
+        Ok(())
+    }
+
+    async fn update_operator(
+        &self,
+        participant_id: u32,
+        new_operator: &str,
+        new_operator_signature: &[u8],
+    ) -> Result<(), ChainOwnerError> {
+        let body = UpdateOperatorBody {
+            new_operator: new_operator.to_string(),
+            new_operator_signature: encode_signature_hex(new_operator_signature),
+        };
+        let path = format!("/participants/{participant_id}/operator");
+        self.signed_post("update_operator", &path, &body).await?;
+        Ok(())
+    }
+
+    async fn force_update_controller_did(
+        &self,
+        participant_id: u32,
+        new_controller_did: &str,
+        new_did_signature: &[u8],
+    ) -> Result<(), ChainOwnerError> {
+        let body = ForceUpdateControllerDidBody {
+            new_controller_did: new_controller_did.to_string(),
+            new_did_signature: encode_signature_hex(new_did_signature),
+        };
+        let path = format!("/participants/{participant_id}/force-controller-did");
+        self.signed_post("force_update_controller_did", &path, &body)
+            .await?;
+        Ok(())
+    }
+
+    async fn submit_delegated_anchor(
+        &self,
+        issuer_did: &str,
+        subject_did: &str,
+        vc_type: &str,
+        vc_hash: &str,
+        authorization_signature: &[u8],
+        valid_until: u64,
+    ) -> Result<String, ChainOwnerError> {
+        let body = DelegatedAnchorBody {
+            issuer_did: issuer_did.to_string(),
+            subject_did: subject_did.to_string(),
+            vc_type: vc_type.to_string(),
+            vc_hash: vc_hash.to_string(),
+            authorization_signature: encode_signature_hex(authorization_signature),
+            valid_until,
+        };
+        let response = self
+            .signed_post("submit_delegated_anchor", "/delegated-anchors", &body)
+            .await?;
+        let parsed: AnchorIdResponse = parse_json(response).await?;
+        Ok(parsed.anchor_id)
+    }
+
+    async fn next_participant_id(&self) -> Result<u32, ChainOwnerError> {
+        let url = self.url("/participants/next-id")?;
+        let response = self.http.get(url).send().await.map_err(|error| {
+            ChainOwnerError::ChainSdk(ChainSdkError::NetworkError(error.to_string()))
+        })?;
+        if response.status() == StatusCode::NOT_FOUND {
+            let participants = self.inner.list_participants().await?;
+            return Ok(participants
+                .iter()
+                .map(|record| record.participant_id)
+                .max()
+                .map_or(0, |id| id.saturating_add(1)));
+        }
+        if !response.status().is_success() {
+            return Err(map_error(response, None).await);
+        }
+        let parsed: NextParticipantIdResponse = parse_json(response).await?;
+        Ok(parsed.participant_id)
+    }
+
+    async fn prepare_registration(
+        &self,
+        controller_did: &str,
+        operator: &str,
+        chain_role: ChainRole,
+        business_types: Vec<BusinessType>,
+        authorized_domains: Vec<String>,
+    ) -> Result<RegistrationChallenge, ChainOwnerError> {
+        let participant_id = self.next_participant_id().await?;
+        let fields = RegistrationFields {
+            participant_id,
+            controller_did: controller_did.to_string(),
+            operator: operator.to_string(),
+            chain_role,
+            business_types,
+            authorized_domains,
+        };
+        build_challenge(&fields, now_unix(), DEFAULT_MAX_CLOCK_SKEW_SECS)
+    }
+
+    async fn sign_owner_assertion(
+        &self,
+        payload: &[u8],
+        purpose: AssertionPurpose,
+    ) -> Result<Ed25519Signature, ChainOwnerError> {
+        self.keys.sign_owner_assertion(payload, purpose).await
+    }
+}

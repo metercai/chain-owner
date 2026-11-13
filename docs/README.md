@@ -8,6 +8,7 @@
 | [`Wire-Compatibility.md`](Wire-Compatibility.md) | M1 冻结 | 与 chain-sdk / did-sdk 的线协议兼容矩阵 |
 | [`Embedded-Integration.md`](Embedded-Integration.md) | M1 冻结 | `GovernanceState` / `EmbeddedChainOwner` 内嵌契约 |
 | [`openapi.yaml`](openapi.yaml) | M1 骨架 | 服务 OpenAPI 3.1 契约 |
-| [`Acceptance-v0.1.md`](Acceptance-v0.1.md) | 进行中 | M0/M1 验收记录，后续里程碑追加 |
+| [`Acceptance-v0.1.md`](Acceptance-v0.1.md) | v0.1 | M0–M6 验收记录与已知限制 |
+| [`Release-Notes-v0.1.0.md`](Release-Notes-v0.1.0.md) | v0.1.0 | 发布说明与已知限制 |
 | [`10-chain-sdk-revision-request-v1.md`](10-chain-sdk-revision-request-v1.md) | 已落地 | 致 chain-sdk 的 v0.1.1 修订意见书 |
 | [`11-did-sdk-revision-request-v1.md`](11-did-sdk-revision-request-v1.md) | 已落地 | 致 did-sdk 的 v0.2.1 修订意见书 |

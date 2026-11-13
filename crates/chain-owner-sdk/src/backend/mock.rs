@@ -1,0 +1,454 @@
+//! In-process Mock backend built on `chain-sdk`'s shared `MockStateHandle`.
+
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use chain_sdk::{
+    AnchorType, AssertionPurpose, BusinessType, ChainRole, ChainSdk, ChainSdkError,
+    Ed25519Signature, MockChainSdk, MockState, MockStateHandle, ParticipantRecord,
+};
+use keyvault_core::KeyVault;
+
+use crate::config::{ChainOwnerConfig, IssuerPolicy};
+use crate::error::ChainOwnerError;
+use crate::governance::{
+    build_delegated_anchor_record, build_participant_record, delegated_anchor_payload_hash,
+    prepare_registration as build_challenge, validate_delegated_anchor, validate_owner_identity,
+};
+use crate::keys::OwnerKeys;
+use crate::proof::{
+    DEFAULT_MAX_CLOCK_SKEW_SECS, verify_controller_did_proof, verify_delegation_authorization,
+    verify_operator_rotation_proof, verify_registration_proof,
+};
+use crate::sdk::ChainOwnerSdk;
+use crate::types::{
+    ForceUpdateControllerDidRequest, OwnerIdentity, RegistrationChallenge, RegistrationFields,
+    UpdateOperatorRequest,
+};
+
+/// Mock chain-owner SDK.
+pub struct MockChainOwnerSdk {
+    owner: OwnerIdentity,
+    keys: OwnerKeys,
+    inner: Arc<dyn ChainSdk>,
+    mock: Arc<MockChainSdk>,
+    state: MockStateHandle,
+    policy: IssuerPolicy,
+}
+
+pub(crate) fn build_with_vault(
+    config: &ChainOwnerConfig,
+    vault: Arc<dyn KeyVault>,
+    state: Option<MockState>,
+) -> Result<Arc<dyn ChainOwnerSdk>, ChainOwnerError> {
+    let mut state = state.unwrap_or_default();
+    seed_owner(&mut state, &config.owner);
+    if state.current_time == 0 {
+        state.current_time = now_unix();
+    }
+    validate_owner_state(&state, &config.owner)?;
+    let handle = MockStateHandle::new(state);
+    let chain_config = config.to_chain_sdk_config();
+    let mock = chain_sdk::build_mock_chain_sdk_with_state_handle_and_vault(
+        &chain_config,
+        handle.clone(),
+        vault.clone(),
+    )?;
+    let inner: Arc<dyn ChainSdk> = mock.clone();
+    let keys = OwnerKeys::new(
+        vault,
+        &config.key_vault.keys.operator,
+        &config.key_vault.keys.participant_did,
+    )?;
+    Ok(Arc::new(MockChainOwnerSdk {
+        owner: config.owner.clone(),
+        keys,
+        inner,
+        mock,
+        state: handle,
+        policy: config.policy.clone(),
+    }))
+}
+
+fn seed_owner(state: &mut MockState, owner: &OwnerIdentity) {
+    if !state.participants.is_empty() {
+        return;
+    }
+    let record = ParticipantRecord {
+        participant_id: owner.participant_id,
+        controller_did: owner.controller_did.clone(),
+        operator: owner.operator.clone(),
+        chain_role: ChainRole::ChainOwner,
+        business_types: vec![BusinessType::ChainOwner],
+        authorized_domains: Vec::new(),
+        active: true,
+    };
+    state.participants.insert(owner.participant_id, record);
+    state
+        .did_participant
+        .insert(owner.controller_did.clone(), owner.participant_id);
+    state
+        .account_participant
+        .insert(owner.operator.clone(), owner.participant_id);
+}
+
+fn validate_owner_state(state: &MockState, owner: &OwnerIdentity) -> Result<(), ChainOwnerError> {
+    let record = state
+        .participants
+        .get(&owner.participant_id)
+        .ok_or(ChainOwnerError::OwnerNotRegistered)?;
+    validate_owner_identity(record, owner)
+}
+
+fn participant_not_found(id: u32) -> ChainOwnerError {
+    ChainOwnerError::ChainSdk(ChainSdkError::ParticipantNotFound(id))
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+}
+
+impl MockChainOwnerSdk {
+    fn max_skew(&self) -> u64 {
+        DEFAULT_MAX_CLOCK_SKEW_SECS
+    }
+
+    async fn persist(&self) -> Result<(), ChainOwnerError> {
+        self.mock.persist().await.map_err(ChainOwnerError::from)
+    }
+}
+
+#[async_trait]
+impl ChainOwnerSdk for MockChainOwnerSdk {
+    fn chain_sdk(&self) -> &Arc<dyn ChainSdk> {
+        &self.inner
+    }
+
+    fn owner_participant_id(&self) -> u32 {
+        self.owner.participant_id
+    }
+
+    fn owner_controller_did(&self) -> &str {
+        &self.owner.controller_did
+    }
+
+    fn owner_operator(&self) -> &str {
+        &self.owner.operator
+    }
+
+    async fn register_participant(
+        &self,
+        controller_did: &str,
+        operator: &str,
+        chain_role: ChainRole,
+        business_types: Vec<BusinessType>,
+        authorized_domains: Vec<String>,
+        did_signature: &[u8],
+    ) -> Result<u32, ChainOwnerError> {
+        let expected = self.next_participant_id().await?;
+        let fields = RegistrationFields {
+            participant_id: expected,
+            controller_did: controller_did.to_string(),
+            operator: operator.to_string(),
+            chain_role,
+            business_types,
+            authorized_domains,
+        };
+        let _proof =
+            verify_registration_proof(did_signature, &fields, now_unix(), self.max_skew())?;
+        let record = build_participant_record(&fields)?;
+        let id = self
+            .state
+            .update(|state| {
+                if state.did_participant.contains_key(controller_did) {
+                    return Err(ChainOwnerError::ParticipantAlreadyExists(
+                        controller_did.to_string(),
+                        operator.to_string(),
+                    ));
+                }
+                if state.account_participant.contains_key(operator) {
+                    return Err(ChainOwnerError::ParticipantAlreadyExists(
+                        controller_did.to_string(),
+                        operator.to_string(),
+                    ));
+                }
+                if state.participants.contains_key(&expected) {
+                    return Err(ChainOwnerError::ParticipantIdMismatch {
+                        expected,
+                        actual: expected,
+                    });
+                }
+                state
+                    .did_participant
+                    .insert(controller_did.to_string(), expected);
+                state
+                    .account_participant
+                    .insert(operator.to_string(), expected);
+                state.participants.insert(expected, record);
+                Ok(expected)
+            })
+            .await?;
+        self.persist().await?;
+        Ok(id)
+    }
+
+    async fn deactivate_participant(&self, participant_id: u32) -> Result<(), ChainOwnerError> {
+        if participant_id == self.owner.participant_id {
+            return Err(ChainOwnerError::InvalidArgument(
+                "cannot deactivate the root chain owner".into(),
+            ));
+        }
+        self.state
+            .update(|state| {
+                let record = state
+                    .participants
+                    .get_mut(&participant_id)
+                    .ok_or_else(|| participant_not_found(participant_id))?;
+                record.active = false;
+                Ok::<(), ChainOwnerError>(())
+            })
+            .await?;
+        self.persist().await
+    }
+
+    async fn register_anchor_type(&self, anchor_type: AnchorType) -> Result<(), ChainOwnerError> {
+        self.state
+            .update(|state| {
+                state.registered_anchor_types.insert(anchor_type);
+            })
+            .await;
+        self.persist().await
+    }
+
+    async fn update_operator(
+        &self,
+        participant_id: u32,
+        new_operator: &str,
+        new_operator_signature: &[u8],
+    ) -> Result<(), ChainOwnerError> {
+        let request = UpdateOperatorRequest {
+            participant_id,
+            new_operator: new_operator.to_string(),
+            new_operator_signature: new_operator_signature.to_vec(),
+        };
+        let proof = verify_operator_rotation_proof(
+            &request.new_operator_signature,
+            participant_id,
+            now_unix(),
+            self.max_skew(),
+        )?;
+        if proof.new_operator.as_deref() != Some(new_operator) {
+            return Err(ChainOwnerError::InvalidOperatorSignature(
+                "proof new_operator does not match request".into(),
+            ));
+        }
+        self.state
+            .update(|state| {
+                let old_operator = {
+                    let record = state
+                        .participants
+                        .get(&participant_id)
+                        .ok_or_else(|| participant_not_found(participant_id))?;
+                    if !record.active {
+                        return Err(ChainOwnerError::ChainSdk(
+                            ChainSdkError::ParticipantInactive(participant_id),
+                        ));
+                    }
+                    record.operator.clone()
+                };
+                if let Some(existing) = state.account_participant.get(new_operator) {
+                    if *existing != participant_id {
+                        return Err(ChainOwnerError::ParticipantAlreadyExists(
+                            state
+                                .participants
+                                .get(&participant_id)
+                                .map(|record| record.controller_did.clone())
+                                .unwrap_or_default(),
+                            new_operator.to_string(),
+                        ));
+                    }
+                }
+                state.account_participant.remove(&old_operator);
+                if let Some(record) = state.participants.get_mut(&participant_id) {
+                    record.operator = new_operator.to_string();
+                }
+                state
+                    .account_participant
+                    .insert(new_operator.to_string(), participant_id);
+                Ok(())
+            })
+            .await?;
+        self.persist().await
+    }
+
+    async fn force_update_controller_did(
+        &self,
+        participant_id: u32,
+        new_controller_did: &str,
+        new_did_signature: &[u8],
+    ) -> Result<(), ChainOwnerError> {
+        let request = ForceUpdateControllerDidRequest {
+            participant_id,
+            new_controller_did: new_controller_did.to_string(),
+            new_did_signature: new_did_signature.to_vec(),
+        };
+        let proof = verify_controller_did_proof(
+            &request.new_did_signature,
+            participant_id,
+            now_unix(),
+            self.max_skew(),
+        )?;
+        if proof.new_controller_did.as_deref() != Some(new_controller_did) {
+            return Err(ChainOwnerError::InvalidDidSignature(
+                "proof new_controller_did does not match request".into(),
+            ));
+        }
+        self.state
+            .update(|state| {
+                let old_did = {
+                    let record = state
+                        .participants
+                        .get(&participant_id)
+                        .ok_or_else(|| participant_not_found(participant_id))?;
+                    if !record.active {
+                        return Err(ChainOwnerError::ChainSdk(
+                            ChainSdkError::ParticipantInactive(participant_id),
+                        ));
+                    }
+                    record.controller_did.clone()
+                };
+                if let Some(existing) = state.did_participant.get(new_controller_did) {
+                    if *existing != participant_id {
+                        return Err(ChainOwnerError::ParticipantAlreadyExists(
+                            new_controller_did.to_string(),
+                            state
+                                .participants
+                                .get(&participant_id)
+                                .map(|record| record.operator.clone())
+                                .unwrap_or_default(),
+                        ));
+                    }
+                }
+                state.did_participant.remove(&old_did);
+                if let Some(record) = state.participants.get_mut(&participant_id) {
+                    record.controller_did = new_controller_did.to_string();
+                }
+                state
+                    .did_participant
+                    .insert(new_controller_did.to_string(), participant_id);
+                Ok(())
+            })
+            .await?;
+        self.persist().await
+    }
+
+    async fn submit_delegated_anchor(
+        &self,
+        issuer_did: &str,
+        subject_did: &str,
+        vc_type: &str,
+        vc_hash: &str,
+        authorization_signature: &[u8],
+        valid_until: u64,
+    ) -> Result<String, ChainOwnerError> {
+        let now = now_unix();
+        let _authorization = verify_delegation_authorization(
+            authorization_signature,
+            issuer_did,
+            vc_hash,
+            &self.owner.controller_did,
+            &self.owner.operator,
+            now,
+            self.max_skew(),
+        )?;
+        validate_delegated_anchor(issuer_did, subject_did, vc_type, vc_hash, valid_until, now)?;
+        if !self.policy.allows(issuer_did, vc_type) {
+            return Err(ChainOwnerError::IssuerNotAuthorizedForVcType(
+                vc_type.to_string(),
+            ));
+        }
+        let payload_hash =
+            delegated_anchor_payload_hash(issuer_did, subject_did, vc_type, vc_hash)?;
+        let anchor_id = self
+            .state
+            .update(|state| {
+                if !state
+                    .registered_anchor_types
+                    .contains(&AnchorType::IssuedVc)
+                {
+                    return Err(ChainOwnerError::ChainSdk(
+                        ChainSdkError::AnchorTypeNotRegistered(AnchorType::IssuedVc),
+                    ));
+                }
+                state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
+                let anchor_id = format!("anchor:{}", state.next_anchor_seq);
+                let created_at = if state.current_time == 0 {
+                    now
+                } else {
+                    state.current_time
+                };
+                let record = build_delegated_anchor_record(
+                    anchor_id.clone(),
+                    self.owner.participant_id,
+                    issuer_did,
+                    payload_hash,
+                    valid_until,
+                    created_at,
+                    &self.owner.controller_did,
+                );
+                state.anchors.insert(anchor_id.clone(), record);
+                Ok(anchor_id)
+            })
+            .await?;
+        self.persist().await?;
+        Ok(anchor_id)
+    }
+
+    async fn next_participant_id(&self) -> Result<u32, ChainOwnerError> {
+        let state = self.state.snapshot().await;
+        Ok(state
+            .participants
+            .keys()
+            .max()
+            .copied()
+            .map_or(0, |id| id.saturating_add(1)))
+    }
+
+    async fn prepare_registration(
+        &self,
+        controller_did: &str,
+        operator: &str,
+        chain_role: ChainRole,
+        business_types: Vec<BusinessType>,
+        authorized_domains: Vec<String>,
+    ) -> Result<RegistrationChallenge, ChainOwnerError> {
+        let participant_id = self.next_participant_id().await?;
+        let fields = RegistrationFields {
+            participant_id,
+            controller_did: controller_did.to_string(),
+            operator: operator.to_string(),
+            chain_role,
+            business_types,
+            authorized_domains,
+        };
+        build_challenge(&fields, now_unix(), self.max_skew())
+    }
+
+    async fn sign_owner_assertion(
+        &self,
+        payload: &[u8],
+        purpose: AssertionPurpose,
+    ) -> Result<Ed25519Signature, ChainOwnerError> {
+        self.keys.sign_owner_assertion(payload, purpose).await
+    }
+}
+
+// Compile-time guard: the mock must remain object-safe.
+const _: fn() = || {
+    fn assert_object_safe<T: ChainOwnerSdk + ?Sized>() {}
+    assert_object_safe::<dyn ChainOwnerSdk>();
+};

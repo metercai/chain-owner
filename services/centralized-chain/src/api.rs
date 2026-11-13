@@ -1,0 +1,1367 @@
+//! HTTP handlers for anchors, participants, governance and administration.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chain_owner_sdk::governance::{
+    build_delegated_anchor_record, build_participant_record, delegated_anchor_payload_hash,
+    validate_delegated_anchor,
+};
+use chain_owner_sdk::proof::{
+    DEFAULT_MAX_CLOCK_SKEW_SECS, decode_signature_hex, verify_controller_did_proof,
+    verify_delegation_authorization, verify_operator_rotation_proof, verify_registration_proof,
+};
+use chain_owner_sdk::wire::{
+    AnchorIdResponse, DelegatedAnchorBody, ForceUpdateControllerDidBody, NextParticipantIdResponse,
+    ParticipantIdResponse, RegisterAnchorTypeBody, RegisterParticipantBody, UpdateOperatorBody,
+};
+use chain_owner_sdk::{BusinessType, ChainRole, RegistrationFields};
+use chain_sdk::{AnchorRecord, AnchorType, DidRecord, EventData, ParticipantRecord};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::app::AppState;
+use crate::audit::{AuditEntry, AuditResult};
+use crate::auth::{Actor, authenticate, ensure_issuer, ensure_root, ensure_self_or_root};
+use crate::error::ApiError;
+use crate::state::State as ServiceState;
+
+type ApiState = State<Arc<AppState>>;
+
+/// Build the service router.
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/anchors", get(list_anchors).post(create_anchor))
+        .route("/anchors/{anchor_id}", get(get_anchor))
+        .route("/anchors/{anchor_id}/revoke", post(revoke_anchor))
+        .route("/anchors/{anchor_id}/renew", post(renew_anchor))
+        .route(
+            "/participants",
+            get(list_participants).post(register_participant),
+        )
+        .route("/participants/next-id", get(next_participant_id))
+        .route("/participants/by-did/{did}", get(get_participant_by_did))
+        .route(
+            "/participants/by-operator/{operator}",
+            get(get_participant_by_operator),
+        )
+        .route("/participants/{participant_id}", get(get_participant))
+        .route(
+            "/participants/{participant_id}/deactivate",
+            post(deactivate_participant),
+        )
+        .route(
+            "/participants/{participant_id}/domains",
+            post(update_domains),
+        )
+        .route(
+            "/participants/{participant_id}/controller-did",
+            post(update_controller_did),
+        )
+        .route(
+            "/participants/{participant_id}/operator",
+            post(update_operator),
+        )
+        .route(
+            "/participants/{participant_id}/force-controller-did",
+            post(force_controller_did),
+        )
+        .route("/anchor-types", post(register_anchor_type))
+        .route("/business-types", post(register_business_type))
+        .route("/delegated-anchors", post(submit_delegated_anchor))
+        .route("/dids/{did}", get(get_did))
+        .route("/dids", post(create_did))
+        .route("/dids/{did}/update", post(update_did))
+        .route("/dids/{did}/delete", post(delete_did))
+        .route("/audit-log", get(list_audit))
+        .route("/genesis", get(genesis))
+        .route("/audit-log/head", get(audit_head))
+        .route("/snapshot", post(snapshot))
+        .route("/restore", post(restore))
+        .route("/events", get(crate::events::events))
+        .route("/metrics", get(metrics))
+        .with_state(state)
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default()
+}
+
+fn parse_body<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
+    serde_json::from_slice(body)
+        .map_err(|error| ApiError::invalid(format!("invalid body: {error}")))
+}
+
+async fn commit<F, T>(
+    state: &Arc<AppState>,
+    actor: &Actor,
+    operation: &str,
+    params: Value,
+    mutate: F,
+) -> Result<T, ApiError>
+where
+    F: FnOnce(&mut ServiceState) -> Result<T, ApiError>,
+{
+    let mut guard = state.state.write().await;
+    let before_state = guard.clone();
+    let before_hash = guard.hash();
+    let head = state.audit_head.read().await.clone();
+    let id = state.db.next_audit_id()?;
+    match mutate(&mut guard) {
+        Ok(value) => {
+            let after_hash = guard.hash();
+            let entry = AuditEntry::new(
+                id,
+                operation.to_string(),
+                actor.operator().to_string(),
+                actor.did().to_string(),
+                params,
+                AuditResult::Success,
+                before_hash,
+                after_hash.clone(),
+                head,
+            );
+            state.db.save(&guard, &after_hash, Some(&entry))?;
+            *state.audit_head.write().await = entry.hash.clone();
+            Ok(value)
+        }
+        Err(error) => {
+            *guard = before_state;
+            if state.config.audit.log_failures {
+                let entry = AuditEntry::new(
+                    id,
+                    operation.to_string(),
+                    actor.operator().to_string(),
+                    actor.did().to_string(),
+                    params,
+                    AuditResult::Error {
+                        code: error.code.clone(),
+                        message: error.message.clone(),
+                    },
+                    before_hash.clone(),
+                    before_hash.clone(),
+                    head,
+                );
+                state.db.save(&guard, &before_hash, Some(&entry))?;
+                *state.audit_head.write().await = entry.hash;
+            }
+            Err(error)
+        }
+    }
+}
+
+fn event(
+    name: &str,
+    anchor_id: Option<String>,
+    participant_id: Option<u32>,
+    payload: Value,
+) -> EventData {
+    EventData {
+        event_name: name.to_string(),
+        anchor_id,
+        participant_id,
+        block_number: Some(0),
+        payload,
+    }
+}
+
+// ===== health =====
+
+async fn health(State(state): ApiState) -> Result<Json<Value>, ApiError> {
+    let snapshot = state.snapshot().await;
+    let audit_head = state.audit_head().await;
+    Ok(Json(json!({
+        "healthy": true,
+        "mode": "centralized",
+        "detail": "chain-owner v0.1",
+        "block_number": state.db.next_audit_id()?.saturating_sub(1),
+        "version": env!("CARGO_PKG_VERSION"),
+        "next_participant_id": snapshot.next_participant_id(),
+        "audit_head": audit_head,
+        "state_hash": snapshot.hash(),
+    })))
+}
+
+// ===== anchors =====
+
+#[derive(Debug, Deserialize)]
+struct CreateAnchorBody {
+    anchor_type: AnchorType,
+    payload_hash: String,
+    valid_until: u64,
+    issuer_did: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenewAnchorBody {
+    valid_until: Option<u64>,
+    new_valid_until: Option<u64>,
+}
+
+async fn get_anchor(
+    State(state): ApiState,
+    Path(anchor_id): Path<String>,
+) -> Result<Json<AnchorRecord>, ApiError> {
+    let snapshot = state.snapshot().await;
+    snapshot
+        .anchors
+        .get(&anchor_id)
+        .cloned()
+        .map(Json)
+        .ok_or_else(|| {
+            ApiError::not_found("ANCHOR_NOT_FOUND", format!("anchor {anchor_id} not found"))
+        })
+}
+
+async fn list_anchors(
+    State(state): ApiState,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Vec<AnchorRecord>>, ApiError> {
+    let snapshot = state.snapshot().await;
+    let anchor_type = query.get("anchor_type").or_else(|| query.get("type"));
+    let submitter_id = query
+        .get("submitter_id")
+        .map(|value| value.parse::<u32>())
+        .transpose()
+        .map_err(|error| ApiError::invalid(format!("submitter_id: {error}")))?;
+    let issuer_did = query.get("issuer_did");
+    let anchors = snapshot
+        .anchors
+        .values()
+        .filter(|anchor| anchor_type.is_none_or(|value| anchor.anchor_type.as_str() == value))
+        .filter(|anchor| submitter_id.is_none_or(|value| anchor.submitter_id == value))
+        .filter(|anchor| issuer_did.is_none_or(|value| &anchor.issuer_did == value))
+        .cloned()
+        .collect();
+    Ok(Json(anchors))
+}
+
+async fn create_anchor(
+    State(state): ApiState,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = authenticate(&state, &headers, "create_anchor", &body).await?;
+    ensure_issuer(&actor)?;
+    let request: CreateAnchorBody = parse_body(&body)?;
+    if let Some(issuer_did) = request.issuer_did.as_deref()
+        && issuer_did != actor.did()
+    {
+        return Err(ApiError::forbidden(
+            "issuer_did must equal the signer controller_did; use /delegated-anchors",
+        ));
+    }
+    if request.payload_hash.trim().is_empty() {
+        return Err(ApiError::invalid("payload_hash must not be empty"));
+    }
+    let actor_clone = actor.clone();
+    let anchor_type = request.anchor_type.clone();
+    let payload_hash = request.payload_hash.clone();
+    let valid_until = request.valid_until;
+    let anchor_id = commit(
+        &state,
+        &actor,
+        "create_anchor",
+        json!({
+            "anchor_type": anchor_type,
+            "payload_hash": payload_hash,
+            "valid_until": valid_until
+        }),
+        move |state| {
+            if !state.anchor_types.contains(&anchor_type) {
+                return Err(ApiError::conflict(
+                    "ANCHOR_TYPE_NOT_REGISTERED",
+                    format!("anchor type not registered: {anchor_type:?}"),
+                )
+                .with_details(json!({"anchor_type": anchor_type})));
+            }
+            state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
+            let anchor_id = format!("0x{:064x}", state.next_anchor_seq);
+            let record = AnchorRecord {
+                anchor_id: anchor_id.clone(),
+                anchor_type,
+                submitter_id: actor_clone.id(),
+                issuer_did: actor_clone.did().to_string(),
+                delegated_by_did: None,
+                payload_hash,
+                revoked: false,
+                created_at: now_unix(),
+                valid_until,
+            };
+            state.anchors.insert(anchor_id.clone(), record);
+            Ok(anchor_id)
+        },
+    )
+    .await?;
+    state.emit(event(
+        "AnchorCreated",
+        Some(anchor_id.clone()),
+        Some(actor.id()),
+        json!({"anchor_type": request.anchor_type}),
+    ));
+    Ok((StatusCode::CREATED, Json(json!({ "anchor_id": anchor_id }))))
+}
+
+async fn revoke_anchor(
+    State(state): ApiState,
+    Path(anchor_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticate(&state, &headers, "revoke_anchor", &body).await?;
+    ensure_issuer(&actor)?;
+    let actor_id = actor.id();
+    let is_root = actor.role() == ChainRole::ChainOwner;
+    commit(
+        &state,
+        &actor,
+        "revoke_anchor",
+        json!({"anchor_id": anchor_id}),
+        {
+            let anchor_id = anchor_id.clone();
+            move |state| {
+                let anchor = state.anchors.get_mut(&anchor_id).ok_or_else(|| {
+                    ApiError::not_found("ANCHOR_NOT_FOUND", format!("anchor {anchor_id} not found"))
+                })?;
+                if anchor.revoked {
+                    return Err(ApiError::conflict(
+                        "ANCHOR_REVOKED",
+                        format!("anchor {anchor_id} already revoked"),
+                    ));
+                }
+                if anchor.submitter_id != actor_id && !is_root {
+                    return Err(ApiError::forbidden(
+                        "only submitter or ChainOwner can revoke",
+                    ));
+                }
+                anchor.revoked = true;
+                Ok(())
+            }
+        },
+    )
+    .await?;
+    state.emit(event(
+        "AnchorRevoked",
+        Some(anchor_id),
+        Some(actor_id),
+        json!({}),
+    ));
+    Ok(StatusCode::OK)
+}
+
+async fn renew_anchor(
+    State(state): ApiState,
+    Path(anchor_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticate(&state, &headers, "renew_anchor", &body).await?;
+    ensure_issuer(&actor)?;
+    let actor_id = actor.id();
+    let is_root = actor.role() == ChainRole::ChainOwner;
+    let request: RenewAnchorBody = parse_body(&body)?;
+    let valid_until = request
+        .new_valid_until
+        .or(request.valid_until)
+        .ok_or_else(|| ApiError::invalid("valid_until or new_valid_until is required"))?;
+    commit(
+        &state,
+        &actor,
+        "renew_anchor",
+        json!({"anchor_id": anchor_id, "valid_until": valid_until}),
+        {
+            let anchor_id = anchor_id.clone();
+            move |state| {
+                let anchor = state.anchors.get_mut(&anchor_id).ok_or_else(|| {
+                    ApiError::not_found("ANCHOR_NOT_FOUND", format!("anchor {anchor_id} not found"))
+                })?;
+                if anchor.revoked {
+                    return Err(ApiError::conflict("ANCHOR_REVOKED", "anchor is revoked"));
+                }
+                if anchor.valid_until == 0 {
+                    return Err(ApiError::conflict(
+                        "ANCHOR_PERMANENT",
+                        "anchor is permanent",
+                    ));
+                }
+                if anchor.submitter_id != actor_id && !is_root {
+                    return Err(ApiError::forbidden(
+                        "only submitter or ChainOwner can renew",
+                    ));
+                }
+                if valid_until == 0 {
+                    return Err(ApiError::invalid("new valid_until must be > 0"));
+                }
+                anchor.valid_until = valid_until;
+                Ok(())
+            }
+        },
+    )
+    .await?;
+    state.emit(event(
+        "AnchorRenewed",
+        Some(anchor_id),
+        Some(actor_id),
+        json!({"valid_until": valid_until}),
+    ));
+    Ok(StatusCode::OK)
+}
+
+// ===== participants =====
+
+async fn list_participants(State(state): ApiState) -> Json<Vec<ParticipantRecord>> {
+    let snapshot = state.snapshot().await;
+    Json(snapshot.participants.values().cloned().collect())
+}
+
+async fn get_participant(
+    State(state): ApiState,
+    Path(participant_id): Path<u32>,
+) -> Result<Json<ParticipantRecord>, ApiError> {
+    let snapshot = state.snapshot().await;
+    snapshot
+        .participants
+        .get(&participant_id)
+        .cloned()
+        .map(Json)
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "PARTICIPANT_NOT_FOUND",
+                format!("participant {participant_id} not found"),
+            )
+        })
+}
+
+async fn get_participant_by_did(
+    State(state): ApiState,
+    Path(did): Path<String>,
+) -> Result<Json<ParticipantRecord>, ApiError> {
+    let snapshot = state.snapshot().await;
+    let id = snapshot
+        .did_participant
+        .get(&did)
+        .copied()
+        .ok_or_else(|| ApiError::not_found("PARTICIPANT_NOT_FOUND", "DID not bound"))?;
+    snapshot
+        .participants
+        .get(&id)
+        .cloned()
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("PARTICIPANT_NOT_FOUND", "participant missing"))
+}
+
+async fn get_participant_by_operator(
+    State(state): ApiState,
+    Path(operator): Path<String>,
+) -> Result<Json<ParticipantRecord>, ApiError> {
+    let snapshot = state.snapshot().await;
+    let id = snapshot
+        .account_participant
+        .get(&operator)
+        .copied()
+        .ok_or_else(|| ApiError::not_found("PARTICIPANT_NOT_FOUND", "operator not bound"))?;
+    snapshot
+        .participants
+        .get(&id)
+        .cloned()
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("PARTICIPANT_NOT_FOUND", "participant missing"))
+}
+
+async fn next_participant_id(State(state): ApiState) -> Json<NextParticipantIdResponse> {
+    let snapshot = state.snapshot().await;
+    Json(NextParticipantIdResponse {
+        participant_id: snapshot.next_participant_id(),
+    })
+}
+
+async fn register_participant(
+    State(state): ApiState,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = authenticate(&state, &headers, "register_participant", &body).await?;
+    ensure_root(&state, &actor)?;
+    let request: RegisterParticipantBody = parse_body(&body)?;
+    let signature = decode_signature_hex(&request.did_signature)?;
+    let expected = state.snapshot().await.next_participant_id();
+    let fields = RegistrationFields {
+        participant_id: expected,
+        controller_did: request.controller_did.clone(),
+        operator: request.operator.clone(),
+        chain_role: request.chain_role,
+        business_types: request.business_types.clone(),
+        authorized_domains: request.authorized_domains.clone(),
+    };
+    verify_registration_proof(&signature, &fields, now_unix(), DEFAULT_MAX_CLOCK_SKEW_SECS)?;
+    let record = build_participant_record(&fields)?;
+    let id = commit(
+        &state,
+        &actor,
+        "register_participant",
+        json!({
+            "participant_id": expected,
+            "controller_did": fields.controller_did,
+            "operator": fields.operator,
+            "chain_role": fields.chain_role
+        }),
+        move |state| {
+            if state.next_participant_id != expected {
+                return Err(ApiError::conflict(
+                    "PARTICIPANT_ID_MISMATCH",
+                    format!(
+                        "expected participant {expected}, next is {}",
+                        state.next_participant_id
+                    ),
+                ));
+            }
+            if state.did_participant.contains_key(&record.controller_did) {
+                return Err(ApiError::conflict(
+                    "DID_ALREADY_BOUND",
+                    "controller_did already bound",
+                ));
+            }
+            if state.account_participant.contains_key(&record.operator) {
+                return Err(ApiError::conflict(
+                    "OPERATOR_ALREADY_BOUND",
+                    "operator already bound",
+                ));
+            }
+            state
+                .did_participant
+                .insert(record.controller_did.clone(), record.participant_id);
+            state
+                .account_participant
+                .insert(record.operator.clone(), record.participant_id);
+            state.participants.insert(record.participant_id, record);
+            state.next_participant_id = state.next_participant_id.saturating_add(1);
+            Ok(expected)
+        },
+    )
+    .await?;
+    state.emit(event(
+        "ParticipantRegistered",
+        None,
+        Some(id),
+        json!({"controller_did": request.controller_did, "operator": request.operator, "chain_role": request.chain_role}),
+    ));
+    Ok((
+        StatusCode::CREATED,
+        Json(ParticipantIdResponse { participant_id: id }),
+    ))
+}
+
+async fn deactivate_participant(
+    State(state): ApiState,
+    Path(participant_id): Path<u32>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticate(&state, &headers, "deactivate_participant", &body).await?;
+    ensure_root(&state, &actor)?;
+    if participant_id == actor.id() {
+        return Err(ApiError::invalid("cannot deactivate the root chain owner"));
+    }
+    commit(
+        &state,
+        &actor,
+        "deactivate_participant",
+        json!({"participant_id": participant_id}),
+        move |state| {
+            let record = state.participants.get_mut(&participant_id).ok_or_else(|| {
+                ApiError::not_found(
+                    "PARTICIPANT_NOT_FOUND",
+                    format!("participant {participant_id} not found"),
+                )
+            })?;
+            record.active = false;
+            Ok(())
+        },
+    )
+    .await?;
+    state.emit(event(
+        "ParticipantDeactivated",
+        None,
+        Some(participant_id),
+        json!({}),
+    ));
+    Ok(StatusCode::OK)
+}
+
+#[derive(Debug, Deserialize)]
+struct DomainsBody {
+    domains: Vec<String>,
+}
+
+async fn update_domains(
+    State(state): ApiState,
+    Path(participant_id): Path<u32>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticate(&state, &headers, "update_authorized_domains", &body).await?;
+    ensure_self_or_root(&state, &actor, participant_id)?;
+    let request: DomainsBody = parse_body(&body)?;
+    commit(
+        &state,
+        &actor,
+        "update_authorized_domains",
+        json!({"participant_id": participant_id, "domains": request.domains}),
+        move |state| {
+            let record = state.participants.get_mut(&participant_id).ok_or_else(|| {
+                ApiError::not_found(
+                    "PARTICIPANT_NOT_FOUND",
+                    format!("participant {participant_id} not found"),
+                )
+            })?;
+            record.authorized_domains = request.domains;
+            Ok(())
+        },
+    )
+    .await?;
+    state.emit(event(
+        "ParticipantUpdated",
+        None,
+        Some(participant_id),
+        json!({"field": "authorized_domains"}),
+    ));
+    Ok(StatusCode::OK)
+}
+
+#[derive(Debug, Deserialize)]
+struct ControllerDidBody {
+    controller_did: Option<String>,
+    new_controller_did: Option<String>,
+    new_did_signature: Option<String>,
+}
+
+async fn update_controller_did(
+    State(state): ApiState,
+    Path(participant_id): Path<u32>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticate(&state, &headers, "update_controller_did", &body).await?;
+    ensure_self_or_root(&state, &actor, participant_id)?;
+    let request: ControllerDidBody = parse_body(&body)?;
+    let new_did = request
+        .new_controller_did
+        .or(request.controller_did)
+        .ok_or_else(|| ApiError::invalid("controller_did or new_controller_did is required"))?;
+    if let Some(signature) = request.new_did_signature.as_deref() {
+        let signature = decode_signature_hex(signature)?;
+        let proof = verify_controller_did_proof(
+            &signature,
+            participant_id,
+            now_unix(),
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+        )?;
+        if proof.new_controller_did.as_deref() != Some(new_did.as_str()) {
+            return Err(ApiError::unprocessable(
+                "INVALID_DID_SIGNATURE",
+                "proof DID mismatch",
+            ));
+        }
+    } else if actor.id() != participant_id {
+        return Err(ApiError::forbidden(
+            "root must use /force-controller-did with a new DID signature",
+        ));
+    }
+    let event_did = new_did.clone();
+    commit(
+        &state,
+        &actor,
+        "update_controller_did",
+        json!({"participant_id": participant_id, "new_controller_did": new_did}),
+        move |state| update_did_index(state, participant_id, &new_did),
+    )
+    .await?;
+    state.emit(event(
+        "ControllerDidUpdated",
+        None,
+        Some(participant_id),
+        json!({"controller_did": event_did}),
+    ));
+    Ok(StatusCode::OK)
+}
+
+async fn force_controller_did(
+    State(state): ApiState,
+    Path(participant_id): Path<u32>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticate(&state, &headers, "force_update_controller_did", &body).await?;
+    ensure_root(&state, &actor)?;
+    let request: ForceUpdateControllerDidBody = parse_body(&body)?;
+    let signature = decode_signature_hex(&request.new_did_signature)?;
+    let proof = verify_controller_did_proof(
+        &signature,
+        participant_id,
+        now_unix(),
+        DEFAULT_MAX_CLOCK_SKEW_SECS,
+    )?;
+    if proof.new_controller_did.as_deref() != Some(request.new_controller_did.as_str()) {
+        return Err(ApiError::unprocessable(
+            "INVALID_DID_SIGNATURE",
+            "proof DID mismatch",
+        ));
+    }
+    let new_did = request.new_controller_did.clone();
+    let event_did = new_did.clone();
+    commit(
+        &state,
+        &actor,
+        "force_update_controller_did",
+        json!({"participant_id": participant_id, "new_controller_did": new_did}),
+        move |state| update_did_index(state, participant_id, &new_did),
+    )
+    .await?;
+    state.emit(event(
+        "ControllerDidUpdated",
+        None,
+        Some(participant_id),
+        json!({"controller_did": event_did}),
+    ));
+    Ok(StatusCode::OK)
+}
+
+async fn update_operator(
+    State(state): ApiState,
+    Path(participant_id): Path<u32>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticate(&state, &headers, "update_operator", &body).await?;
+    ensure_root(&state, &actor)?;
+    let request: UpdateOperatorBody = parse_body(&body)?;
+    let signature = decode_signature_hex(&request.new_operator_signature)?;
+    let proof = verify_operator_rotation_proof(
+        &signature,
+        participant_id,
+        now_unix(),
+        DEFAULT_MAX_CLOCK_SKEW_SECS,
+    )?;
+    if proof.new_operator.as_deref() != Some(request.new_operator.as_str()) {
+        return Err(ApiError::unprocessable(
+            "INVALID_OPERATOR_SIGNATURE",
+            "proof operator mismatch",
+        ));
+    }
+    let new_operator = request.new_operator.clone();
+    let event_operator = new_operator.clone();
+    commit(
+        &state,
+        &actor,
+        "update_operator",
+        json!({"participant_id": participant_id, "new_operator": new_operator}),
+        move |state| update_operator_index(state, participant_id, &new_operator),
+    )
+    .await?;
+    state.emit(event(
+        "OperatorUpdated",
+        None,
+        Some(participant_id),
+        json!({"new_operator": event_operator}),
+    ));
+    Ok(StatusCode::OK)
+}
+
+fn update_did_index(
+    state: &mut ServiceState,
+    participant_id: u32,
+    new_did: &str,
+) -> Result<(), ApiError> {
+    if let Some(existing) = state.did_participant.get(new_did)
+        && *existing != participant_id
+    {
+        return Err(ApiError::conflict(
+            "DID_ALREADY_BOUND",
+            "controller_did already bound",
+        ));
+    }
+    let old_did = {
+        let record = state.participants.get(&participant_id).ok_or_else(|| {
+            ApiError::not_found(
+                "PARTICIPANT_NOT_FOUND",
+                format!("participant {participant_id} not found"),
+            )
+        })?;
+        if !record.active {
+            return Err(ApiError::conflict(
+                "PARTICIPANT_INACTIVE",
+                "participant inactive",
+            ));
+        }
+        record.controller_did.clone()
+    };
+    state.did_participant.remove(&old_did);
+    if let Some(record) = state.participants.get_mut(&participant_id) {
+        record.controller_did = new_did.to_string();
+    }
+    state
+        .did_participant
+        .insert(new_did.to_string(), participant_id);
+    Ok(())
+}
+
+fn update_operator_index(
+    state: &mut ServiceState,
+    participant_id: u32,
+    new_operator: &str,
+) -> Result<(), ApiError> {
+    if let Some(existing) = state.account_participant.get(new_operator)
+        && *existing != participant_id
+    {
+        return Err(ApiError::conflict(
+            "OPERATOR_ALREADY_BOUND",
+            "operator already bound",
+        ));
+    }
+    let old_operator = {
+        let record = state.participants.get(&participant_id).ok_or_else(|| {
+            ApiError::not_found(
+                "PARTICIPANT_NOT_FOUND",
+                format!("participant {participant_id} not found"),
+            )
+        })?;
+        if !record.active {
+            return Err(ApiError::conflict(
+                "PARTICIPANT_INACTIVE",
+                "participant inactive",
+            ));
+        }
+        record.operator.clone()
+    };
+    state.account_participant.remove(&old_operator);
+    if let Some(record) = state.participants.get_mut(&participant_id) {
+        record.operator = new_operator.to_string();
+    }
+    state
+        .account_participant
+        .insert(new_operator.to_string(), participant_id);
+    Ok(())
+}
+
+// ===== types =====
+
+async fn register_anchor_type(
+    State(state): ApiState,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticate(&state, &headers, "register_anchor_type", &body).await?;
+    ensure_root(&state, &actor)?;
+    let request: RegisterAnchorTypeBody = parse_body(&body)?;
+    let anchor_type = request.anchor_type.clone();
+    commit(
+        &state,
+        &actor,
+        "register_anchor_type",
+        json!({"anchor_type": anchor_type}),
+        move |state| {
+            state.anchor_types.insert(anchor_type);
+            Ok(())
+        },
+    )
+    .await?;
+    state.emit(event(
+        "AnchorTypeRegistered",
+        None,
+        None,
+        json!({"anchor_type": request.anchor_type}),
+    ));
+    Ok(StatusCode::OK)
+}
+
+async fn register_business_type(
+    State(state): ApiState,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticate(&state, &headers, "register_business_type", &body).await?;
+    ensure_root(&state, &actor)?;
+    #[derive(Deserialize)]
+    struct Body {
+        business_type: BusinessType,
+    }
+    let request: Body = parse_body(&body)?;
+    let business_type = request.business_type;
+    commit(
+        &state,
+        &actor,
+        "register_business_type",
+        json!({"business_type": business_type}),
+        move |state| {
+            state.business_types.insert(business_type);
+            Ok(())
+        },
+    )
+    .await?;
+    state.emit(event(
+        "BusinessTypeRegistered",
+        None,
+        None,
+        json!({"business_type": business_type}),
+    ));
+    Ok(StatusCode::OK)
+}
+
+// ===== delegated anchor =====
+
+async fn submit_delegated_anchor(
+    State(state): ApiState,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = authenticate(&state, &headers, "submit_delegated_anchor", &body).await?;
+    ensure_root(&state, &actor)?;
+    let request: DelegatedAnchorBody = parse_body(&body)?;
+    let authorization = decode_signature_hex(&request.authorization_signature)?;
+    let now = now_unix();
+    verify_delegation_authorization(
+        &authorization,
+        &request.issuer_did,
+        &request.vc_hash,
+        actor.did(),
+        actor.operator(),
+        now,
+        DEFAULT_MAX_CLOCK_SKEW_SECS,
+    )?;
+    validate_delegated_anchor(
+        &request.issuer_did,
+        &request.subject_did,
+        &request.vc_type,
+        &request.vc_hash,
+        request.valid_until,
+        now,
+    )?;
+    if !state.config.issuer_allowed(&request.vc_type) {
+        return Err(ApiError::forbidden(
+            "issuer is not authorized for this VC type",
+        ));
+    }
+    let payload_hash = delegated_anchor_payload_hash(
+        &request.issuer_did,
+        &request.subject_did,
+        &request.vc_type,
+        &request.vc_hash,
+    )?;
+    let issuer_did = request.issuer_did.clone();
+    let subject_did = request.subject_did.clone();
+    let vc_type = request.vc_type.clone();
+    let vc_hash = request.vc_hash.clone();
+    let valid_until = request.valid_until;
+    let actor_did = actor.did().to_string();
+    let actor_id = actor.id();
+    let issuer_did_for_closure = issuer_did.clone();
+    let issuer_did_for_event = issuer_did.clone();
+    let actor_did_for_closure = actor_did.clone();
+    let actor_did_for_event = actor_did.clone();
+    let anchor_id = commit(
+        &state,
+        &actor,
+        "submit_delegated_anchor",
+        json!({
+            "issuer_did": issuer_did,
+            "subject_did": subject_did,
+            "vc_type": vc_type,
+            "vc_hash": vc_hash,
+            "valid_until": valid_until
+        }),
+        move |state| {
+            if !state.anchor_types.contains(&AnchorType::IssuedVc) {
+                return Err(ApiError::conflict(
+                    "ANCHOR_TYPE_NOT_REGISTERED",
+                    "IssuedVc is not registered",
+                )
+                .with_details(json!({"anchor_type": AnchorType::IssuedVc})));
+            }
+            state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
+            let anchor_id = format!("0x{:064x}", state.next_anchor_seq);
+            let record = build_delegated_anchor_record(
+                anchor_id.clone(),
+                actor_id,
+                &issuer_did_for_closure,
+                payload_hash,
+                valid_until,
+                now,
+                &actor_did_for_closure,
+            );
+            state.anchors.insert(anchor_id.clone(), record);
+            Ok(anchor_id)
+        },
+    )
+    .await?;
+    state.emit(event(
+        "AnchorCreated",
+        Some(anchor_id.clone()),
+        Some(actor_id),
+        json!({
+            "anchor_type": "IssuedVc",
+            "issuer_did": issuer_did_for_event,
+            "delegated_by_did": actor_did_for_event
+        }),
+    ));
+    Ok((StatusCode::CREATED, Json(AnchorIdResponse { anchor_id })))
+}
+
+// The remaining endpoints are implemented in this module below.
+
+// ===== DIDs =====
+
+#[derive(Debug, Serialize)]
+struct DidDto {
+    did: String,
+    method: &'static str,
+    doc_hash: Option<String>,
+    owner: Option<String>,
+    block_number: Option<u64>,
+}
+
+fn did_dto(record: &DidRecord) -> DidDto {
+    let method = if record.did.starts_with("did:key:") {
+        "key"
+    } else if record.did.starts_with("did:peer:") {
+        "peer"
+    } else {
+        "web"
+    };
+    DidDto {
+        did: record.did.clone(),
+        method,
+        doc_hash: record.doc_hash.clone(),
+        owner: record.owner.clone(),
+        block_number: record.block_number,
+    }
+}
+
+async fn get_did(
+    State(state): ApiState,
+    Path(did): Path<String>,
+) -> Result<Json<DidDto>, ApiError> {
+    let snapshot = state.snapshot().await;
+    snapshot
+        .dids
+        .get(&did)
+        .map(|record| Json(did_dto(record)))
+        .ok_or_else(|| ApiError::not_found("DID_NOT_FOUND", "DID record not found"))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateDidBody {
+    did: String,
+    doc_hash: Option<String>,
+    owner: Option<String>,
+}
+
+async fn create_did(
+    State(state): ApiState,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticate(&state, &headers, "create_did", &body).await?;
+    let request: CreateDidBody = parse_body(&body)?;
+    if actor.did() != request.did {
+        ensure_root(&state, &actor)?;
+    }
+    let owner = request.owner.unwrap_or_else(|| actor.did().to_string());
+    let did = request.did.clone();
+    let doc_hash = request.doc_hash.clone();
+    commit(
+        &state,
+        &actor,
+        "create_did",
+        json!({"did": did, "doc_hash": doc_hash}),
+        move |state| {
+            if state.dids.contains_key(&did) {
+                return Err(ApiError::conflict(
+                    "DID_ALREADY_EXISTS",
+                    "DID record exists",
+                ));
+            }
+            state.dids.insert(
+                did.clone(),
+                DidRecord {
+                    did,
+                    doc_hash,
+                    owner: Some(owner),
+                    block_number: None,
+                },
+            );
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateDidBody {
+    doc_hash: Option<String>,
+    new_hash: Option<String>,
+}
+
+async fn update_did(
+    State(state): ApiState,
+    Path(did): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticate(&state, &headers, "update_did", &body).await?;
+    if actor.did() != did {
+        ensure_root(&state, &actor)?;
+    }
+    let request: UpdateDidBody = parse_body(&body)?;
+    let new_hash = request
+        .new_hash
+        .or(request.doc_hash)
+        .ok_or_else(|| ApiError::invalid("new_hash or doc_hash is required"))?;
+    let event_did = did.clone();
+    commit(
+        &state,
+        &actor,
+        "update_did",
+        json!({"did": did, "doc_hash": new_hash}),
+        move |state| {
+            let record = state
+                .dids
+                .get_mut(&did)
+                .ok_or_else(|| ApiError::not_found("DID_NOT_FOUND", "DID record not found"))?;
+            record.doc_hash = Some(new_hash);
+            Ok(())
+        },
+    )
+    .await?;
+    state.emit(event("DidUpdated", None, None, json!({"did": event_did})));
+    Ok(StatusCode::OK)
+}
+
+async fn delete_did(
+    State(state): ApiState,
+    Path(did): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticate(&state, &headers, "delete_did", &body).await?;
+    if actor.did() != did {
+        ensure_root(&state, &actor)?;
+    }
+    let event_did = did.clone();
+    commit(
+        &state,
+        &actor,
+        "delete_did",
+        json!({"did": did}),
+        move |state| {
+            state
+                .dids
+                .remove(&did)
+                .ok_or_else(|| ApiError::not_found("DID_NOT_FOUND", "DID record not found"))?;
+            Ok(())
+        },
+    )
+    .await?;
+    state.emit(event("DidDeleted", None, None, json!({"did": event_did})));
+    Ok(StatusCode::OK)
+}
+
+// ===== audit / snapshot / metrics =====
+
+async fn list_audit(
+    State(state): ApiState,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let from = parse_query_u64(&query, "from")?;
+    let to = parse_query_u64(&query, "to")?;
+    let after_id = parse_query_i64(&query, "after_id")?;
+    let limit = parse_query_usize(&query, "limit")?
+        .unwrap_or(100)
+        .min(state.config.audit.max_query_limit)
+        .max(1);
+    let entries = state.db.list_audit(from, to, after_id, limit)?;
+    let next_after_id = entries.last().map(|entry| entry.id);
+    Ok(Json(json!({
+        "entries": entries,
+        "head": state.audit_head().await,
+        "next_after_id": next_after_id,
+    })))
+}
+
+async fn audit_head(State(state): ApiState) -> Json<Value> {
+    Json(json!({"head": state.audit_head().await}))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Snapshot {
+    version: String,
+    exported_at: u64,
+    state: ServiceState,
+    state_hash: String,
+    audit_head: String,
+    audit: Vec<AuditEntry>,
+}
+
+async fn snapshot(State(state): ApiState, headers: HeaderMap) -> Result<Json<Snapshot>, ApiError> {
+    require_admin(&state, &headers)?;
+    let snapshot_state = state.snapshot().await;
+    let audit = if state.config.snapshot.include_audit {
+        state.db.list_audit(None, None, None, 10_000)?
+    } else {
+        Vec::new()
+    };
+    let state_hash = snapshot_state.hash();
+    Ok(Json(Snapshot {
+        version: "chain-owner-snapshot/1".into(),
+        exported_at: now_unix(),
+        state: snapshot_state,
+        state_hash,
+        audit_head: state.audit_head().await,
+        audit,
+    }))
+}
+
+async fn restore(
+    State(state): ApiState,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&state, &headers)?;
+    let snapshot: Snapshot = parse_body(&body)?;
+    if snapshot.version != "chain-owner-snapshot/1" {
+        return Err(ApiError::invalid("unsupported snapshot version"));
+    }
+    let computed = snapshot.state.hash();
+    if computed != snapshot.state_hash {
+        return Err(ApiError::invalid("snapshot state_hash mismatch"));
+    }
+    if !snapshot.audit.is_empty() {
+        crate::audit::verify_chain(&snapshot.audit, &snapshot.audit_head)
+            .map_err(ApiError::invalid)?;
+    }
+    snapshot
+        .state
+        .validate_root(&state.config.service.root_controller)
+        .map_err(ApiError::invalid)?;
+    let mut guard = state.state.write().await;
+    let before_hash = guard.hash();
+    *guard = snapshot.state;
+    let after_hash = guard.hash();
+    let head = state.audit_head.read().await.clone();
+    let id = state.db.next_audit_id()?;
+    let entry = AuditEntry::new(
+        id,
+        "restore".into(),
+        "admin".into(),
+        "service:admin".into(),
+        json!({"version": snapshot.version}),
+        AuditResult::Success,
+        before_hash,
+        after_hash.clone(),
+        head,
+    );
+    state.db.save(&guard, &after_hash, Some(&entry))?;
+    *state.audit_head.write().await = entry.hash;
+    Ok(StatusCode::OK)
+}
+
+async fn metrics(State(state): ApiState) -> impl IntoResponse {
+    let snapshot = state.snapshot().await;
+    let body = format!(
+        "# HELP chain_owner_anchors_total Number of anchors.\n\
+         # TYPE chain_owner_anchors_total gauge\n\
+         chain_owner_anchors_total {}\n\
+         # HELP chain_owner_participants_total Number of participants.\n\
+         # TYPE chain_owner_participants_total gauge\n\
+         chain_owner_participants_total {}\n\
+         # HELP chain_owner_audit_head_info Audit head.\n\
+         # TYPE chain_owner_audit_head_info gauge\n\
+         chain_owner_audit_head_info{{head=\"{}\"}} 1\n",
+        snapshot.anchors.len(),
+        snapshot.participants.len(),
+        state.audit_head().await,
+    );
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4",
+        )],
+        body,
+    )
+}
+
+fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    let expected = state
+        .config
+        .admin_token()
+        .ok_or_else(|| ApiError::unavailable("admin token is not configured"))?;
+    let header = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError::unauthorized("missing Authorization header"))?;
+    let token = header
+        .strip_prefix("Bearer ")
+        .ok_or_else(|| ApiError::unauthorized("Authorization must be Bearer <token>"))?;
+    if token != expected {
+        return Err(ApiError::unauthorized("invalid admin token"));
+    }
+    Ok(())
+}
+
+fn parse_query_u64(query: &HashMap<String, String>, key: &str) -> Result<Option<u64>, ApiError> {
+    query
+        .get(key)
+        .map(|value| value.parse::<u64>())
+        .transpose()
+        .map_err(|error| ApiError::invalid(format!("{key}: {error}")))
+}
+
+fn parse_query_i64(query: &HashMap<String, String>, key: &str) -> Result<Option<i64>, ApiError> {
+    query
+        .get(key)
+        .map(|value| value.parse::<i64>())
+        .transpose()
+        .map_err(|error| ApiError::invalid(format!("{key}: {error}")))
+}
+
+fn parse_query_usize(
+    query: &HashMap<String, String>,
+    key: &str,
+) -> Result<Option<usize>, ApiError> {
+    query
+        .get(key)
+        .map(|value| value.parse::<usize>())
+        .transpose()
+        .map_err(|error| ApiError::invalid(format!("{key}: {error}")))
+}
+
+async fn genesis(State(state): ApiState) -> Json<Value> {
+    let snapshot = state.snapshot().await;
+    let anchors: Vec<&AnchorRecord> = snapshot.anchors.values().collect();
+    let participants: Vec<&ParticipantRecord> = snapshot.participants.values().collect();
+    let anchor_types: Vec<&str> = snapshot
+        .anchor_types
+        .iter()
+        .map(AnchorType::as_str)
+        .collect();
+    Json(json!({
+        "participants": participants,
+        "account_participant": snapshot.account_participant,
+        "did_participant": snapshot.did_participant,
+        "next_participant_id": snapshot.next_participant_id,
+        "anchors": anchors,
+        "anchor_types": anchor_types,
+    }))
+}
