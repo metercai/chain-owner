@@ -29,10 +29,9 @@ centralized-chain-service
 | 选择性披露兼容 | ✅ `anchor_payload_hash` / `vc_hash` 与 did-sdk 对齐 |
 | 多实例 HA | ⏭️ v1.1 |
 
-- 初始化计划：[`docs/00-initialization-plan-v1.md`](docs/00-initialization-plan-v1.md)
-- 接口契约（M1 冻结）：[`docs/ChainOwnerSdk-Interface-Contract.md`](docs/ChainOwnerSdk-Interface-Contract.md)、[`docs/CentralizedChain-Service-Contract.md`](docs/CentralizedChain-Service-Contract.md)
-- 依赖修订意见书：[`docs/10-chain-sdk-revision-request-v1.md`](docs/10-chain-sdk-revision-request-v1.md)、[`docs/11-did-sdk-revision-request-v1.md`](docs/11-did-sdk-revision-request-v1.md)
-- 验收记录：[`docs/Acceptance-v0.1.md`](docs/Acceptance-v0.1.md)
+- 接口契约（v0.1 冻结）：
+  [`docs/ChainOwnerSdk-Interface-Contract.md`](docs/ChainOwnerSdk-Interface-Contract.md)、
+  [`docs/CentralizedChain-Service-Contract.md`](docs/CentralizedChain-Service-Contract.md)
 - v0.1 已知限制：Chain 写链、`EmbeddedChainOwner` 状态适配器、PostgreSQL/多实例 HA 延后到 v0.2。
 
 ## 快速开始

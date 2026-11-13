@@ -1,25 +1,25 @@
-# 中心化模拟链服务接口契约（v0.1，M1 冻结）
+# Centralized Chain Service Interface Contract (v0.1, frozen at M1)
 
-| 项 | 内容 |
+| Item | Value |
 |---|---|
-| 包 | `centralized-chain-service` v0.1.0，二进制 `centralized-state-service` |
-| 状态 | M1 契约冻结；M4/M5 已实现；C16 延后 |
-| 规范来源 | `docs/00-initialization-plan-v1.md`、`06-中心化模拟链独立服务规格书1.md` |
-| 兼容目标 | `chain-sdk` v0.1.1 的 `Centralized` 客户端；`did-sdk` v0.2.1 的 DID 只读；`chain-owner-sdk` 治理调用 |
-| 端点 | 单一 HTTP/WS 端点（默认 `127.0.0.1:8080`） |
+| Package | `centralized-chain-service` v0.1.0; binary `centralized-state-service` |
+| Status | Contract frozen at M1; M4/M5 implemented; C16 deferred |
+| Design inputs | DID+VC trust-chain architecture, centralized simulation-chain specification |
+| Compatibility | `chain-sdk` v0.1.1 `Centralized` clients; `did-sdk` v0.2.1 DID reads; `chain-owner-sdk` governance calls |
+| Endpoint | A single HTTP/WS endpoint (default `127.0.0.1:8080`) |
 
-## 1. 设计原则
+## 1. Design Principles
 
-1. 与 `pallet-anchor` / `pallet-participant` / `pallet-did` 的语义同构；
-2. 与 `chain-sdk` 的线协议逐字节兼容；
-3. 所有写操作有签名、有权限检查、有审计；
-4. 一个端点；SDK 切换 `Mock/Centralized/Chain` 只改配置；
-5. 状态可导出为链创世格式；
-6. 服务内嵌 `chain-owner-sdk` 治理引擎，不走 HTTP 回环。
+1. Semantics mirror `pallet-anchor`, `pallet-participant` and `pallet-did`.
+2. The wire protocol is byte-compatible with `chain-sdk`.
+3. Every write is signed, permission-checked and audited.
+4. A single endpoint; switching `Mock/Centralized/Chain` only changes configuration.
+5. State can be exported in chain-genesis form.
+6. The service embeds `chain-owner-sdk` governance logic in-process; there is no HTTP loopback.
 
-## 2. 线协议
+## 2. Wire Protocol
 
-### 2.1 写请求签名（chain-sdk 兼容）
+### 2.1 Write-request signature (chain-sdk compatible)
 
 ```text
 payload = op || "\n" || chain_sdk::canonical_json(body)
@@ -29,23 +29,25 @@ headers:
   x-chain-op:        <op>
 ```
 
-- `x-chain-signer` 解析为 SS58 → AccountId32 → `account_participant`；
-- 验签用 `keyvault_core::crypto::sr25519::verify`；
-- `op` 使用操作名（`create_anchor`、`renew_anchor` 等）；
-- body 回退：无 `x-chain-*` 头且 body 含 `signature` 时，按
-  `op || "\n" || canonical_json(body without signature)` 验签；头优先。
+- Parse `x-chain-signer` as SS58, then AccountId32, then look up `account_participant`.
+- Verify with `keyvault_core::crypto::sr25519::verify`.
+- `op` is the operation name (`create_anchor`, `renew_anchor`, etc.).
+- Body fallback: if no `x-chain-*` headers are present and the body contains `signature`,
+  verify `op || "\n" || canonical_json(body without signature)`. Headers take precedence.
 
-### 2.2 错误体
+### 2.2 Error body
 
 ```json
 {"code":"ANCHOR_PERMANENT","message":"...","request_id":"...","details":{}}
 ```
 
-状态码：400 参数/格式，401 未认证，403 角色/root，404 不存在，409 状态冲突，422 证明无效/过期，500 内部，503 不可用。错误体读取上限 16 KiB。
+Status codes: 400 invalid argument/format, 401 unauthenticated, 403 role/root failure,
+404 not found, 409 state conflict, 422 invalid/expired proof, 500 internal, 503 unavailable.
+The error body read limit is 16 KiB.
 
-### 2.3 事件
+### 2.3 Events
 
-WebSocket `/events` 每帧一个 JSON 对象，**超集**：
+WebSocket `/events` sends one JSON object per frame. Frames are a **superset**:
 
 ```json
 {
@@ -60,151 +62,168 @@ WebSocket `/events` 每帧一个 JSON 对象，**超集**：
 }
 ```
 
-`chain-sdk::EventData` 可反序列化；规格书消费者可用 `event`/`data`/`timestamp`。
+`chain-sdk::EventData` can deserialize the frame; specification consumers can use
+`event`/`data`/`timestamp`. Delivery is best-effort and has no replay in v0.1.
 
-## 3. 接口
+## 3. API
 
-### 3.1 锚定
+### 3.1 Anchors
 
-| 方法 | 路径 | 权限 | 请求 | 响应 |
+| Method | Path | Permission | Request | Response |
 |---|---|---|---|---|
-| GET | `/anchors/{id}` | 公开 | — | `AnchorRecord`；404 |
-| GET | `/anchors?anchor_type=&type=&submitter_id=&issuer_did=` | 公开 | — | `Vec<AnchorRecord>` |
+| GET | `/anchors/{id}` | Public | — | `AnchorRecord`; 404 |
+| GET | `/anchors?anchor_type=&type=&submitter_id=&issuer_did=` | Public | — | `Vec<AnchorRecord>` |
 | POST | `/anchors` | Issuer/ChainOwner | `{anchor_type, payload_hash, valid_until, issuer_did?}` | `{anchor_id}` 201 |
-| POST | `/anchors/{id}/revoke` | submitter 或 ChainOwner | `{}` | 200 |
-| POST | `/anchors/{id}/renew` | submitter 或 ChainOwner | `{valid_until}` / `{new_valid_until}` | 200 |
+| POST | `/anchors/{id}/revoke` | Submitter or ChainOwner | `{}` | 200 |
+| POST | `/anchors/{id}/renew` | Submitter or ChainOwner | `{valid_until}` / `{new_valid_until}` | 200 |
 
-- `create_anchor`：`submitter_id=signer`，`issuer_did=signer.controller_did`，`delegated_by_did=null`；body 的不同 `issuer_did` → 403；未注册类型 → 409 `ANCHOR_TYPE_NOT_REGISTERED`；
-- `renew`：已撤销 409 `ANCHOR_REVOKED`；永久 409 `ANCHOR_PERMANENT`；`new_valid_until==0` 400。
+- `create_anchor`: `submitter_id = signer`, `issuer_did = signer.controller_did`,
+  `delegated_by_did = null`. A different body `issuer_did` returns 403; an unregistered
+  type returns 409 `ANCHOR_TYPE_NOT_REGISTERED`.
+- `renew`: revoked anchor → 409 `ANCHOR_REVOKED`; permanent anchor → 409
+  `ANCHOR_PERMANENT`; `new_valid_until == 0` → 400.
 
-### 3.2 参与方
+### 3.2 Participants
 
-| 方法 | 路径 | 权限 | 请求 |
+| Method | Path | Permission | Request |
 |---|---|---|---|
-| GET | `/participants/{id}` | 公开 | — |
-| GET | `/participants/by-did/{did}` | 公开 | — |
-| GET | `/participants/by-operator/{operator}` | 公开 | — |
-| GET | `/participants` | 公开 | — |
-| GET | `/participants/next-id` | 公开 | — |
+| GET | `/participants/{id}` | Public | — |
+| GET | `/participants/by-did/{did}` | Public | — |
+| GET | `/participants/by-operator/{operator}` | Public | — |
+| GET | `/participants` | Public | — |
+| GET | `/participants/next-id` | Public | — |
 | POST | `/participants` | root | `{controller_did, operator, chain_role, business_types, authorized_domains, did_signature}` |
 | POST | `/participants/{id}/deactivate` | root | `{}` |
-| POST | `/participants/{id}/domains` | self 或 root | `{domains}` |
-| POST | `/participants/{id}/controller-did` | self 或 root | `{controller_did}` / `{new_controller_did}` + 可选 proof |
+| POST | `/participants/{id}/domains` | self or root | `{domains}` |
+| POST | `/participants/{id}/controller-did` | self or root | `{controller_did}` / `{new_controller_did}` + optional proof |
 | POST | `/participants/{id}/operator` | root | `{new_operator, new_operator_signature}` |
 | POST | `/participants/{id}/force-controller-did` | root | `{new_controller_did, new_did_signature}` |
 
-未命中一律 404。注册校验顺序：
+Misses return 404. Registration checks run in this order:
 
 ```text
-1. 验请求签名 + root（operator == root_controller 且 chain_role == ChainOwner）
-2. did_signature hex -> GovernanceProof；participant_id == next_participant_id
-3. 用 did:key 验 ParticipantRegistration-v1
-4. controller_did / operator 未绑定
-5. 事务写 ParticipantRecord + 双向索引 + next_id + 审计
+1. Verify the request signature and root (operator == root_controller and ChainOwner).
+2. Decode did_signature hex into GovernanceProof; participant_id == next_participant_id.
+3. Verify ParticipantRegistration-v1 with the did:key.
+4. Check controller_did / operator are not already bound.
+5. Write ParticipantRecord + both indexes + next id + audit in one transaction.
 ```
 
-创世参与方不校验 `did_signature`。
+Genesis participants do not require `did_signature`.
 
-### 3.3 类型
+### 3.3 Types
 
-| 方法 | 路径 | 权限 | 请求 |
+| Method | Path | Permission | Request |
 |---|---|---|---|
 | POST | `/anchor-types` | root | `{anchor_type}` |
 | POST | `/business-types` | root | `{business_type}` |
 
-已注册幂等返回 200。
+Registering an already-known type is idempotent and returns 200.
 
-### 3.4 DID
+### 3.4 DIDs
 
-| 方法 | 路径 | 权限 | 请求 |
+| Method | Path | Permission | Request |
 |---|---|---|---|
-| GET | `/dids/{did}` | 公开 | — → `DidRecord` 超集（含 `method`） |
-| POST | `/dids` | owner 或 root | `{did, doc_hash}` |
-| POST | `/dids/{did}/update` | owner 或 root | `{doc_hash}` / `{new_hash}` |
-| POST | `/dids/{did}/delete` | owner 或 root | — |
+| GET | `/dids/{did}` | Public | — → `DidRecord` superset including `method` |
+| POST | `/dids` | owner or root | `{did, doc_hash}` |
+| POST | `/dids/{did}/update` | owner or root | `{doc_hash}` / `{new_hash}` |
+| POST | `/dids/{did}/delete` | owner or root | — |
 
-响应示例：
+Example response:
 
 ```json
 {"did":"did:web:mail.example.com:issuer","method":"web","doc_hash":"blake2b:...","owner":"...","block_number":42}
 ```
 
-`chain-sdk` 忽略 `method`；`did-sdk` 必需 `method`。
+`chain-sdk` ignores `method`; `did-sdk` requires it.
 
-### 3.5 委托锚定
+### 3.5 Delegated Anchors
 
-| 方法 | 路径 | 权限 | 请求 |
+| Method | Path | Permission | Request |
 |---|---|---|---|
 | POST | `/delegated-anchors` | root | `{issuer_did, subject_did, vc_type, vc_hash, authorization_signature, valid_until}` |
 
-服务端：
+Server behavior:
 
-1. 验请求签名 + root；
-2. `authorization_signature`（hex）→ `did_sdk::DelegationAuthorization::from_bytes`；
-3. 独立验签（`signer_did` did:key）；
-4. 校验 signer/vc_hash/delegate DID/operator/timestamp；
-5. D4 `payload_hash`；
-6. 写 `AnchorRecord`：`IssuedVc`、`submitter_id=root`、`issuer_did=A_did`、`delegated_by_did=root_did`；
-7. 返回 `anchor_id`。
+1. Verify the request signature and root.
+2. Decode `authorization_signature` (hex) with
+   `did_sdk::DelegationAuthorization::from_bytes`.
+3. Independently verify with the `signer_did` did:key.
+4. Validate signer, `vc_hash`, delegate DID/operator and timestamp.
+5. Compute the D4 `payload_hash`.
+6. Write `AnchorRecord`: `IssuedVc`, `submitter_id = root`, `issuer_did = A_did`,
+   `delegated_by_did = root_did`.
+7. Return `anchor_id`.
 
-### 3.6 管理
+### 3.6 Administration
 
-| 方法 | 路径 | 说明 |
+| Method | Path | Description |
 |---|---|---|
 | GET | `/health` | `{healthy, block_number, detail?, version, next_participant_id, audit_head, state_hash}` |
-| WS | `/events` | 事件流 |
-| GET | `/audit-log?from=&to=&limit=&after_id=` | 审计查询（公开） |
-| GET | `/audit-log/head` | 哈希链头 |
-| POST | `/snapshot` | 导出快照（admin） |
-| POST | `/restore` | 恢复快照（admin） |
-| GET | `/metrics` | Prometheus 文本 |
-| GET | `/genesis` | 链创世格式导出 |
+| WS | `/events` | Event stream |
+| GET | `/audit-log?from=&to=&limit=&after_id=` | Public audit query |
+| GET | `/audit-log/head` | Hash-chain head |
+| POST | `/snapshot` | Export a snapshot (admin) |
+| POST | `/restore` | Restore a snapshot (admin) |
+| GET | `/metrics` | Prometheus text |
+| GET | `/genesis` | Chain-genesis format export |
 
-admin 使用 `Authorization: Bearer $CENTRALIZED_ADMIN_TOKEN`；未配置则 503。
+Admin endpoints use `Authorization: Bearer $CENTRALIZED_ADMIN_TOKEN`; if the token is not
+configured they return 503.
 
-## 4. 权限矩阵
+## 4. Permission Matrix
 
-| 操作 | 要求 |
+| Operation | Requirement |
 |---|---|
-| 读 | 公开 |
-| 锚定写 | active；Issuer/ChainOwner |
-| revoke/renew | submitter 或 ChainOwner |
-| domains/controller-did | self 或 root |
-| 注册/停用/operator/force-DID | root |
+| Reads | Public |
+| Anchor writes | Active; Issuer/ChainOwner |
+| revoke/renew | Submitter or ChainOwner |
+| domains/controller-did | Self or root |
+| register/deactivate/operator/force-DID | root |
 | anchor-types/business-types | root |
 | delegated-anchors | root |
-| snapshot/restore | admin token |
+| snapshot/restore | Admin token |
 
-`root_controller` 启动时必须是 `ChainOwner` 参与方；否则拒绝启动。`business_types` 不参与判定。
+`root_controller` must be an active `ChainOwner` participant at startup; otherwise the
+service fails to start. `business_types` is not consulted.
 
-## 5. 状态与审计
+## 5. State and Audit
 
-- 状态：`participants`、`anchors`、`account_participant`、`did_participant`、`dids`、`anchor_types`、`business_types`、`next_participant_id`、`next_anchor_seq`；
-- 存储：SQLite（WAL，事务写业务表 + 审计 + meta）；
-- `anchor_id = "0x" + 64 hex`（单调 seq）；
-- 审计条目：`{id,timestamp,operation,operator,operator_did,params,result,state_hash_before,state_hash_after,prev_hash,hash}`；
-- `hash = sha256(canonical_json(entry without hash))`；启动时重算整链；
-- 快照：`{version, exported_at, state, audit}`；恢复校验哈希链/索引/id 后单事务替换；
-- 创世导出：`{participants, account_participant, did_participant, next_participant_id, anchors, anchor_types}`。
+- State: `participants`, `anchors`, `account_participant`, `did_participant`, `dids`,
+  `anchor_types`, `business_types`, `next_participant_id`, `next_anchor_seq`.
+- Storage: SQLite (WAL). v0.1 stores one canonical state document plus `audit` and `meta`
+  tables; each write updates them in one transaction. Normalized tables are v0.2 work.
+- `anchor_id = "0x" + 64 hex` (monotonic sequence).
+- Audit entry:
+  `{id,timestamp,operation,operator,operator_did,params,result,state_hash_before,
+  state_hash_after,prev_hash,hash}`.
+- `hash = sha256(canonical_json(entry without hash))`. The chain is verified when a
+  snapshot is restored; a full startup re-verification is v0.2 work.
+- Snapshot: `{version, exported_at, state, state_hash, audit_head, audit}`.
+  Restore verifies `state_hash`, the audit chain (when included), indexes and ids, then
+  replaces state in one transaction and appends a `restore` audit entry.
+- Genesis export:
+  `{participants, account_participant, did_participant, next_participant_id, anchors,
+  anchor_types}` via `GET /genesis`.
 
-## 6. 验收
+## 6. Acceptance
 
-| 编号 | 状态 | 说明 |
+| ID | Status | Notes |
 |---|---|---|
-| C1 锚定接口 | ✅ | 读/写/撤销/续期 |
-| C2 参与方接口 | ✅ | 全部 |
-| C3 DID 接口 | ✅ | 超集 `method` |
-| C4 委托锚定 | ✅ | 仅 root；三字段 |
-| C5 错误码 | ✅ | 结构化错误体 |
-| C6 事件 | ✅ | 超集帧；WS e2e |
-| C7 权限 | ✅ | 见 §4 |
-| C8 双向索引 | ✅ | 注册/轮换/恢复 |
-| C9 business_types | ✅ | 不鉴权 |
-| C10 创世 | ✅ | `participant_id=0` ChainOwner |
-| C11 审计 | ✅ | 哈希链 + 恢复校验 |
-| C12 快照 | ✅ | 含双向索引 + state_hash |
-| C13 恢复 | ✅ | 校验 state_hash/audit + 追加 restore |
-| C14 单端点 | ✅ | SDK 只配一个 endpoint |
-| C15 一致性 | ✅ | Mock/服务各自 e2e；跨后端语义一致 |
-| C16 HA | ⏭️ v1.1 | PostgreSQL/多实例延后 |
-| C17 迁移链 | ✅ | `GET /genesis` 导出格式；不启动链 |
+| C1 Anchor API | ✅ | Read/write/revoke/renew |
+| C2 Participant API | ✅ | Complete |
+| C3 DID API | ✅ | Superset `method` |
+| C4 Delegated anchors | ✅ | Root only; three fields |
+| C5 Error codes | ✅ | Structured error body |
+| C6 Events | ✅ | Superset frames; WebSocket e2e |
+| C7 Permissions | ✅ | See §4 |
+| C8 Bidirectional indexes | ✅ | Registration/rotation/restore |
+| C9 `business_types` | ✅ | Not used for authorization |
+| C10 Genesis | ✅ | `participant_id=0` ChainOwner |
+| C11 Audit | ✅ | Hash chain + restore verification |
+| C12 Snapshot | ✅ | Includes indexes + `state_hash` |
+| C13 Restore | ✅ | Verifies state/audit + appends restore entry |
+| C14 Single endpoint | ✅ | SDKs use one endpoint |
+| C15 Consistency | ✅ | Mock/service e2e; cross-backend semantics |
+| C16 HA | ⏭️ v1.1 | PostgreSQL/multi-instance deferred |
+| C17 Chain migration | ✅ | `GET /genesis` format; chain not started |

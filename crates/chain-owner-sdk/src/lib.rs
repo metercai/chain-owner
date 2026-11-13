@@ -6,10 +6,10 @@
 //!
 //! # Status
 //!
-//! M1 freezes the shared domain: canonical JSON, governance proofs, pure
-//! governance rules and the did-sdk delegation authorization integration.
-//! Mock/Centralized/Chain backends and the embedded engine are implemented in
-//! M2–M5 per `docs/00-initialization-plan-v1.md`.
+//! The shared domain is canonical JSON, governance proofs, pure governance
+//! rules and the did-sdk delegation authorization integration. Mock,
+//! Centralized and Chain-POC backends are implemented; the contract lives in
+//! `docs/ChainOwnerSdk-Interface-Contract.md`.
 //!
 //! # Boundaries
 //!

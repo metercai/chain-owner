@@ -3,13 +3,15 @@
 中心化模拟链独立 HTTP 服务，二进制 `centralized-state-service`。
 
 - 对 `chain-sdk` / `chain-owner-sdk` / `did-sdk` 的 `Centralized` 模式提供单一端点；
-- 内嵌 `chain-owner-sdk` 的治理引擎（同进程，不走 HTTP 回环）；
-- 当前状态：M0 仅 `GET /health`；SQLite、审计、治理、事件在 M4/M5 实现。
+- 在进程内复用 `chain-owner-sdk` 的治理/证明规则，不走 HTTP 回环；
+- 能力：锚定、参与方、DID、类型注册、治理、委托锚定、审计、事件、快照/恢复、创世导出、metrics；
+- 存储：单实例 SQLite（v0.1）；多实例 HA 延后 v1.1。
 
 ```bash
-cargo run -p centralized-chain-service --bin centralized-state-service
+cp configs/centralized-chain.toml.example centralized-chain.toml
+cargo run -p centralized-chain-service --bin centralized-state-service -- --config centralized-chain.toml
 curl http://127.0.0.1:8080/health
 ```
 
-`CENTRALIZED_LISTEN` 可覆盖监听地址（默认 `127.0.0.1:8080`）。
-接口契约与验收见 [`docs/00-initialization-plan-v1.md`](../../docs/00-initialization-plan-v1.md)。
+配置中的 `[service].listen` 控制监听地址。
+接口契约：[`docs/CentralizedChain-Service-Contract.md`](../../docs/CentralizedChain-Service-Contract.md)。

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M0 contract guards. The full guard set is added as contracts are frozen in M1.
+# v0.1 contract guards.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -12,8 +12,7 @@ test -f configs/chain-owner-sdk.toml.example
 test -f configs/centralized-chain.toml.example
 test -f docs/ChainOwnerSdk-Interface-Contract.md
 test -f docs/CentralizedChain-Service-Contract.md
-test -f docs/Wire-Compatibility.md
-test -f docs/openapi.yaml
+test "$(find docs -maxdepth 1 -type f | wc -l | tr -d ' ')" = "2"
 
 grep -q 'pub trait ChainOwnerSdk' crates/chain-owner-sdk/src/sdk.rs
 grep -q 'pub struct EmbeddedChainOwner' crates/chain-owner-sdk/src/embedded.rs

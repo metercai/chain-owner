@@ -4,7 +4,11 @@
 
 - 依赖：`chain-sdk` v0.1.1、`did-sdk` v0.2.1、`keyvault-core` v0.2.1；
 - 形态：库（无运行时、无 `main`），可被中心化服务或未来链主节点内嵌；
-- 当前状态：M0 骨架；契约与后端在 M1–M5 实现。
+- 后端：`Mock` / `Centralized` 完整；`Chain` 为 POC（健康/门禁，写链 `Unsupported`）；
+- 能力：注册/停用参与方、类型注册、operator/DID 轮换、委托锚定、owner 断言；
+- 契约：[`docs/ChainOwnerSdk-Interface-Contract.md`](../../docs/ChainOwnerSdk-Interface-Contract.md)。
 
-接口契约与验收见仓库根目录的
-[`docs/00-initialization-plan-v1.md`](../../docs/00-initialization-plan-v1.md)。
+```bash
+cargo run -p chain-owner-sdk --example mini_cli -- init-keys ./configs/chain-owner-sdk.toml
+cargo run -p chain-owner-sdk --example mini_cli -- check ./configs/chain-owner-sdk.toml
+```

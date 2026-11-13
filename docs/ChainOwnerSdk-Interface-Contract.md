@@ -1,33 +1,39 @@
-# ChainOwnerSdk 接口契约（v0.1，M1 冻结）
+# ChainOwnerSdk Interface Contract (v0.1, frozen at M1)
 
-| 项 | 内容 |
+| Item | Value |
 |---|---|
-| 包 | `chain-owner-sdk` v0.1.0 |
-| 状态 | M1 契约冻结；M2/M3 已实现 Mock/Centralized；M6 实现 Chain POC |
-| 依赖 | `chain-sdk` v0.1.1、`did-sdk` v0.2.1、`keyvault-core` v0.2.1 |
-| 规范来源 | `docs/00-initialization-plan-v1.md`、`03-ChainOwnerSdk接口契约与实现规格书1.md` |
-| 变更规则 | 破坏性变更必须升 minor 并保留兼容层；v0.1 只允许 additive |
+| Package | `chain-owner-sdk` v0.1.0 |
+| Status | Contract frozen at M1; Mock/Centralized implemented (M2/M3); Chain POC (M6) |
+| Dependencies | `chain-sdk` v0.1.1, `did-sdk` v0.2.1, `keyvault-core` v0.2.1 |
+| Design inputs | DID+VC trust-chain architecture, ChainOwnerSdk specification |
+| Change rule | Breaking changes require a minor version bump and a compatibility layer; v0.1 accepts additive changes only |
 
-## 1. 定位与边界
+## 1. Scope and Boundaries
 
-`chain-owner-sdk` 是链主（身份服务商）专用库：
+`chain-owner-sdk` is a library for the chain owner (identity service provider):
 
-- 包装 `Arc<dyn ChainSdk>`（内部角色固定 `Issuer`），复用锚定读/写、参与方查询、DID 解析、事件；
-- 额外暴露治理：注册/停用参与方、锚定类型注册、operator 轮换、强制 DID 轮换、委托锚定；
-- 管理链主两类密钥：`chain-account/`（sr25519）+ `participant-did/`（ed25519）；
-- 不存储 VC（归 `did-sdk`）；
-- 不把治理方法加入 `chain_sdk::ChainSdk`；
-- 不启动运行时，不假设进程形态，可被中心化服务或未来链主节点内嵌。
+- wraps an `Arc<dyn ChainSdk>` whose role is fixed to `Issuer`, reusing anchor reads/writes,
+  participant queries, DID resolution and events;
+- adds governance: participant registration/deactivation, anchor-type registration,
+  operator rotation, forced controller-DID rotation and delegated anchoring;
+- manages the chain owner's two key namespaces: `chain-account/` (sr25519) and
+  `participant-did/` (ed25519);
+- does not store VCs (VC storage belongs to `did-sdk`);
+- does not add governance methods to `chain_sdk::ChainSdk`;
+- does not start a runtime or assume a process shape; it can be embedded in the
+  centralized service or a future chain-owner node.
 
-三层权限检查：
+Three authorization layers:
 
-1. **SDK/配置层**：链主参与方记录 `chain_role == ChainOwner` 且 active；
-2. **证明层**：目标参与方/新 operator/新 DID/用户 A 的签名、时间窗、目标 id；
-3. **提交层**：服务端校验 `operator == root_controller`；链上校验 extrinsic signer。
+1. **SDK/configuration**: the owner participant has `chain_role == ChainOwner` and is active.
+2. **Proof**: signatures, timestamps and target ids for the new participant, new operator,
+   new controller DID or user A.
+3. **Submission**: the service checks `operator == root_controller`; the chain checks the
+   extrinsic signer.
 
-`business_types` 永远不参与以上判定。
+`business_types` never participates in any of these checks.
 
-## 2. 公开 trait（M2 起实现）
+## 2. Public Trait
 
 ```rust
 #[async_trait]
@@ -65,7 +71,7 @@ pub trait ChainOwnerSdk: Send + Sync {
         new_did_signature: &[u8],
     ) -> Result<(), ChainOwnerError>;
 
-    /// `authorization_signature` = did-sdk `DelegationAuthorization::to_bytes()`.
+    /// `authorization_signature` is `did_sdk::DelegationAuthorization::to_bytes()`.
     async fn submit_delegated_anchor(
         &self,
         issuer_did: &str,
@@ -76,7 +82,7 @@ pub trait ChainOwnerSdk: Send + Sync {
         valid_until: u64,
     ) -> Result<String, ChainOwnerError>;
 
-    // v0.1 extensions (additive)
+    // v0.1 additive extensions
     async fn next_participant_id(&self) -> Result<u32, ChainOwnerError>;
 
     async fn prepare_registration(
@@ -96,15 +102,35 @@ pub trait ChainOwnerSdk: Send + Sync {
 }
 ```
 
-工厂（M2）：
+Factory:
 
 ```rust
-pub fn build_chain_owner_sdk(
+pub async fn build_chain_owner_sdk(
     config: &ChainOwnerConfig,
 ) -> Result<Arc<dyn ChainOwnerSdk>, ChainOwnerError>;
 ```
 
-## 3. 类型
+Concrete helpers used by tests and embedders:
+
+```rust
+pub fn build_mock_chain_owner_sdk_with_state(
+    config: &ChainOwnerConfig,
+    vault: Arc<dyn KeyVault>,
+    state: chain_sdk::MockState,
+) -> Result<Arc<dyn ChainOwnerSdk>, ChainOwnerError>;
+
+pub async fn build_centralized_chain_owner_sdk_with_vault(
+    config: &ChainOwnerConfig,
+    vault: Arc<dyn KeyVault>,
+) -> Result<Arc<dyn ChainOwnerSdk>, ChainOwnerError>;
+
+pub fn build_chain_mode_chain_owner_sdk_with_vault(
+    config: &ChainOwnerConfig,
+    vault: Arc<dyn KeyVault>,
+) -> Result<Arc<dyn ChainOwnerSdk>, ChainOwnerError>;
+```
+
+## 3. Types
 
 ### 3.1 `OwnerIdentity`
 
@@ -116,16 +142,17 @@ pub struct OwnerIdentity {
 }
 ```
 
-构造时读取参与方记录并校验：id、DID、operator 一致；`chain_role == ChainOwner`；active。
-失败：`OwnerIdentityMismatch` / `NotChainOwner` / `OwnerNotRegistered`。
+Construction reads the participant record and verifies that the id, controller DID and
+operator match, that `chain_role == ChainOwner`, and that the record is active.
+Failures: `OwnerIdentityMismatch`, `NotChainOwner`, `OwnerNotRegistered`.
 
-### 3.2 `GovernanceProof`（注册 / operator 轮换 / DID 轮换）
+### 3.2 `GovernanceProof` (registration / operator rotation / DID rotation)
 
 ```rust
 pub struct GovernanceProof {
     pub version: u8,                    // 1
     pub purpose: ProofPurpose,
-    pub signer_did: Option<String>,     // did:key（DID 类证明）
+    pub signer_did: Option<String>,     // did:key for DID-based proofs
     pub participant_id: u32,
     pub timestamp: u64,
     pub controller_did: Option<String>,
@@ -142,8 +169,14 @@ pub enum ProofPurpose {
 }
 ```
 
-编码：`chain_sdk::canonical_json` 的 UTF-8 字节；`GovernanceProof::to_bytes/from_bytes`。
-时间窗：默认 ±300 秒；服务端可配置。重放：`consumed_proofs` 表 + proof 哈希（M4）。
+Encoding: UTF-8 bytes of `chain_sdk::canonical_json`; use
+`GovernanceProof::to_bytes/from_bytes`.
+
+Timestamp window: ±300 seconds by default (service-configurable).
+
+Replay protection: governance requests are timestamped. A persistent consumed-proof
+cache is **not implemented in v0.1**; hosts that require strict replay rejection must add
+one in v0.2.
 
 ### 3.3 `RegistrationFields` / `RegistrationChallenge`
 
@@ -166,23 +199,25 @@ pub struct RegistrationChallenge {
 }
 ```
 
-`prepare_registration` 对 `business_types` 按稳定字符串排序去重、对 `authorized_domains` 排序去重；`signing_input` 使用规范化后的顺序。调用方必须用返回的顺序签名并原样提交。
+`prepare_registration` sorts and deduplicates `business_types` by stable string and
+`authorized_domains`; `signing_input` uses the normalized order. The caller must sign the
+returned bytes and submit the same order.
 
-### 3.4 委托授权 `did_sdk::DelegationAuthorization`
+### 3.4 Delegation Authorization (`did_sdk::DelegationAuthorization`)
 
 ```rust
 pub struct DelegationAuthorization {
     pub version: u8,                 // 1
     pub vc_hash: String,             // did_sdk::anchor_payload_hash(&vc)
-    pub delegate_did: String,        // 链主 did:web
-    pub delegate_operator: String,   // 链主 SS58
+    pub delegate_did: String,        // chain owner did:web
+    pub delegate_operator: String,   // chain owner SS58
     pub timestamp: u64,
-    pub signer_did: String,          // 用户 A did:key
+    pub signer_did: String,          // user A did:key
     pub signature: Vec<u8>,          // Ed25519 over DelegationAuthorization-v1
 }
 ```
 
-用户 A 的流程：
+Holder flow:
 
 ```text
 vc_hash = did_sdk::anchor_payload_hash(&vc)
@@ -190,42 +225,44 @@ auth = sdk.sign_delegation_authorization(vc_hash, owner_did, owner_operator, now
 authorization_signature = auth.to_bytes()
 ```
 
-链主校验：
+Chain-owner verification:
 
-1. `DelegationAuthorization::from_bytes`；
-2. version / 字段 / `signer_did == issuer_did` / `vc_hash` 匹配；
-3. `delegate_did == owner.controller_did`、`delegate_operator == owner.operator`；
-4. timestamp ±300s；
-5. 用 `signer_did` 的 did:key 公钥独立验 `DelegationAuthorization-v1`；
-6. 计算 D4 `payload_hash` 并提交。
+1. `DelegationAuthorization::from_bytes`;
+2. validate version/fields, `signer_did == issuer_did`, and `vc_hash`;
+3. validate `delegate_did == owner.controller_did` and `delegate_operator == owner.operator`;
+4. validate the timestamp window;
+5. independently verify `DelegationAuthorization-v1` with the `signer_did` key;
+6. compute the D4 `payload_hash` and submit the anchor.
 
-## 4. 签名对象
+## 4. Signing Objects
 
-唯一实现：`keyvault_core::signing_input::*`。
+The only implementation is `keyvault_core::signing_input::*`.
 
-| 操作 | 输入 | 签名者 |
+| Operation | Input | Signer |
 |---|---|---|
-| 注册 | `ParticipantRegistration-v1`（id、DID、operator、role、business_types、domains） | 新参与方 `did:key` |
-| operator 轮换 | `OperatorRotation-v1`（id、new_operator、timestamp） | 新 operator sr25519 |
-| DID 轮换 | `ControllerDidRotation-v1`（id、new_did、timestamp） | 新 DID `did:key` |
-| 委托锚定 | `DelegationAuthorization-v1`（vc_hash、delegate_did、delegate_operator、timestamp） | 用户 A `did:key` |
+| Registration | `ParticipantRegistration-v1` (id, DID, operator, role, business types, domains) | New participant `did:key` |
+| Operator rotation | `OperatorRotation-v1` (id, new operator, timestamp) | New operator sr25519 |
+| DID rotation | `ControllerDidRotation-v1` (id, new DID, timestamp) | New DID `did:key` |
+| Delegated anchor | `DelegationAuthorization-v1` (vc_hash, delegate DID, delegate operator, timestamp) | User A `did:key` |
 
-委托锚定 `payload_hash`（D4）：
+Delegated-anchor `payload_hash` (D4):
 
 ```text
 input = issued_vc_v1(issuer_did, subject_did, vc_type, vc_hash)
 payload_hash = "blake2b:" + hex(BLAKE2b-256(input))
 ```
 
-## 5. 线路编码
+## 5. Wire Encoding
 
-HTTP JSON 中：
+In HTTP JSON:
 
-- `did_signature` / `new_operator_signature` / `new_did_signature` / `authorization_signature`：**小写十六进制**字节字符串；
-- `DelegatedAnchorRequest.authorization_signature` 是 `DelegationAuthorization::to_bytes()` 的 hex；
-- 链上/服务端存储的签名仍是原始字节。
+- `did_signature`, `new_operator_signature`, `new_did_signature` and
+  `authorization_signature` are **lowercase hexadecimal** strings of raw bytes;
+- `DelegatedAnchorRequest.authorization_signature` is the hex of
+  `DelegationAuthorization::to_bytes()`;
+- signatures stored on-chain or in the service remain raw bytes.
 
-## 6. 配置（M2 解析）
+## 6. Configuration
 
 ```toml
 [chain_owner_sdk]
@@ -242,6 +279,7 @@ path = "./chain-owner-keys"
 password_env = "CHAIN_OWNER_KEYSTORE_PASSWORD"
 password_file = "./chain-owner-keys/password"
 allow_auto_generate_password = false
+
 [chain_owner_sdk.key_vault.keys]
 operator = "chain-account/<SS58>"
 participant_did = "participant-did/did_key_<...>"
@@ -262,55 +300,56 @@ require_finalized_node = true
 allow_all_issuers = true
 ```
 
-密钥：`build_key_vault` 只打开一次；内部 `Issuer` 用 `build_*_with_vault` 注入；Mock 用
-`build_mock_chain_sdk_with_state_handle_and_vault`。`[owner].operator` 与
-`key_vault.keys.operator` 的 AccountId32 必须一致。
+`build_key_vault` opens the vault exactly once. The inner `Issuer` is built with
+`build_*_with_vault`; the Mock backend uses
+`build_mock_chain_sdk_with_state_handle_and_vault`. The AccountId32 of
+`[owner].operator` must equal the AccountId32 in `key_vault.keys.operator`.
 
-## 7. 后端
+## 7. Backends
 
-| 能力 | Mock | Centralized | Chain（v0.1 POC） |
+| Capability | Mock | Centralized | Chain (v0.1 POC) |
 |---|---|---|---|
-| `chain_sdk()` 读 | 共享 `MockStateHandle` | chain-sdk HTTP | subxt 健康检查；storage `Unsupported` |
-| 治理写 | 共享状态 + `persist()` | 签名 HTTP | 角色门禁后 `Unsupported` |
-| 委托锚定 | 共享状态 | 签名 HTTP | `Unsupported` |
-| 链主身份校验 | 空状态自动预置，非空读状态 | `get_participant` | 配置信任（`owner_verified=false`） |
-| 事件 | 外部写不发事件 | WS | 区块事件 |
+| `chain_sdk()` reads | Shared `MockStateHandle` | chain-sdk HTTP | subxt health; storage returns `Unsupported` |
+| Governance writes | Shared state + `persist()` | Signed HTTP | Role gate, then `Unsupported` |
+| Delegated anchor | Shared state | Signed HTTP | `Unsupported` |
+| Owner identity check | Auto-seeded when empty; otherwise read | `get_participant` | Trust configuration (`owner_verified=false`) |
+| Events | External writes do not emit events | WebSocket | Block events |
 
-## 8. 错误
+## 8. Errors
 
-见 `crates/chain-owner-sdk/src/error.rs`。关键映射：
+Defined in `crates/chain-owner-sdk/src/error.rs`. Key mappings:
 
-| 场景 | 错误 |
+| Condition | Error |
 |---|---|
-| 非 ChainOwner / root 不符 | `NotChainOwner` |
-| DID 证明失败 | `InvalidDidSignature` |
-| operator 证明失败 | `InvalidOperatorSignature` |
-| 委托证明失败 | `InvalidDelegationSignature` |
-| VC 类型无资格 | `IssuerNotAuthorizedForVcType` |
-| 重复 DID/operator | `ParticipantAlreadyExists` |
-| 证明过期 | `ProofExpired` |
-| 证明重放 | `ProofReplay` |
-| namespace 混用 | `KeyNamespaceViolation` |
-| 服务结构化错误 | `Service { status, code, message }` |
-| Chain POC 写链 | `Unsupported` |
+| Not ChainOwner / root mismatch | `NotChainOwner` |
+| DID proof failure | `InvalidDidSignature` |
+| Operator proof failure | `InvalidOperatorSignature` |
+| Delegation proof failure | `InvalidDelegationSignature` |
+| VC type not authorized | `IssuerNotAuthorizedForVcType` |
+| Duplicate DID/operator | `ParticipantAlreadyExists` |
+| Expired proof | `ProofExpired` |
+| Replayed proof | `ProofReplay` |
+| Namespace misuse | `KeyNamespaceViolation` |
+| Structured service error | `Service { status, code, message }` |
+| Chain POC write | `Unsupported` |
 
-## 9. 验收
+## 9. Acceptance
 
-| 编号 | 状态 | 说明 |
+| ID | Status | Notes |
 |---|---|---|
-| O1 接口契约完整 | ✅ | trait + 类型 + 错误冻结 |
-| O2 三后端切换 | ⚠️ | Mock/Centralized 完整；Chain POC 健康/门禁 + `Unsupported` 写 |
-| O3 三后端语义一致 | ⚠️ | Mock/Centralized 各自通过；跨后端共用用例见 e2e |
-| O4 复用 chain-sdk | ✅ | 读/锚定写委托 |
-| O5 链主身份 | ✅ | Mock 自动预置；Centralized 启动校验 |
-| O6 两类密钥 | ✅ | namespace 拒绝测试 |
-| O7 治理权限 | ✅ | Mock/服务端权限测试 |
-| O8 三段式 | ✅ | proof + root + 双向索引 |
-| O9 注册字段 | ✅ | 五字段 + 双向索引 |
-| O10 operator 轮换 | ✅ | 新 operator 签名 + root |
-| O11 强制 DID 轮换 | ✅ | 新 DID 签名 + root |
-| O12 business_types 不鉴权 | ✅ | 单测 + 服务权限测试 |
-| O13 委托签名 | ✅ | did-sdk 解析 + 独立验签 |
-| O14 委托字段 | ✅ | Mock + 服务 e2e |
-| O15 委托资格 | ✅ | 白名单可配 |
-| O16 私钥内置 | ✅ | 应用零密钥代码 |
+| O1 Interface completeness | ✅ | Trait, types and errors frozen |
+| O2 Three backends | ⚠️ | Mock/Centralized complete; Chain POC health/gate + `Unsupported` writes |
+| O3 Cross-backend semantics | ⚠️ | Mock/Centralized each pass; cross-backend cases in e2e |
+| O4 Reuse of chain-sdk | ✅ | Reads and anchor writes delegated |
+| O5 Owner identity | ✅ | Mock auto-seed; Centralized startup check |
+| O6 Two keys | ✅ | Namespace rejection tests |
+| O7 Governance authorization | ✅ | Mock and service permission tests |
+| O8 Three-part binding | ✅ | Proof + root + bidirectional indexes |
+| O9 Registration fields | ✅ | Five fields + indexes |
+| O10 Operator rotation | ✅ | New-operator proof + root |
+| O11 Forced DID rotation | ✅ | New-DID proof + root |
+| O12 `business_types` not used for authorization | ✅ | Unit + service permission tests |
+| O13 Delegation signature | ✅ | did-sdk parsing + independent verification |
+| O14 Delegated anchor fields | ✅ | Mock + service e2e |
+| O15 Delegation eligibility | ✅ | Configurable allowlist |
+| O16 Internal key management | ✅ | No key code in applications |
