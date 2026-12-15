@@ -57,6 +57,9 @@ impl State {
                 state.business_types.insert(*business_type);
             }
         }
+        for anchor_type in &genesis.anchor_types {
+            state.anchor_types.insert(anchor_type.clone());
+        }
         state.next_participant_id = state
             .participants
             .keys()

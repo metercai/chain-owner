@@ -145,6 +145,7 @@ fn resolve_attestation_password(section: &AttestationSection) -> Result<SecretSt
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
     use super::*;
     use chain_sdk::keyvault_core::crypto::{decode_did_key_pubkey, ed25519::verify};
 

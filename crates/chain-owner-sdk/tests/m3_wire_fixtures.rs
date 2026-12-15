@@ -22,8 +22,7 @@ fn shared_anchor_and_attestation_fixtures_decode_to_the_same_types() {
         record.subject,
         Some(AnchorSubject::Email("alice@example.com".into()))
     );
-    let attested: AttestedAnchor =
-        serde_json::from_str(&fixture("attested_anchor.json")).unwrap();
+    let attested: AttestedAnchor = serde_json::from_str(&fixture("attested_anchor.json")).unwrap();
     assert_eq!(
         format!(
             "AnchorAttestation-v1\n{}\n{}\n{}",

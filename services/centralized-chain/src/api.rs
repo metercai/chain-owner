@@ -195,6 +195,7 @@ async fn health(State(state): ApiState) -> Result<Json<Value>, ApiError> {
         "next_participant_id": snapshot.next_participant_id(),
         "audit_head": audit_head,
         "state_hash": snapshot.hash(),
+        "attestation_signer": state.attestation.as_ref().map(|signer| signer.signer_did()),
     })))
 }
 

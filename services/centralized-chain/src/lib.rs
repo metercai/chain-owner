@@ -63,6 +63,7 @@ mod tests {
                 authorized_domains: vec![],
                 active: true,
             }],
+            anchor_types: Vec::new(),
         };
         config
     }

@@ -101,6 +101,9 @@ pub struct GenesisSection {
     pub mode: String,
     /// Pre-registered participants.
     pub participants: Vec<GenesisParticipant>,
+    /// Anchor types seeded into the service state (M3 onboarding convenience).
+    #[serde(default)]
+    pub anchor_types: Vec<chain_sdk::AnchorType>,
 }
 
 /// One genesis participant.
@@ -206,6 +209,7 @@ impl Default for GenesisSection {
             root_controller: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".into(),
             mode: "if-empty".into(),
             participants: Vec::new(),
+            anchor_types: Vec::new(),
         }
     }
 }
