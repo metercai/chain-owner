@@ -1,8 +1,8 @@
 //! Request authentication and role checks.
 
 use axum::http::HeaderMap;
+use chain_sdk::keyvault_core::crypto::sr25519;
 use chain_sdk::{ChainRole, ParticipantRecord};
-use keyvault_core::crypto::sr25519;
 
 use crate::app::AppState;
 use crate::error::ApiError;
@@ -87,7 +87,7 @@ pub async fn authenticate(
     let ss58 = signer
         .strip_prefix("chain-account/")
         .ok_or_else(|| ApiError::unauthorized("x-chain-signer must be chain-account/<SS58>"))?;
-    let public = keyvault_core::crypto::ss58_to_account_id(ss58)
+    let public = chain_sdk::keyvault_core::crypto::ss58_to_account_id(ss58)
         .map_err(|error| ApiError::unauthorized(format!("invalid signer SS58: {error}")))?;
     let mut payload = Vec::with_capacity(op_value.len() + 1 + canonical_body.len());
     payload.extend_from_slice(op_value.as_bytes());

@@ -10,8 +10,6 @@ readme = "README.md"
 
 [dependencies]
 chain-sdk.workspace = true
-did-sdk.workspace = true
-keyvault-core.workspace = true
 async-trait.workspace = true
 hex.workspace = true
 reqwest.workspace = true

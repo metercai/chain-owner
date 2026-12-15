@@ -19,11 +19,12 @@ use chain_owner_sdk::{
     AnchorType, BusinessType, ChainRole, OwnerIdentity,
     build_centralized_chain_owner_sdk_with_vault,
 };
-use futures_util::StreamExt;
-use keyvault_core::{
+use chain_sdk::keyvault_core::{
     KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
     signing_input::delegation_authorization_v1,
 };
+use chain_sdk::{AnchorCreateOptions, AnchorSubject};
+use futures_util::StreamExt;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -44,7 +45,7 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
     ))
 }
 
-async fn ed_identity(vault: &MemoryKeystore) -> (keyvault_core::KeyId, String) {
+async fn ed_identity(vault: &MemoryKeystore) -> (chain_sdk::keyvault_core::KeyId, String) {
     let key = vault
         .generate(KeyNamespace::ParticipantDid, KeyAlgorithm::Ed25519)
         .await
@@ -53,7 +54,10 @@ async fn ed_identity(vault: &MemoryKeystore) -> (keyvault_core::KeyId, String) {
     let PublicKey::Ed25519(bytes) = public else {
         panic!("expected ed25519");
     };
-    (key, keyvault_core::crypto::encode_did_key(&bytes))
+    (
+        key,
+        chain_sdk::keyvault_core::crypto::encode_did_key(&bytes),
+    )
 }
 
 #[tokio::test]
@@ -88,10 +92,11 @@ async fn full_centralized_governance_and_anchor_flow() {
         operator: owner_operator.clone(),
         chain_role: ChainRole::ChainOwner,
         business_types: vec![BusinessType::ChainOwner],
-        authorized_domains: vec![],
+        authorized_domains: vec!["example.com".into()],
         active: true,
     }];
     service_config.admin_token = Some("test-admin".into());
+    service_config.attestation.seed_hex = "22".repeat(32);
     let state = AppState::new(service_config).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -135,12 +140,29 @@ async fn full_centralized_governance_and_anchor_flow() {
     // Ordinary anchor through chain-sdk.
     let anchor_id = owner
         .chain_sdk()
-        .create_anchor(AnchorType::EmailBinding, "blake2b:deadbeef", 0)
+        .create_anchor_with_options(
+            AnchorType::EmailBinding,
+            "blake2b:deadbeef",
+            0,
+            AnchorCreateOptions {
+                subject: Some(AnchorSubject::Email("alice@example.com".into())),
+                public_payload: None,
+            },
+        )
         .await
         .unwrap();
     let anchor = owner.chain_sdk().get_anchor(&anchor_id).await.unwrap();
     assert_eq!(anchor.submitter_id, 0);
     assert_eq!(anchor.issuer_did, owner_did);
+
+    let attested = owner
+        .chain_sdk()
+        .get_anchor_attested(&anchor_id, "bm9uY2U")
+        .await
+        .unwrap();
+    assert_eq!(attested.proof.nonce, "bm9uY2U");
+    assert!(!attested.proof.signature.is_empty());
+    assert!(attested.anchor_json.contains(&anchor_id));
 
     let frame = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
@@ -160,10 +182,14 @@ async fn full_centralized_governance_and_anchor_flow() {
     // Finite anchor: renew then revoke; permanent anchor cannot renew.
     let finite_id = owner
         .chain_sdk()
-        .create_anchor(
+        .create_anchor_with_options(
             AnchorType::EmailBinding,
             "blake2b:finite",
             now_unix() + 3_600,
+            AnchorCreateOptions {
+                subject: Some(AnchorSubject::Email("alice@example.com".into())),
+                public_payload: None,
+            },
         )
         .await
         .unwrap();
@@ -184,7 +210,15 @@ async fn full_centralized_governance_and_anchor_flow() {
 
     let permanent_id = owner
         .chain_sdk()
-        .create_anchor(AnchorType::EmailBinding, "blake2b:permanent", 0)
+        .create_anchor_with_options(
+            AnchorType::EmailBinding,
+            "blake2b:permanent",
+            0,
+            AnchorCreateOptions {
+                subject: Some(AnchorSubject::Email("alice@example.com".into())),
+                public_payload: None,
+            },
+        )
         .await
         .unwrap();
     let renew_error = owner
@@ -357,8 +391,8 @@ async fn full_centralized_governance_and_anchor_flow() {
         .await
         .unwrap()
         .0;
-    let authorization = chain_owner_sdk::did_sdk::DelegationAuthorization {
-        version: chain_owner_sdk::did_sdk::DelegationAuthorization::VERSION,
+    let authorization = chain_owner_sdk::chain_sdk::did_sdk::DelegationAuthorization {
+        version: chain_owner_sdk::chain_sdk::did_sdk::DelegationAuthorization::VERSION,
         vc_hash: VC_HASH.into(),
         delegate_did: owner_did.into(),
         delegate_operator: owner_operator.clone(),
@@ -410,7 +444,15 @@ async fn full_centralized_governance_and_anchor_flow() {
     // Restore removes an anchor created after the snapshot and appends a restore audit.
     let after_snapshot = owner
         .chain_sdk()
-        .create_anchor(AnchorType::EmailBinding, "blake2b:after-snapshot", 0)
+        .create_anchor_with_options(
+            AnchorType::EmailBinding,
+            "blake2b:after-snapshot",
+            0,
+            AnchorCreateOptions {
+                subject: Some(AnchorSubject::Email("alice@example.com".into())),
+                public_payload: None,
+            },
+        )
         .await
         .unwrap();
     let restore = client

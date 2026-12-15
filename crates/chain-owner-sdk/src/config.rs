@@ -10,7 +10,7 @@ use chain_sdk::KeyVaultConfig;
 use chain_sdk::config::{
     Capabilities, ChainSdkConfig, ChainSdkMode, DidConfig, MockConfig, ParticipantConfig, SdkRole,
 };
-use keyvault_core::{PasswordSource, resolve_password};
+use chain_sdk::keyvault_core::{PasswordSource, resolve_password};
 use secrecy::SecretString;
 use serde::Deserialize;
 
@@ -305,9 +305,6 @@ impl ChainOwnerConfig {
             ChainSdkMode::Centralized if self.centralized_endpoint.trim().is_empty() => Err(
                 ChainOwnerError::ConfigError("centralized mode requires an endpoint".into()),
             ),
-            ChainSdkMode::Chain if self.chain_endpoint.trim().is_empty() => Err(
-                ChainOwnerError::ConfigError("chain mode requires an endpoint".into()),
-            ),
             _ => Ok(()),
         }
     }
@@ -356,9 +353,8 @@ fn parse_mode(value: &str) -> Result<ChainSdkMode, ChainOwnerError> {
     match value.trim().to_ascii_lowercase().as_str() {
         "mock" => Ok(ChainSdkMode::Mock),
         "centralized" => Ok(ChainSdkMode::Centralized),
-        "chain" => Ok(ChainSdkMode::Chain),
         other => Err(ChainOwnerError::ConfigError(format!(
-            "mode expects mock|centralized|chain, got {other}"
+            "mode expects mock|centralized, got {other}"
         ))),
     }
 }

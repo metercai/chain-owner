@@ -29,6 +29,8 @@ pub struct ServiceConfig {
     pub admin_token: Option<String>,
     /// Delegated-anchor issuer policy.
     pub policy: PolicySection,
+    /// G8 service attestation signer.
+    pub attestation: AttestationSection,
 }
 
 /// `[service]`.
@@ -121,6 +123,24 @@ pub struct GenesisParticipant {
     /// Active flag.
     #[serde(default = "default_true")]
     pub active: bool,
+}
+
+/// `[attestation]`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AttestationSection {
+    /// 32-byte Ed25519 seed as 64 hex chars (development/config-file use).
+    pub seed_hex: String,
+    /// Environment variable holding the seed; takes precedence when set.
+    pub seed_env: String,
+    /// Optional FileKeystore directory; when set, attestation uses a KeyVault key.
+    pub key_vault_path: PathBuf,
+    /// Environment variable holding the KeyVault password.
+    pub password_env: String,
+    /// KeyVault password file.
+    pub password_file: PathBuf,
+    /// Allow automatic POC password generation.
+    pub allow_auto_generate_password: bool,
 }
 
 /// `[policy]`.

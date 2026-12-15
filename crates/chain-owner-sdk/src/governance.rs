@@ -4,12 +4,12 @@
 //! Both `chain-owner-sdk` and the centralized service use these functions so
 //! they cannot drift on field order, hash formulas or authorization rules.
 
-use chain_sdk::{AnchorRecord, AnchorType, BusinessType, ChainRole, ParticipantRecord};
-use keyvault_core::crypto::{blake2::blake2b256, ss58_to_account_id};
-use keyvault_core::signing_input::{
+use chain_sdk::keyvault_core::crypto::{blake2::blake2b256, ss58_to_account_id};
+use chain_sdk::keyvault_core::signing_input::{
     controller_did_rotation_v1, delegation_authorization_v1, issued_vc_v1, operator_rotation_v1,
     participant_registration_v1,
 };
+use chain_sdk::{AnchorRecord, AnchorType, BusinessType, ChainRole, ParticipantRecord};
 
 use crate::error::ChainOwnerError;
 use crate::types::{OwnerIdentity, RegistrationChallenge, RegistrationFields};
@@ -252,6 +252,8 @@ pub fn build_delegated_anchor_record(
         revoked: false,
         created_at,
         valid_until,
+        subject: None,
+        public_payload: None,
     }
 }
 

@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chain_sdk::EventData;
 use tokio::sync::{RwLock, broadcast};
 
+use crate::attestation::AttestationSigner;
 use crate::config::ServiceConfig;
 use crate::db::Db;
 use crate::error::ApiError;
@@ -25,6 +26,8 @@ pub struct AppState {
     pub audit_head: RwLock<String>,
     /// Process start time.
     pub started_at: u64,
+    /// G8 service attestation signer; `None` when not configured.
+    pub attestation: Option<AttestationSigner>,
 }
 
 impl AppState {
@@ -50,6 +53,7 @@ impl AppState {
             db.save_state_only(&state, &state_hash)?;
         }
         let audit_head = db.audit_head()?;
+        let attestation = AttestationSigner::from_section(&config.attestation)?;
         let (events, _) = broadcast::channel(config.events.buffer.max(16));
         Ok(Arc::new(Self {
             config: Arc::new(config),
@@ -58,6 +62,7 @@ impl AppState {
             events,
             audit_head: RwLock::new(audit_head),
             started_at: now_unix(),
+            attestation,
         }))
     }
 

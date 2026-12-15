@@ -10,7 +10,7 @@ use chain_owner_sdk::{
     AnchorType, ChainOwnerConfig, ChainOwnerError, ChainOwnerSdk, ChainRole,
     build_centralized_chain_owner_sdk_with_vault,
 };
-use keyvault_core::{KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore, PublicKey};
+use chain_sdk::keyvault_core::{KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore, PublicKey};
 use serde_json::json;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -118,7 +118,7 @@ fn verify_request(request: &wiremock::Request, public: &[u8; 32], op: &str) -> s
     payload.extend_from_slice(op.as_bytes());
     payload.push(b'\n');
     payload.extend_from_slice(&canonical);
-    assert!(keyvault_core::crypto::sr25519::verify(
+    assert!(chain_sdk::keyvault_core::crypto::sr25519::verify(
         public, &payload, &signature
     ));
     body

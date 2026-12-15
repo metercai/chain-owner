@@ -1,12 +1,12 @@
-# ChainOwnerSdk Interface Contract (v0.1, frozen at M1)
+# ChainOwnerSdk Interface Contract (v0.1 current; M3 target v0.2 in §10)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.1.0 |
-| Status | Contract frozen at M1; Mock/Centralized implemented (M2/M3); Chain POC (M6) |
-| Dependencies | `chain-sdk` v0.1.1, `did-sdk` v0.2.1, `keyvault-core` v0.2.1 |
+| Package | `chain-owner-sdk` v0.2.0 (M3 target; release candidate) |
+| Status | v0.2.0 M3 target (M1/M2 not production; no v0.1 compatibility requirement). Progress: direct did-sdk/keyvault dependencies removed (consume chain-sdk re-exports); centralized service supports subject/public_payload and G9 domain checks; G8 attestation endpoint/proof implemented with seed or KeyVault-backed signer. Gateway/trust-root integration remains. |
+| Dependencies | `chain-sdk` v0.2.0 (did-sdk 0.3.0, keyvault-core 0.3.0; local path during M3 integration) |
 | Design inputs | DID+VC trust-chain architecture, ChainOwnerSdk specification |
-| Change rule | Breaking changes require a minor version bump and a compatibility layer; v0.1 accepts additive changes only |
+| Change rule | M3 v0.2.0 may break v0.1 directly (no migration/compat layer); compatibility freeze starts at M3 |
 
 ## 1. Scope and Boundaries
 
@@ -32,6 +32,28 @@ Three authorization layers:
    extrinsic signer.
 
 `business_types` never participates in any of these checks.
+
+### 1.1 Layer contract (normative, M3)
+
+`chain-owner` is the **chain-anchor side / full set** of the nested stack:
+
+```text
+chain-owner / chain-owner-sdk  -> chain-sdk -> did-sdk -> keyvault-core
+```
+
+Rules:
+
+1. `chain-owner` contains `chain-sdk`; `chain-owner-sdk` is the governance facade and must not
+   duplicate chain access.
+2. Direct `did-sdk` / `keyvault-core` dependencies are **not** part of the target architecture:
+   types needed by chain-owner must come through `chain-sdk` re-exports. (Current v0.1 has direct
+   did-sdk/keyvault dependencies in `chain-owner-sdk` and the centralized service; see §10 gap
+   O-G1.)
+3. `chain-owner` is the anchor authority/governance side. A gateway is an `Issuer` participant /
+   access proxy, not the owner of anchor records.
+4. `chain-owner` must not depend on `chain-sdk` internals to bypass its public facade.
+5. A user-side SDK does not call chain-owner directly; it reaches it through its gateway's
+   chain-sdk access layer.
 
 ## 2. Public Trait
 
@@ -120,11 +142,6 @@ pub fn build_mock_chain_owner_sdk_with_state(
 ) -> Result<Arc<dyn ChainOwnerSdk>, ChainOwnerError>;
 
 pub async fn build_centralized_chain_owner_sdk_with_vault(
-    config: &ChainOwnerConfig,
-    vault: Arc<dyn KeyVault>,
-) -> Result<Arc<dyn ChainOwnerSdk>, ChainOwnerError>;
-
-pub fn build_chain_mode_chain_owner_sdk_with_vault(
     config: &ChainOwnerConfig,
     vault: Arc<dyn KeyVault>,
 ) -> Result<Arc<dyn ChainOwnerSdk>, ChainOwnerError>;
@@ -331,14 +348,14 @@ Defined in `crates/chain-owner-sdk/src/error.rs`. Key mappings:
 | Replayed proof | `ProofReplay` |
 | Namespace misuse | `KeyNamespaceViolation` |
 | Structured service error | `Service { status, code, message }` |
-| Chain POC write | `Unsupported` |
+| Chain backend write | not shipped in M3 (M4) |
 
 ## 9. Acceptance
 
 | ID | Status | Notes |
 |---|---|---|
 | O1 Interface completeness | ✅ | Trait, types and errors frozen |
-| O2 Three backends | ⚠️ | Mock/Centralized complete; Chain POC health/gate + `Unsupported` writes |
+| O2 M3 backends | ✅ | Mock/Centralized; chain backend is M4 |
 | O3 Cross-backend semantics | ⚠️ | Mock/Centralized each pass; cross-backend cases in e2e |
 | O4 Reuse of chain-sdk | ✅ | Reads and anchor writes delegated |
 | O5 Owner identity | ✅ | Mock auto-seed; Centralized startup check |
@@ -353,3 +370,23 @@ Defined in `crates/chain-owner-sdk/src/error.rs`. Key mappings:
 | O14 Delegated anchor fields | ✅ | Mock + service e2e |
 | O15 Delegation eligibility | ✅ | Configurable allowlist |
 | O16 Internal key management | ✅ | No key code in applications |
+
+---
+
+## 10. M3 Target (v0.2.0 — implemented in working tree)
+
+Target: `chain-owner-sdk`/`chain-owner` v0.2.0 on **chain-sdk v0.2.0 / did-sdk 0.3.0 /
+keyvault-core 0.3.0**, remaining on the centralized service backend (real chain/HA remains M4).
+
+| ID | Change | Reason / status |
+|---|---|---|
+| O-G1 | Consume `did-sdk` and `keyvault-core` **only through `chain-sdk` re-exports**; remove direct dependencies from `chain-owner-sdk` and `centralized-chain-service` | Enforce §1.1 nesting and one version line. Current gap: Cargo.toml/lock and README carry direct did-sdk/keyvault dependencies. |
+| O-G2 | Upgrade to chain-sdk v0.2.0; support `AnchorType::KeyEncryption` and `AnchorRecord.public_payload` in governance/write paths | AIMail M3 requires KeyEncryption anchors and enc_pub payload (Q31/Q33). Current v0.1 cannot carry public_payload. |
+| O-G3 | Implement a verifiable anchor read proof (chain-owner attestation) (G8, decision = A) | **Required.** Add a dedicated Ed25519 service attestation key (keyvault-backed; trust root pinned by SDKs); read API returns `AttestedAnchor { anchor_json, proof }` with nonce binding; gateway passes SDK nonce; unsigned GET remains internal/admin. Gateway cannot alter or replay. |
+| O-G4 | Enforce `authorized_domains` for domain-scoped anchors (EmailBinding/DomainControl/KeyEncryption) (G9, decision = A) | **Required.** Add typed `AnchorSubject` (`Email`/`Domain`), persist it on the anchor record, and reject scoped submissions outside the issuer's `authorized_domains` with `DOMAIN_NOT_AUTHORIZED` (empty = no scoped permission). Subject is issuer-declared; preimage content is not parsed (issuer-trust limitation explicit). |
+| O-G5 | Provide repeatable onboarding/bootstrap for anchor types and Issuer participants (test genesis + root governance path) | Needed for M3.0b; current repo has runtime scripts but no participant/anchor-type bootstrap. |
+| O-G6 | Version line and docs: README/contract headers to chain-sdk v0.2.0 / did-sdk 0.3.0; no second did-sdk version; did-sdk 0.3.0 is the unified base SDK, chain-sdk v0.2.0 is its service-side superset (chain-owner consumes chain-sdk re-exports only) | Current README/contracts still show chain-sdk v0.1.1 / did-sdk v0.2.1. |
+| O-G7 | Freeze validation before implementation | Cross-repo compile/wire/integration tests per AIMail M3 spec validation gate (attestation vectors, nonce/replay, domain negative, public_payload). No freeze until evidence passes. |
+
+Acceptance for O-G1–O-G7 is to be added when v0.2.0 is cut. The M3 target is **centralized only**;
+`Chain` backend/HA/decentralized governance remains M4.

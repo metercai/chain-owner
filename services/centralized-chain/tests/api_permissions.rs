@@ -7,8 +7,11 @@
 )]
 
 use centralized_chain_service::{AppState, GenesisParticipant, ServiceConfig, router};
-use chain_sdk::{BusinessType, ChainRole};
-use keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore};
+use chain_sdk::keyvault_core::crypto::{
+    decode_did_key_pubkey, ed25519::verify, ed25519_dalek::SigningKey, encode_did_key,
+};
+use chain_sdk::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore};
+use chain_sdk::{AttestedAnchor, BusinessType, ChainRole};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -72,6 +75,7 @@ async fn fixture() -> Fixture {
         },
     ];
     config.admin_token = Some("test-admin".into());
+    config.attestation.seed_hex = "11".repeat(32);
     let state = AppState::new(config).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -128,7 +132,8 @@ async fn verifier_cannot_create_anchor() {
     let body = json!({
         "anchor_type": {"kind": "EmailBinding"},
         "payload_hash": "blake2b:aa",
-        "valid_until": 0
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "alice@issuer.example.com"}
     });
     let response = post(
         &fixture,
@@ -158,7 +163,8 @@ async fn issuer_can_create_anchor_after_registration() {
     let body = json!({
         "anchor_type": {"kind": "EmailBinding"},
         "payload_hash": "blake2b:aa",
-        "valid_until": 0
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "alice@issuer.example.com"}
     });
     let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
@@ -233,10 +239,154 @@ async fn business_types_do_not_affect_authorization() {
     let body = json!({
         "anchor_type": {"kind": "EmailBinding"},
         "payload_hash": "blake2b:bb",
-        "valid_until": 0
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "alice@issuer.example.com"}
     });
     let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+}
+
+async fn register_anchor_type(fixture: &Fixture, anchor_type: &str) {
+    let register = json!({"anchor_type": {"kind": anchor_type}});
+    let response = post(
+        fixture,
+        &fixture.owner,
+        "register_anchor_type",
+        "/anchor-types",
+        register,
+    )
+    .await;
+    assert!(response.status().is_success());
+}
+
+#[tokio::test]
+async fn create_anchor_rejects_unauthorized_subject_domain() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let body = json!({
+        "anchor_type": {"kind": "EmailBinding"},
+        "payload_hash": "blake2b:aa",
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "alice@other.example.com"}
+    });
+    let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    let value: Value = response.json().await.unwrap();
+    assert_eq!(value["code"], "DOMAIN_NOT_AUTHORIZED");
+}
+
+#[tokio::test]
+async fn create_anchor_requires_matching_subject_kind() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+
+    let missing = json!({
+        "anchor_type": {"kind": "EmailBinding"},
+        "payload_hash": "blake2b:aa",
+        "valid_until": 0
+    });
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        missing,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let wrong = json!({
+        "anchor_type": {"kind": "EmailBinding"},
+        "payload_hash": "blake2b:aa",
+        "valid_until": 0,
+        "subject": {"kind": "Domain", "value": "issuer.example.com"}
+    });
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        wrong,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn key_encryption_anchor_persists_subject_and_public_payload() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "KeyEncryption").await;
+    let body = json!({
+        "anchor_type": {"kind": "KeyEncryption"},
+        "payload_hash": "blake2b:aa",
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "alice@issuer.example.com"},
+        "public_payload": {"enc_pub_b64": "AAAA"}
+    });
+    let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let created: Value = response.json().await.unwrap();
+    let anchor_id = created["anchor_id"].as_str().unwrap();
+
+    let anchor: Value = reqwest::get(format!("{}/anchors/{anchor_id}", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        anchor["subject"],
+        json!({"kind":"Email","value":"alice@issuer.example.com"})
+    );
+    assert_eq!(anchor["public_payload"], json!({"enc_pub_b64":"AAAA"}));
+}
+
+#[tokio::test]
+async fn anchor_attestation_proofs_are_nonce_bound() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let body = json!({
+        "anchor_type": {"kind": "EmailBinding"},
+        "payload_hash": "blake2b:aa",
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "alice@issuer.example.com"}
+    });
+    let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let created: Value = response.json().await.unwrap();
+    let anchor_id = created["anchor_id"].as_str().unwrap();
+
+    let response = reqwest::get(format!(
+        "{}/anchors/{anchor_id}/attested?nonce=bm9uY2U",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let attested: AttestedAnchor = response.json().await.unwrap();
+    assert_eq!(attested.proof.version, 1);
+    assert_eq!(attested.proof.nonce, "bm9uY2U");
+
+    let signer_seed: [u8; 32] = [0x11; 32];
+    let signer = SigningKey::from_bytes(&signer_seed);
+    let expected_did = encode_did_key(&signer.verifying_key().to_bytes());
+    assert_eq!(attested.proof.signer, expected_did);
+
+    let input = format!(
+        "AnchorAttestation-v1\n{}\n{}\n{}",
+        attested.proof.nonce, attested.proof.attested_at, attested.anchor_json
+    );
+    let public = decode_did_key_pubkey(&attested.proof.signer).unwrap();
+    let signature = hex::decode(&attested.proof.signature).unwrap();
+    assert!(verify(&public, input.as_bytes(), &signature));
+
+    let record: chain_sdk::AnchorRecord = serde_json::from_str(&attested.anchor_json).unwrap();
+    assert_eq!(record.anchor_id, anchor_id);
+
+    let response = reqwest::get(format!("{}/anchors/{anchor_id}/attested", fixture.base))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

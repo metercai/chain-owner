@@ -23,7 +23,10 @@ use chain_owner_sdk::wire::{
     ParticipantIdResponse, RegisterAnchorTypeBody, RegisterParticipantBody, UpdateOperatorBody,
 };
 use chain_owner_sdk::{BusinessType, ChainRole, RegistrationFields};
-use chain_sdk::{AnchorRecord, AnchorType, DidRecord, EventData, ParticipantRecord};
+use chain_sdk::{
+    AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor, DidRecord, EventData,
+    ParticipantRecord,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,6 +45,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/anchors", get(list_anchors).post(create_anchor))
         .route("/anchors/{anchor_id}", get(get_anchor))
+        .route("/anchors/{anchor_id}/attested", get(get_anchor_attested))
         .route("/anchors/{anchor_id}/revoke", post(revoke_anchor))
         .route("/anchors/{anchor_id}/renew", post(renew_anchor))
         .route(
@@ -202,6 +206,10 @@ struct CreateAnchorBody {
     payload_hash: String,
     valid_until: u64,
     issuer_did: Option<String>,
+    #[serde(default)]
+    subject: Option<AnchorSubject>,
+    #[serde(default)]
+    public_payload: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -223,6 +231,42 @@ async fn get_anchor(
         .ok_or_else(|| {
             ApiError::not_found("ANCHOR_NOT_FOUND", format!("anchor {anchor_id} not found"))
         })
+}
+
+async fn get_anchor_attested(
+    State(state): ApiState,
+    Path(anchor_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<AttestedAnchor>, ApiError> {
+    let nonce = query
+        .get("nonce")
+        .filter(|nonce| !nonce.is_empty())
+        .ok_or_else(|| ApiError::invalid("nonce is required"))?
+        .clone();
+    let signer = state.attestation.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ATTESTATION_UNAVAILABLE",
+            "attestation signer is not configured",
+        )
+    })?;
+    let snapshot = state.snapshot().await;
+    let anchor = snapshot.anchors.get(&anchor_id).ok_or_else(|| {
+        ApiError::not_found("ANCHOR_NOT_FOUND", format!("anchor not found: {anchor_id}"))
+    })?;
+    let anchor_json = serde_json::to_string(anchor)
+        .map_err(|error| ApiError::internal(format!("serialize anchor: {error}")))?;
+    let attested_at = now_unix();
+    let message = format!("AnchorAttestation-v1\n{nonce}\n{attested_at}\n{anchor_json}");
+    let signature = signer.sign(message.as_bytes()).await?;
+    let proof = AnchorProof {
+        version: 1,
+        nonce,
+        attested_at,
+        signer: signer.signer_did().to_string(),
+        signature: hex::encode(signature),
+    };
+    Ok(Json(AttestedAnchor { anchor_json, proof }))
 }
 
 async fn list_anchors(
@@ -248,6 +292,70 @@ async fn list_anchors(
     Ok(Json(anchors))
 }
 
+fn subject_email_domain(subject: &AnchorSubject) -> Option<&str> {
+    match subject {
+        AnchorSubject::Email(email) => email.rsplit_once('@').map(|(_, domain)| domain),
+        AnchorSubject::Domain(_) => None,
+    }
+}
+
+fn subject_domain(subject: &AnchorSubject) -> Option<&str> {
+    match subject {
+        AnchorSubject::Email(email) => email.rsplit_once('@').map(|(_, domain)| domain),
+        AnchorSubject::Domain(domain) => Some(domain),
+    }
+}
+
+fn validate_subject(
+    actor: &Actor,
+    anchor_type: &AnchorType,
+    subject: Option<&AnchorSubject>,
+) -> Result<(), ApiError> {
+    let required_kind = match anchor_type {
+        AnchorType::EmailBinding | AnchorType::KeyEncryption => Some("Email"),
+        AnchorType::DomainControl => Some("Domain"),
+        _ => None,
+    };
+    let Some(expected) = required_kind else {
+        return Ok(());
+    };
+    let Some(subject) = subject else {
+        return Err(ApiError::invalid(format!(
+            "subject is required for {anchor_type:?}"
+        )));
+    };
+    match (expected, subject) {
+        ("Email", AnchorSubject::Email(_)) | ("Domain", AnchorSubject::Domain(_)) => {}
+        _ => {
+            return Err(ApiError::invalid(format!(
+                "subject kind does not match {anchor_type:?}"
+            )));
+        }
+    }
+    let Some(domain) = subject_domain(subject) else {
+        return Err(ApiError::invalid("subject has no domain"));
+    };
+    if domain.is_empty()
+        || subject_email_domain(subject).is_some_and(str::is_empty)
+        || actor
+            .participant
+            .authorized_domains
+            .iter()
+            .all(|authorized| !authorized.eq_ignore_ascii_case(domain))
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "DOMAIN_NOT_AUTHORIZED",
+            format!("domain {domain} is not authorized for issuer"),
+        )
+        .with_details(json!({
+            "domain": domain,
+            "authorized_domains": actor.participant.authorized_domains,
+        })));
+    }
+    Ok(())
+}
+
 async fn create_anchor(
     State(state): ApiState,
     headers: HeaderMap,
@@ -266,10 +374,13 @@ async fn create_anchor(
     if request.payload_hash.trim().is_empty() {
         return Err(ApiError::invalid("payload_hash must not be empty"));
     }
+    validate_subject(&actor, &request.anchor_type, request.subject.as_ref())?;
     let actor_clone = actor.clone();
     let anchor_type = request.anchor_type.clone();
     let payload_hash = request.payload_hash.clone();
     let valid_until = request.valid_until;
+    let subject = request.subject.clone();
+    let public_payload = request.public_payload.clone();
     let anchor_id = commit(
         &state,
         &actor,
@@ -277,7 +388,9 @@ async fn create_anchor(
         json!({
             "anchor_type": anchor_type,
             "payload_hash": payload_hash,
-            "valid_until": valid_until
+            "valid_until": valid_until,
+            "subject": subject,
+            "public_payload": public_payload
         }),
         move |state| {
             if !state.anchor_types.contains(&anchor_type) {
@@ -299,6 +412,8 @@ async fn create_anchor(
                 revoked: false,
                 created_at: now_unix(),
                 valid_until,
+                subject: subject.clone(),
+                public_payload: public_payload.clone(),
             };
             state.anchors.insert(anchor_id.clone(), record);
             Ok(anchor_id)

@@ -12,8 +12,8 @@ use chain_sdk::keys::{
     CHAIN_ACCOUNT_PREFIX, PARTICIPANT_DID_PREFIX, sign_extrinsic as chain_sign_extrinsic,
     sign_participant_assertion_inner,
 };
+use chain_sdk::keyvault_core::{KeyId, KeyNamespace, KeyVault};
 use chain_sdk::{AssertionPurpose, Ed25519Signature, Sr25519Signature};
-use keyvault_core::{KeyId, KeyNamespace, KeyVault};
 
 use crate::error::ChainOwnerError;
 
@@ -102,7 +102,9 @@ fn validate_key(value: &str, expected: KeyNamespace) -> Result<KeyId, ChainOwner
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use keyvault_core::{KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore, PublicKey};
+    use chain_sdk::keyvault_core::{
+        KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
+    };
 
     use super::*;
 

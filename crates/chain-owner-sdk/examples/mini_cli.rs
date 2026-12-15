@@ -12,7 +12,7 @@
 use std::error::Error;
 
 use chain_owner_sdk::{ChainOwnerConfig, build_chain_owner_sdk};
-use keyvault_core::{KeyAlgorithm, KeyNamespace};
+use chain_sdk::keyvault_core::{KeyAlgorithm, KeyNamespace};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {

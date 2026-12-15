@@ -16,8 +16,8 @@ use chain_owner_sdk::{
     proof::{build_controller_did_proof, build_operator_rotation_proof, build_registration_proof},
 };
 use chain_sdk::MockState;
-use did_sdk::DelegationAuthorization;
-use keyvault_core::{
+use chain_sdk::did_sdk::DelegationAuthorization;
+use chain_sdk::keyvault_core::{
     KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
     signing_input::{controller_did_rotation_v1, delegation_authorization_v1},
 };
@@ -79,7 +79,10 @@ async fn ed_identity(vault: &MemoryKeystore) -> (KeyId, String) {
     let PublicKey::Ed25519(bytes) = public else {
         panic!("expected ed25519");
     };
-    (key, keyvault_core::crypto::encode_did_key(&bytes))
+    (
+        key,
+        chain_sdk::keyvault_core::crypto::encode_did_key(&bytes),
+    )
 }
 
 async fn sr_identity(vault: &MemoryKeystore) -> (KeyId, String) {

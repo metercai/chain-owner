@@ -61,7 +61,7 @@ pub trait ChainOwnerSdk: Send + Sync {
 
     /// Submit an anchor on behalf of user A.
     ///
-    /// `authorization_signature` is `did_sdk::DelegationAuthorization::to_bytes()`.
+    /// `authorization_signature` is `chain_sdk::did_sdk::DelegationAuthorization::to_bytes()`.
     async fn submit_delegated_anchor(
         &self,
         issuer_did: &str,

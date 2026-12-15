@@ -34,8 +34,8 @@ pub mod types;
 pub mod wire;
 
 pub use backend::{
-    build_centralized_chain_owner_sdk_with_vault, build_chain_mode_chain_owner_sdk_with_vault,
-    build_chain_owner_sdk, build_mock_chain_owner_sdk, build_mock_chain_owner_sdk_with_state,
+    build_centralized_chain_owner_sdk_with_vault, build_chain_owner_sdk,
+    build_mock_chain_owner_sdk, build_mock_chain_owner_sdk_with_state,
 };
 pub use config::{ChainOwnerConfig, IssuerPolicy};
 pub use embedded::{EmbeddedChainOwner, GovernanceState};
@@ -52,5 +52,4 @@ pub use types::{
 // Re-export the exact dependency surface so downstream crates can use a single
 // `chain-owner-sdk` dependency without guessing versions.
 pub use chain_sdk;
-pub use did_sdk;
-pub use keyvault_core;
+pub use chain_sdk::{did_sdk, keyvault_core};

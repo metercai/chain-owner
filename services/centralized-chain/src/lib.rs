@@ -7,6 +7,7 @@
 mod api;
 #[allow(dead_code)]
 mod app;
+mod attestation;
 #[allow(dead_code)]
 mod audit;
 #[allow(dead_code)]

@@ -2,11 +2,13 @@
 //!
 //! Registration / operator rotation / controller rotation use the chain-owner
 //! [`GovernanceProof`] envelope. Delegated anchoring uses the neutral
-//! `did_sdk::DelegationAuthorization` produced by the holder's did-sdk.
+//! `chain_sdk::did_sdk::DelegationAuthorization` produced by the holder's did-sdk.
 
-use did_sdk::DelegationAuthorization;
-use keyvault_core::crypto::{decode_did_key_pubkey, ed25519, sr25519, ss58_to_account_id};
-use keyvault_core::signing_input::delegation_authorization_v1;
+use chain_sdk::did_sdk::DelegationAuthorization;
+use chain_sdk::keyvault_core::crypto::{
+    decode_did_key_pubkey, ed25519, sr25519, ss58_to_account_id,
+};
+use chain_sdk::keyvault_core::signing_input::delegation_authorization_v1;
 
 use crate::canonical::canonical_json;
 use crate::error::ChainOwnerError;
@@ -231,7 +233,7 @@ pub fn verify_controller_did_proof(
     Ok(proof)
 }
 
-/// Verify a `did_sdk::DelegationAuthorization` envelope.
+/// Verify a `chain_sdk::did_sdk::DelegationAuthorization` envelope.
 ///
 /// The chain owner independently verifies the signature; `did_sdk`'s
 /// `DelegationAuthorization::verify` is not trusted as the authorization
@@ -358,10 +360,12 @@ pub fn validate_ss58(value: &str) -> Result<(), ChainOwnerError> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use chain_sdk::did_sdk::DelegationAuthorization;
+    use chain_sdk::keyvault_core::crypto::{encode_did_key, ss58_to_account_id};
+    use chain_sdk::keyvault_core::{
+        KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
+    };
     use chain_sdk::{BusinessType, ChainRole};
-    use did_sdk::DelegationAuthorization;
-    use keyvault_core::crypto::{encode_did_key, ss58_to_account_id};
-    use keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey};
 
     use super::*;
     use crate::governance::{

@@ -99,9 +99,9 @@ pub enum ChainOwnerError {
     UserRejected,
 }
 
-impl From<keyvault_core::KeyVaultError> for ChainOwnerError {
-    fn from(error: keyvault_core::KeyVaultError) -> Self {
-        use keyvault_core::KeyVaultError as KeyError;
+impl From<chain_sdk::keyvault_core::KeyVaultError> for ChainOwnerError {
+    fn from(error: chain_sdk::keyvault_core::KeyVaultError) -> Self {
+        use chain_sdk::keyvault_core::KeyVaultError as KeyError;
         match error {
             KeyError::NamespaceViolation {
                 key,

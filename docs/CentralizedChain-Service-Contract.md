@@ -1,11 +1,11 @@
-# Centralized Chain Service Interface Contract (v0.1, frozen at M1)
+# Centralized Chain Service Interface Contract (v0.1 current; M3 target v0.2 in §7)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.1.0; binary `centralized-state-service` |
-| Status | Contract frozen at M1; M4/M5 implemented; C16 deferred |
+| Package | `centralized-chain-service` v0.2.0; binary `centralized-state-service` |
+| Status | v0.1 historical baseline (M1/M2 not production); M3 target v0.2.0 draft in §7 |
 | Design inputs | DID+VC trust-chain architecture, centralized simulation-chain specification |
-| Compatibility | `chain-sdk` v0.1.1 `Centralized` clients; `did-sdk` v0.2.1 DID reads; `chain-owner-sdk` governance calls |
+| Compatibility | M1/M2 not production; M3 target uses `chain-sdk` v0.2.0 / did-sdk 0.3.0; no old-state compatibility |
 | Endpoint | A single HTTP/WS endpoint (default `127.0.0.1:8080`) |
 
 ## 1. Design Principles
@@ -227,3 +227,42 @@ service fails to start. `business_types` is not consulted.
 | C15 Consistency | ✅ | Mock/service e2e; cross-backend semantics |
 | C16 HA | ⏭️ v1.1 | PostgreSQL/multi-instance deferred |
 | C17 Chain migration | ✅ | `GET /genesis` format; chain not started |
+
+---
+
+## 7. M3 Target (v0.2.0 — implemented in working tree)
+
+The service remains the **centralized** backend in M3; real chain/HA/decentralized governance is M4.
+Target dependency line: `chain-sdk` v0.2.0 / `did-sdk` 0.3.0 / `keyvault-core` 0.3.0.
+
+Planned changes:
+
+1. **Nesting/dependencies**: consume `did-sdk`/`keyvault-core` types through `chain-sdk` re-exports;
+   remove direct dependencies from the service (current service directly depends on
+   `keyvault-core`; chain-owner-sdk directly depends on did-sdk/keyvault). See ChainOwnerSdk §10
+   O-G1.
+2. **Anchor payload**: accept/return optional `public_payload` on anchors; support
+   `KeyEncryption` as a registered first-class chain-sdk type.
+3. **Read proof (G8, decision = A)**: return an `AttestedAnchor` (nonce-bound). Add a dedicated
+   Ed25519 service attestation key and a read endpoint for `anchor_json` + proof; the gateway
+   forwards the SDK nonce; unsigned GET remains internal/admin. See ChainOwnerSdk §10 O-G3.
+   `[attestation]` supports `key_vault_path` plus password env/file; when set, the service
+   loads/generates an Ed25519 participant key and signs through `KeyVault::sign_checked`.
+   Seed fields remain for local/test configuration.
+4. **Domain scope (G9, decision = A)**: accept typed `AnchorSubject` for EmailBinding/KeyEncryption
+   (email) and DomainControl (domain); persist it; reject outside issuer `authorized_domains`
+   with `DOMAIN_NOT_AUTHORIZED`. See ChainOwnerSdk §10 O-G4.
+5. **Onboarding**: participant/anchor-type bootstrap scripts and test genesis; current service
+   has config examples but no onboarding automation.
+6. **Version**: v0.2.0, still single-instance SQLite; HA remains deferred.
+
+M1/M2 have no production users; v0.2.0 is a fresh M3 schema/service. No M1/M2 anchor import/alias,
+legacy ID compatibility or v0.1 API freeze is required. M3 target endpoints/types are added to the
+API table when implemented.
+
+### 7.1 Target endpoints (v0.2.0 draft)
+
+| Method | Path | Permission | Request/response |
+|---|---|---|---|
+| GET | `/anchors/{id}/attested?nonce=<base64url>` | Public | → `AttestedAnchor {anchor_json, proof}`; nonce mandatory for SDK-safe reads |
+| POST | `/anchors` | Issuer/ChainOwner | `{anchor_type, payload_hash, valid_until, public_payload?, subject?}` (subject = `{"kind":"Email","value":"..."}` / `{"kind":"Domain","value":"..."}`) |

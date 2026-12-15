@@ -15,16 +15,29 @@ centralized-chain-service
               └── keyvault-core v0.2.1
 ```
 
+> **M3 target (v0.2.0, spec draft)**: move to `chain-sdk v0.2.0` / `did-sdk 0.3.0`; consume
+> `did-sdk`/`keyvault-core` only through `chain-sdk` re-exports (remove direct dependencies); add
+> `public_payload`, onboarding, G8 anchor attribution/attestation and
+> G9 domain-scoped subjects (owner decisions A). did-sdk 0.3.0 is the unified base SDK; chain-sdk
+> v0.2.0 is its service-side superset; this repository consumes only chain-sdk re-exports.
+> See the two contracts' §10/§7.
+> **M1/M2 未对外正式生产**：v0.2.0 为全新 M3 目标，可不兼容 v0.1 的旧锚/旧 API 状态。
+>
+> **实现进度**：已移除直接 did-sdk/keyvault 依赖，改为链上通过 `chain-sdk` re-export 消费；
+> 开发期暂以 sibling path 指向 chain-sdk，待 v0.2.0 tag 后再切回版本 pin。centralized 服务
+> 已接收 subject/public_payload，并执行 G9 类型/域校验；G8 已提供 `/anchors/{id}/attested?nonce=...`
+> 与 Ed25519 `AnchorAttestation-v1` proof（当前通过 `[attestation]` seed 配置，后续再收口到
+> KeyVault/正式密钥托管）。
+
 ## 当前状态
 
-**v0.1.0 已实现**：链主 SDK（Mock / Centralized / Chain POC）、中心化服务（锚定/参与方/DID/治理/委托/审计/事件/快照）、
+**v0.2.0（M3 target）进行中**：链主 SDK（Mock / Centralized）、中心化服务（锚定/参与方/DID/治理/委托/审计/事件/快照）、
 契约与 e2e 测试。真实链 extrinsic、`EmbeddedChainOwner` 状态适配器与 HA 属于 v0.2。
 
 | 能力 | 状态 |
 |---|---|
 | `chain-owner-sdk` Mock | ✅ |
 | `chain-owner-sdk` Centralized | ✅ |
-| `chain-owner-sdk` Chain POC（健康/门禁） | ⚠️ 写链 `Unsupported`（缺 pallet metadata） |
 | 中心化服务 | ✅ 单实例 SQLite |
 | 选择性披露兼容 | ✅ `anchor_payload_hash` / `vc_hash` 与 did-sdk 对齐 |
 | 多实例 HA | ⏭️ v1.1 |

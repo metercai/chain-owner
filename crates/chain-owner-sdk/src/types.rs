@@ -22,7 +22,7 @@ pub struct OwnerIdentity {
 /// Purpose of a [`GovernanceProof`].
 ///
 /// Delegated anchoring does **not** use `GovernanceProof`; it uses
-/// `did_sdk::DelegationAuthorization` (see [`crate::proof`]).
+/// `chain_sdk::did_sdk::DelegationAuthorization` (see [`crate::proof`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProofPurpose {
@@ -174,7 +174,7 @@ pub struct DelegatedAnchorRequest {
     pub vc_type: String,
     /// VC anchor payload hash (`blake2b:<hex>`).
     pub vc_hash: String,
-    /// `did_sdk::DelegationAuthorization::to_bytes()` bytes.
+    /// `chain_sdk::did_sdk::DelegationAuthorization::to_bytes()` bytes.
     pub authorization_signature: Vec<u8>,
     /// `0` = permanent.
     pub valid_until: u64,

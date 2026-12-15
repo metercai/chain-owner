@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use chain_sdk::keyvault_core::KeyVault;
 use chain_sdk::{
     AnchorType, AssertionPurpose, BusinessType, ChainRole, ChainSdk, ChainSdkError,
     Ed25519Signature, MockChainSdk, MockState, MockStateHandle, ParticipantRecord,
 };
-use keyvault_core::KeyVault;
 
 use crate::config::{ChainOwnerConfig, IssuerPolicy};
 use crate::error::ChainOwnerError;

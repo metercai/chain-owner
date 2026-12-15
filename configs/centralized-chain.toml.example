@@ -41,3 +41,9 @@ authorized_domains = []
 [policy]
 allow_all_issuers = true
 allowed_vc_types = []
+
+[attestation]
+# G8 Ed25519 seed (64 hex chars); leave empty to disable attestation.
+# Prefer seed_env in production so the secret is not stored in this file.
+seed_hex = ""
+seed_env = "CENTRALIZED_ATTESTATION_SEED"
