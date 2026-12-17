@@ -70,14 +70,14 @@ impl AttestationSigner {
         );
         let key_id = futures_executor::block_on(async {
             let mut keys = vault
-                .list_keys(Some(KeyNamespace::ParticipantDid))
+                .list_keys(Some(KeyNamespace::Attestation))
                 .await
                 .map_err(|error| ApiError::config(format!("attestation keys: {error}")))?;
             keys.sort_by(|left, right| left.0.cmp(&right.0));
             match keys.into_iter().next() {
                 Some(key) => Ok(key),
                 None => vault
-                    .generate(KeyNamespace::ParticipantDid, KeyAlgorithm::Ed25519)
+                    .generate(KeyNamespace::Attestation, KeyAlgorithm::Ed25519)
                     .await
                     .map_err(|error| ApiError::config(format!("attestation keygen: {error}"))),
             }
@@ -110,7 +110,7 @@ impl AttestationSigner {
                     .sign_checked(
                         key_id,
                         message,
-                        KeyNamespace::ParticipantDid,
+                        KeyNamespace::Attestation,
                         KeyAlgorithm::Ed25519,
                     )
                     .await

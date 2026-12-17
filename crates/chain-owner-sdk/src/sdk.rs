@@ -8,14 +8,55 @@ use chain_sdk::{
 };
 
 use crate::error::ChainOwnerError;
-use crate::types::RegistrationChallenge;
+use crate::types::{RegistrationChallenge, ServiceAuthorityRecord, ServiceRegistryRecord};
+
+/// Service registry governance interface (D7).
+#[async_trait]
+pub trait ServiceRegistryAdmin: Send + Sync {
+    /// Approve a platform authority under root/governance.
+    async fn approve_platform_authority(
+        &self,
+        operator: &str,
+        service_kind: chain_sdk::ServiceKind,
+        scope_id: &str,
+        authority_signature: &[u8],
+    ) -> Result<ServiceAuthorityRecord, ChainOwnerError>;
+
+    /// Register a ServiceID.
+    async fn register_service(
+        &self,
+        service_id: &str,
+        service_kind: chain_sdk::ServiceKind,
+    ) -> Result<ServiceRegistryRecord, ChainOwnerError>;
+
+    /// Register a ServiceDID/IssuerDID binding with an authority credential.
+    async fn register_service_did(
+        &self,
+        service_id: &str,
+        did: &str,
+        role: chain_sdk::ServiceDidRole,
+        credential: &chain_sdk::SelfIdentityBinding,
+    ) -> Result<(), ChainOwnerError>;
+
+    /// Revoke one service/issuer DID binding.
+    async fn revoke_service_did(&self, service_id: &str, did: &str) -> Result<(), ChainOwnerError>;
+
+    /// Revoke a service identity.
+    async fn revoke_service(&self, service_id: &str) -> Result<(), ChainOwnerError>;
+
+    /// Read a service identity.
+    async fn service_identity(
+        &self,
+        service_id: &str,
+    ) -> Result<chain_sdk::ServiceIdentity, ChainOwnerError>;
+}
 
 /// Chain-owner governance SDK.
 ///
 /// The inner [`ChainSdk`] is fixed to `Issuer`; governance methods are **not**
 /// part of `chain-sdk`.
 #[async_trait]
-pub trait ChainOwnerSdk: Send + Sync {
+pub trait ChainOwnerSdk: ServiceRegistryAdmin + Send + Sync {
     /// The wrapped `chain-sdk` instance (reads and self anchor writes).
     fn chain_sdk(&self) -> &Arc<dyn ChainSdk>;
 

@@ -3,7 +3,11 @@
 use std::collections::{BTreeMap, HashSet};
 
 use chain_owner_sdk::governance::business_type_str;
-use chain_sdk::{AnchorRecord, AnchorType, BusinessType, ChainRole, DidRecord, ParticipantRecord};
+use chain_owner_sdk::types::ServiceAuthorityRecord;
+use chain_sdk::{
+    AnchorRecord, AnchorType, BusinessType, ChainRole, DidRecord, ParticipantRecord,
+    ServiceDidBinding, ServiceIdentity,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -30,6 +34,15 @@ pub struct State {
     pub next_participant_id: u32,
     /// next anchor sequence.
     pub next_anchor_seq: u64,
+    /// service authorities (M3 Self Identity supplement).
+    #[serde(default)]
+    pub service_authorities: BTreeMap<String, ServiceAuthorityRecord>,
+    /// service identities (M3 Self Identity supplement).
+    #[serde(default)]
+    pub service_identities: BTreeMap<String, ServiceIdentity>,
+    /// historical service DID bindings (M3 Self Identity supplement).
+    #[serde(default)]
+    pub service_binding_history: BTreeMap<String, Vec<ServiceDidBinding>>,
 }
 
 impl State {
@@ -110,6 +123,9 @@ impl State {
             "business_types": business_types,
             "next_participant_id": self.next_participant_id,
             "next_anchor_seq": self.next_anchor_seq,
+            "service_authorities": self.service_authorities,
+            "service_identities": self.service_identities,
+            "service_binding_history": self.service_binding_history,
         })
     }
 

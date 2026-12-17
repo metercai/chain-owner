@@ -2,10 +2,10 @@
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.2.0; binary `centralized-state-service` |
-| Status | v0.1 historical baseline (M1/M2 not production); M3 target v0.2.0 draft in §7 |
+| Package | `centralized-chain-service` v0.3.0; binary `centralized-state-service` |
+| Status | v0.1 historical baseline (M1/M2 not production); M3 target v0.2.0 draft in §7; M3 Self Identity supplement in §8 (2026-12-17) |
 | Design inputs | DID+VC trust-chain architecture, centralized simulation-chain specification |
-| Compatibility | M1/M2 not production; M3 target uses `chain-sdk` v0.2.0 / did-sdk 0.3.0; no old-state compatibility |
+| Compatibility | M1/M2 not production; M3 target uses `chain-sdk` v0.3.0 / did-sdk 0.4.0; no old-state compatibility |
 | Endpoint | A single HTTP/WS endpoint (default `127.0.0.1:8080`) |
 
 ## 1. Design Principles
@@ -266,3 +266,78 @@ API table when implemented.
 |---|---|---|---|
 | GET | `/anchors/{id}/attested?nonce=<base64url>` | Public | → `AttestedAnchor {anchor_json, proof}`; nonce mandatory for SDK-safe reads |
 | POST | `/anchors` | Issuer/ChainOwner | `{anchor_type, payload_hash, valid_until, public_payload?, subject?}` (subject = `{"kind":"Email","value":"..."}` / `{"kind":"Domain","value":"..."}`) |
+
+## 8. M3 Self Identity supplement (normative)
+
+This supplement is part of the M3 target v0.2.0. It freezes the service-registry API and the
+did:key/service_id integration required by the Self Identity M3 supplement. It does not add HA.
+
+### 8.1 Service registry model
+
+The service is the authoritative service registry (D7); chain-owner-sdk wraps it and
+chain-sdk reads/verifies through its registry adapter.
+
+- Authority: root/governance approves platform authorities by SS58 chain account (D3).
+- Platform authority: may register/revoke service identities and bindings within an approved
+  `service_kind`/`scope_id`.
+- ServiceID: existing system_id/platform_id/service_id mapping (D13).
+- Binding credential: the single `SelfIdentityBinding-v1` format defined in
+  ChainSdk §15.4; no second credential format.
+- ServiceDID and IssuerDID are distinct roles/keys; an IssuerDID cannot be used as a
+  ServiceDID and vice versa.
+- Registry writes and revocations are audited; history is retained for old anchors.
+
+### 8.2 Target endpoints
+
+| Method | Path | Permission | Request / response |
+|---|---|---|---|
+| POST | `/service-authorities` | root | `{operator, service_kind, scope_id, authority_signature}` → `ServiceAuthorityRecord` |
+| GET | `/service-authorities/{operator}` | public/SDK | → `ServiceAuthorityRecord` |
+| POST | `/services` | root or platform authority | `{service_id, service_kind}` → `ServiceRegistryRecord` |
+| GET | `/services/{service_id}` | public/SDK | → `ServiceIdentity` (active + historical bindings as applicable) |
+| POST | `/services/{service_id}/dids` | root or platform authority | `{did, role, credential}` → new binding |
+| POST | `/services/{service_id}/dids/{did}/revoke` | root or platform authority | `{}` → binding state revoked |
+| POST | `/services/{service_id}/revoke` | root | `{}` → service state revoked |
+| GET | `/services/{service_id}/history` | public/SDK | → ordered service/binding history |
+
+`authority_signature` and `credential` are lowercase-hex SS58 signatures; `credential` is the
+JSON form of `SelfIdentityBinding-v1` (chain-sdk §15.4). The service validates authority,
+service, role, scope, epoch, validity and revocation before writing. Unauthorized scope returns
+403; unregistered authority/service returns 404/403 per the existing error model; conflicts
+return 409.
+
+### 8.3 Anchor integration
+
+- `POST /anchors` accepts optional `service_id`; it is required for AIMail M3
+  `EmailBinding`/`KeyEncryption`/`DomainControl` anchors.
+- `GET /anchors` and anchor JSON responses include `service_id`.
+- `service_id` is validated against the issuer/authority service registry; unregistered or
+  revoked service bindings are rejected.
+- `service_id` is metadata in the anchor JSON and is covered by G8 attestation; it does not
+  change payload preimage/hash semantics in this version (D11).
+- `AnchorRecord` and `AnchorCreateOptions` in chain-sdk §15.5 are the canonical SDK view.
+
+### 8.4 Participant and G8 rules
+
+- Participant `controller_did` may be `did:web` or `did:key`; AIMail service participants use
+  did:key/IssuerDID. There is no AIMail old did:web compatibility path (D10); generic
+  non-AIMail did:web participant support may remain.
+- G8 attestation signer is an independent did:key in the `Attestation` namespace, separate from
+  root/chain-account/IssuerDID/ServiceDID/participant controller DID (D6).
+- G8 attestation uses the existing AttestedAnchor endpoint/proof; its trust root is the
+  dedicated signer DID and must be pinned/rotated explicitly.
+
+### 8.5 Scope
+
+HA/multiple active ServiceDID execution and client-service binding migration are **not
+implemented** in this supplement (D8/D16). The data structures/interfaces are frozen in
+chain-sdk §15.7 only.
+
+### 8.6 Acceptance
+
+- root/platform-authority permission and SS58 credential tests for service registry endpoints;
+- service registry register/revoke/history/audit tests;
+- `AnchorRecord.service_id` create/read/G8 tests;
+- did:key participant tests with no AIMail did:web compatibility;
+- independent G8 did:key/trust-root tests;
+- no HA/client-binding execution endpoints delivered.

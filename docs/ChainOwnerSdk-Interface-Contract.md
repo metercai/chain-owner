@@ -2,9 +2,9 @@
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.2.0 (M3 target; release candidate) |
-| Status | v0.2.0 M3 target (M1/M2 not production; no v0.1 compatibility requirement). Progress: direct did-sdk/keyvault dependencies removed (consume chain-sdk re-exports); centralized service supports subject/public_payload and G9 domain checks; G8 attestation endpoint/proof implemented with seed or KeyVault-backed signer. Gateway/trust-root integration remains. |
-| Dependencies | `chain-sdk` v0.2.0 (did-sdk 0.3.0, keyvault-core 0.3.0; local path during M3 integration) |
+| Package | `chain-owner-sdk` v0.3.0 (M3 target; release candidate) |
+| Status | v0.3.0 M3 supplement (M1/M2 not production; no v0.1 compatibility requirement). Progress: direct did-sdk/keyvault dependencies removed (consume chain-sdk re-exports); centralized service supports subject/public_payload and G9 domain checks; G8 attestation endpoint/proof implemented with seed or KeyVault-backed signer. Gateway/trust-root integration remains. M3 Self Identity supplement included (2026-12-17). |
+| Dependencies | `chain-sdk` v0.3.0 (did-sdk 0.4.0, keyvault-core 0.3.0; local path during M3 integration) |
 | Design inputs | DID+VC trust-chain architecture, ChainOwnerSdk specification |
 | Change rule | M3 v0.2.0 may break v0.1 directly (no migration/compat layer); compatibility freeze starts at M3 |
 
@@ -16,8 +16,9 @@
   participant queries, DID resolution and events;
 - adds governance: participant registration/deactivation, anchor-type registration,
   operator rotation, forced controller-DID rotation and delegated anchoring;
-- manages the chain owner's two key namespaces: `chain-account/` (sr25519) and
-  `participant-did/` (ed25519);
+- manages the chain owner's `chain-account/` (sr25519), `participant-did/` (ed25519) and
+  `attestation/` (ed25519 G8 signer) key namespaces; service/issuer identity keys are managed
+  by chain-sdk, not by chain-owner-sdk;
 - does not store VCs (VC storage belongs to `did-sdk`);
 - does not add governance methods to `chain_sdk::ChainSdk`;
 - does not start a runtime or assume a process shape; it can be embedded in the
@@ -154,7 +155,7 @@ pub async fn build_centralized_chain_owner_sdk_with_vault(
 ```rust
 pub struct OwnerIdentity {
     pub participant_id: u32,
-    pub controller_did: String, // did:web
+    pub controller_did: String, // did:web or did:key; AIMail service participants use did:key/IssuerDID
     pub operator: String,       // SS58
 }
 ```
@@ -390,3 +391,154 @@ keyvault-core 0.3.0**, remaining on the centralized service backend (real chain/
 
 Acceptance for O-G1–O-G7 is to be added when v0.2.0 is cut. The M3 target is **centralized only**;
 `Chain` backend/HA/decentralized governance remains M4.
+
+## 11. M3 Self Identity supplement (normative)
+
+This supplement is part of chain-owner-sdk v0.2.0 / chain-owner v0.2.0. It adds service
+identity governance and the did:key participant path decided in the Self Identity M3
+supplement. It does not add HA execution.
+
+### 11.1 Registry authority and access
+
+- **chain-owner is the authoritative service registry** (D7). chain-owner-sdk is its governance
+  facade.
+- `root`/governance approves a platform authority by its existing SS58 chain account/operator
+  identity (D3). The platform authority may register/revoke service identities within its scope.
+- All service registry mutations are chain-account authorized; delegation/binding credentials use
+  the single `SelfIdentityBinding-v1` format defined by chain-sdk (D15).
+- Applications access service identity through chain-sdk (runtime/read/verify) or chain-owner-sdk
+  (governance); they do not access a private registry. chain-owner-sdk does not directly depend
+  on chain-owner internals to bypass chain-sdk's facade.
+- ServiceID values remain the existing system_id/platform_id/service_id mapping (D13).
+
+### 11.2 Service registry types
+
+```rust
+pub struct ServiceAuthorityRecord {
+    pub authority_id: String,
+    pub operator: String,       // SS58 chain account approved by root
+    pub service_kind: chain_sdk::ServiceKind,
+    pub scope_id: String,       // platform_id/system_id scope where applicable
+    pub active: bool,
+}
+
+pub struct ServiceRegistryRecord {
+    pub service_id: String,
+    pub service_kind: chain_sdk::ServiceKind,
+    pub state: chain_sdk::ServiceIdentityState,
+    pub issuer_did: Option<String>,
+}
+```
+
+The canonical service identity record and binding types are the chain-sdk types
+(`ServiceIdentity`, `ServiceDidBinding`, `ServiceKind`, `ServiceDidRole`). chain-owner-sdk
+re-exports or references them; it must not define a second service identity model.
+
+### 11.3 Governance operations
+
+```rust
+#[async_trait]
+pub trait ServiceRegistryAdmin: Send + Sync {
+    async fn approve_platform_authority(
+        &self,
+        operator: &str,
+        service_kind: chain_sdk::ServiceKind,
+        scope_id: &str,
+        authority_signature: &[u8],
+    ) -> Result<ServiceAuthorityRecord, ChainOwnerError>;
+
+    async fn register_service(
+        &self,
+        service_id: &str,
+        service_kind: chain_sdk::ServiceKind,
+    ) -> Result<ServiceRegistryRecord, ChainOwnerError>;
+
+    async fn register_service_did(
+        &self,
+        service_id: &str,
+        did: &str,
+        role: chain_sdk::ServiceDidRole,
+        credential: &chain_sdk::SelfIdentityBinding,
+    ) -> Result<(), ChainOwnerError>;
+
+    async fn revoke_service_did(
+        &self,
+        service_id: &str,
+        did: &str,
+    ) -> Result<(), ChainOwnerError>;
+
+    async fn revoke_service(
+        &self,
+        service_id: &str,
+    ) -> Result<(), ChainOwnerError>;
+
+    async fn service_identity(
+        &self,
+        service_id: &str,
+    ) -> Result<chain_sdk::ServiceIdentity, ChainOwnerError>;
+}
+```
+
+- `ServiceRegistryAdmin` is a supertrait of `ChainOwnerSdk`; the methods are available on the
+  normal `Arc<dyn ChainOwnerSdk>` returned by the builders.
+- Root may perform all operations; a platform authority may perform operations only within the
+  service_kind/scope_id approved by root.
+- `register_service_did`/`register_service` validate the SS58 credential signature, authority,
+  role, scope, epoch, validity and revocation state before writing; an unregistered/revoked
+  authority is rejected.
+- IssuerDID uniqueness per active ServiceID is enforced; an IssuerDID and ServiceDID cannot share
+  a key or be interchanged.
+- Each mutation records the operator/authority, credential id, reason and epoch for audit and
+  history; historical issuer records are retained for old anchors.
+- `service_identity` is a governance read; runtime reads use chain-sdk
+  `ServiceIdentityManager`.
+
+### 11.4 Participant did:key (D5/D10)
+
+- `ParticipantRecord.controller_did` may be `did:web` or `did:key`.
+- AIMail service participants use did:key/IssuerDID; D10 provides **no AIMail did:web
+  compatibility path**. Generic chain-owner `did:web` support may remain for non-AIMail
+  participants.
+- `register_participant`, controller-DID rotation and proof validation must accept a valid
+  did:key controller and validate the corresponding DID proof; did:key participant registration
+  is not a second participant record type.
+- chain-account/operator authorization remains separate from the controller DID; root SS58
+  signatures remain the governance root (D3).
+- G8 attestation signer is a dedicated did:key in `attestation/`, independent of the IssuerDID
+  and participant controller DID; it must not be reused for anchor issuance.
+
+### 11.5 ServiceID on anchors (D11)
+
+- chain-owner accepts `AnchorRecord.service_id: Option<String>`.
+- For AIMail M3 `EmailBinding`, `KeyEncryption`, and `DomainControl` anchors, chain-owner
+  requires `service_id` on create and validates issuer/authority-to-ServiceID authorization.
+- Generic anchors may omit `service_id`.
+- `service_id` is included in the anchor JSON returned for G8 attestation; it does not change
+  chain-sdk payload preimage/hash semantics in this version.
+- chain-owner rejects an unregistered, revoked, or scope-mismatched service_id.
+
+### 11.6 G8 signer and trust root
+
+- G8 signer is an independent did:key from the `Attestation` KeyVault namespace.
+- It is separate from chain-owner root, chain-account, IssuerDID, ServiceDID, and participant
+  controller DID.
+- The G8 `attestation_trust_root` is the dedicated signer DID. Rotation requires explicit trust
+  root update; signing does not use the IssuerDID.
+
+### 11.7 Reserved HA/client binding interfaces
+
+- The chain-sdk types `ServiceInstanceBinding`, `ClientServiceBinding` and `ServiceBindingState`
+  are frozen for future use; chain-owner-sdk does not implement leader/HA/client binding
+  migration in this M3 supplement.
+- chain-owner retains service/issuer history but does not perform resource migration between
+  ServiceIDs.
+
+### 11.8 Acceptance
+
+- root/platform-authority scope and SS58 credential authorization tests;
+- service registry register/revoke/history tests;
+- did:key and IssuerDID participant registration/validation tests;
+- AIMail path has no did:web compatibility;
+- service_id required for AIMail anchor types and rejected when unauthorized/revoked;
+- independent G8 did:key signer/trust-root tests;
+- no HA/client-binding implementation delivered.

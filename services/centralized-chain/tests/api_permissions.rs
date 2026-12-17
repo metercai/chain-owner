@@ -11,7 +11,7 @@ use chain_sdk::keyvault_core::crypto::{
     decode_did_key_pubkey, ed25519::verify, ed25519_dalek::SigningKey, encode_did_key,
 };
 use chain_sdk::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore};
-use chain_sdk::{AttestedAnchor, BusinessType, ChainRole};
+use chain_sdk::{AttestedAnchor, BusinessType, ChainRole, SelfIdentityBinding};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -437,4 +437,187 @@ async fn did_records_are_readable_after_create_update_delete() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn anchor_list_requires_a_subject_filter() {
+    let fixture = fixture().await;
+    let full = reqwest::get(format!("{}/anchors", fixture.base))
+        .await
+        .unwrap();
+    assert_eq!(full.status(), reqwest::StatusCode::BAD_REQUEST);
+    let scoped = reqwest::get(format!(
+        "{}/anchors?subject=alice%40issuer.example.com",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    assert!(scoped.status().is_success());
+    let anchors: Value = scoped.json().await.unwrap();
+    assert!(anchors.as_array().unwrap().is_empty());
+}
+
+fn service_credential(
+    fixture: &Fixture,
+    service_id: &str,
+    did: &str,
+    subject_kind: &str,
+    role: &str,
+    epoch: u64,
+) -> Value {
+    let authority = fixture
+        .issuer
+        .0
+        .strip_prefix("chain-account/")
+        .unwrap()
+        .to_string();
+    let mut binding = SelfIdentityBinding {
+        version: 1,
+        binding_id: format!("binding-{epoch}"),
+        service_id: service_id.to_string(),
+        subject_did: did.to_string(),
+        subject_kind: subject_kind.to_string(),
+        roles: vec![role.to_string()],
+        scope_kind: "system".into(),
+        scope_id: service_id.to_string(),
+        authority_kind: "chain_account".into(),
+        authority,
+        issued_at: 1,
+        valid_from: 0,
+        valid_until: None,
+        epoch,
+        signature: String::new(),
+    };
+    let preimage = binding.canonical_preimage();
+    let signature = futures_executor::block_on(async {
+        fixture
+            .vault
+            .sign_checked(
+                &fixture.issuer,
+                preimage.as_bytes(),
+                KeyNamespace::ChainAccount,
+                KeyAlgorithm::Sr25519,
+            )
+            .await
+            .unwrap()
+    });
+    binding.signature = hex::encode(signature.0);
+    serde_json::to_value(binding).unwrap()
+}
+
+#[tokio::test]
+async fn service_registry_and_service_id_anchor_flow() {
+    let fixture = fixture().await;
+    let issuer_ss58 = fixture.issuer.0.strip_prefix("chain-account/").unwrap();
+
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "approve_platform_authority",
+        "/service-authorities",
+        json!({
+            "operator": issuer_ss58,
+            "service_kind": "base_gateway",
+            "scope_id": "service:base",
+            "authority_signature": ""
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "register_service",
+        "/services",
+        json!({"service_id": "service:base", "service_kind": "base_gateway"}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+
+    let credential = service_credential(
+        &fixture,
+        "service:base",
+        "did:web:issuer.example.com",
+        "issuer_did",
+        "issuer",
+        1,
+    );
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "register_service_did",
+        "/services/service:base/dids",
+        json!({
+            "did": "did:web:issuer.example.com",
+            "role": "issuer",
+            "credential": credential
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+
+    let service: Value = reqwest::get(format!("{}/services/service:base", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(service["issuer_did"]["did"], "did:web:issuer.example.com");
+    assert_eq!(service["issuer_did"]["state"], "active");
+
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_anchor_type",
+        "/anchor-types",
+        json!({"anchor_type": {"kind": "EmailBinding"}}),
+    )
+    .await;
+    assert!(response.status().is_success());
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        json!({
+            "anchor_type": {"kind": "EmailBinding"},
+            "payload_hash": "blake2b:aa",
+            "valid_until": 0,
+            "subject": {"kind": "Email", "value": "alice@issuer.example.com"},
+            "service_id": "service:base"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let created: Value = response.json().await.unwrap();
+    let anchor: Value = reqwest::get(format!(
+        "{}/anchors/{}",
+        fixture.base,
+        created["anchor_id"].as_str().unwrap()
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(anchor["service_id"], "service:base");
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "revoke_service_did",
+        "/services/service:base/dids/did:web:issuer.example.com/revoke",
+        json!({}),
+    )
+    .await;
+    assert!(response.status().is_success());
+    let service: Value = reqwest::get(format!("{}/services/service:base", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(service["issuer_did"]["state"], "revoked");
 }

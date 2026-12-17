@@ -6,7 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use chain_sdk::{AnchorRecord, AnchorType, BusinessType, ChainRole, ParticipantRecord};
+pub use chain_sdk::{
+    AnchorRecord, AnchorType, BusinessType, ChainRole, ParticipantRecord, ServiceDidBinding,
+    ServiceDidRole, ServiceIdentity, ServiceKind,
+};
 
 /// Chain-owner identity: `controller_did` (identity) + `operator` (executor).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,4 +181,32 @@ pub struct DelegatedAnchorRequest {
     pub authorization_signature: Vec<u8>,
     /// `0` = permanent.
     pub valid_until: u64,
+}
+
+/// Platform authority approved by root/governance (SS58 operator identity).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceAuthorityRecord {
+    /// Authority identifier (operator SS58 in the current implementation).
+    pub authority_id: String,
+    /// Approved SS58 chain-account operator.
+    pub operator: String,
+    /// Service kind this authority may manage.
+    pub service_kind: ServiceKind,
+    /// Scope (ServiceID/platform/system ID) this authority may manage.
+    pub scope_id: String,
+    /// Whether this authority is active.
+    pub active: bool,
+}
+
+/// Service registry summary record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceRegistryRecord {
+    /// Stable service ID.
+    pub service_id: String,
+    /// Service kind.
+    pub service_kind: ServiceKind,
+    /// Service state.
+    pub state: chain_sdk::ServiceIdentityState,
+    /// Current issuer DID, if any.
+    pub issuer_did: Option<String>,
 }

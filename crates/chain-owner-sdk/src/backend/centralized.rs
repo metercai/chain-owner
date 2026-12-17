@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use chain_sdk::keyvault_core::KeyVault;
 use chain_sdk::{
     AnchorType, AssertionPurpose, BusinessType, ChainRole, ChainSdk, ChainSdkError,
-    Ed25519Signature,
+    Ed25519Signature, ServiceDidRole, ServiceIdentity, ServiceKind,
 };
 use reqwest::{Client, StatusCode, Url};
 use serde::Serialize;
@@ -20,12 +20,16 @@ use crate::error::ChainOwnerError;
 use crate::governance::{prepare_registration as build_challenge, validate_owner_identity};
 use crate::keys::OwnerKeys;
 use crate::proof::{DEFAULT_MAX_CLOCK_SKEW_SECS, encode_signature_hex};
-use crate::sdk::ChainOwnerSdk;
-use crate::types::{OwnerIdentity, RegistrationChallenge, RegistrationFields};
+use crate::sdk::{ChainOwnerSdk, ServiceRegistryAdmin};
+use crate::types::{
+    OwnerIdentity, RegistrationChallenge, RegistrationFields, ServiceAuthorityRecord,
+    ServiceRegistryRecord,
+};
 use crate::wire::{
     AnchorIdResponse, DeactivateParticipantBody, DelegatedAnchorBody, ForceUpdateControllerDidBody,
     NextParticipantIdResponse, ParticipantIdResponse, RegisterAnchorTypeBody,
-    RegisterParticipantBody, ServiceErrorBody, UpdateOperatorBody,
+    RegisterParticipantBody, RegisterServiceAuthorityBody, RegisterServiceBody,
+    RegisterServiceDidBody, ServiceErrorBody, UpdateOperatorBody,
 };
 
 /// Centralized HTTP chain-owner SDK.
@@ -356,5 +360,85 @@ impl ChainOwnerSdk for CentralizedChainOwnerSdk {
         purpose: AssertionPurpose,
     ) -> Result<Ed25519Signature, ChainOwnerError> {
         self.keys.sign_owner_assertion(payload, purpose).await
+    }
+}
+
+#[async_trait]
+impl ServiceRegistryAdmin for CentralizedChainOwnerSdk {
+    async fn approve_platform_authority(
+        &self,
+        operator: &str,
+        service_kind: ServiceKind,
+        scope_id: &str,
+        authority_signature: &[u8],
+    ) -> Result<ServiceAuthorityRecord, ChainOwnerError> {
+        let body = RegisterServiceAuthorityBody {
+            operator: operator.to_string(),
+            service_kind,
+            scope_id: scope_id.to_string(),
+            authority_signature: encode_signature_hex(authority_signature),
+        };
+        let response = self
+            .signed_post("approve_platform_authority", "/service-authorities", &body)
+            .await?;
+        parse_json(response).await
+    }
+
+    async fn register_service(
+        &self,
+        service_id: &str,
+        service_kind: ServiceKind,
+    ) -> Result<ServiceRegistryRecord, ChainOwnerError> {
+        let body = RegisterServiceBody {
+            service_id: service_id.to_string(),
+            service_kind,
+        };
+        let response = self
+            .signed_post("register_service", "/services", &body)
+            .await?;
+        parse_json(response).await
+    }
+
+    async fn register_service_did(
+        &self,
+        service_id: &str,
+        did: &str,
+        role: ServiceDidRole,
+        credential: &chain_sdk::SelfIdentityBinding,
+    ) -> Result<(), ChainOwnerError> {
+        let body = RegisterServiceDidBody {
+            did: did.to_string(),
+            role,
+            credential: credential.clone(),
+        };
+        let path = format!("/services/{service_id}/dids");
+        self.signed_post("register_service_did", &path, &body)
+            .await?;
+        Ok(())
+    }
+
+    async fn revoke_service_did(&self, service_id: &str, did: &str) -> Result<(), ChainOwnerError> {
+        let path = format!("/services/{service_id}/dids/{did}/revoke");
+        self.signed_post("revoke_service_did", &path, &serde_json::json!({}))
+            .await?;
+        Ok(())
+    }
+
+    async fn revoke_service(&self, service_id: &str) -> Result<(), ChainOwnerError> {
+        let path = format!("/services/{service_id}/revoke");
+        self.signed_post("revoke_service", &path, &serde_json::json!({}))
+            .await?;
+        Ok(())
+    }
+
+    async fn service_identity(&self, service_id: &str) -> Result<ServiceIdentity, ChainOwnerError> {
+        let url = self.url(&format!("/services/{service_id}"))?;
+        let response = self.http.get(url).send().await.map_err(|error| {
+            ChainOwnerError::ChainSdk(ChainSdkError::NetworkError(error.to_string()))
+        })?;
+        if !response.status().is_success() {
+            return Err(map_error(response, None).await);
+        }
+        parse_json(response).await
     }
 }

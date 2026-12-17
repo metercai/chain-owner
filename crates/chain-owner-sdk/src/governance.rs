@@ -56,11 +56,7 @@ pub fn normalize_registration_fields(fields: &RegistrationFields) -> Registratio
 
 /// Validate registration fields before signing or writing.
 pub fn validate_registration_fields(fields: &RegistrationFields) -> Result<(), ChainOwnerError> {
-    if !fields.controller_did.starts_with("did:web:") {
-        return Err(ChainOwnerError::InvalidArgument(
-            "controller_did must be did:web for a service-side participant".into(),
-        ));
-    }
+    validate_controller_did(&fields.controller_did)?;
     validate_operator(&fields.operator)?;
     if fields.business_types.len() > 32 {
         return Err(ChainOwnerError::InvalidArgument(
@@ -254,6 +250,7 @@ pub fn build_delegated_anchor_record(
         valid_until,
         subject: None,
         public_payload: None,
+        service_id: None,
     }
 }
 
@@ -323,14 +320,24 @@ pub fn validate_operator(operator: &str) -> Result<[u8; 32], ChainOwnerError> {
         .map_err(|error| ChainOwnerError::InvalidArgument(format!("invalid operator: {error}")))
 }
 
-/// Validate a new controller DID (POC: service-side identities are `did:web`).
+/// Validate a new controller DID.
+///
+/// AIMail service participants use `did:key`/IssuerDID (M3 Self Identity supplement, D5).
+/// Generic non-AIMail participants may still use `did:web`; AIMail provides no old
+/// `did:web` compatibility path (D10).
 pub fn validate_controller_did(did: &str) -> Result<(), ChainOwnerError> {
-    if !did.starts_with("did:web:") {
-        return Err(ChainOwnerError::InvalidArgument(
-            "controller_did must be did:web".into(),
-        ));
+    if did.starts_with("did:web:") {
+        return Ok(());
     }
-    Ok(())
+    if did.starts_with("did:key:") {
+        chain_sdk::keyvault_core::crypto::decode_did_key_pubkey(did).map_err(|error| {
+            ChainOwnerError::InvalidArgument(format!("invalid did:key: {error}"))
+        })?;
+        return Ok(());
+    }
+    Err(ChainOwnerError::InvalidArgument(
+        "controller_did must be did:web or did:key".into(),
+    ))
 }
 
 fn is_blake2b_hash(value: &str) -> bool {
@@ -430,9 +437,16 @@ mod tests {
     }
 
     #[test]
-    fn registration_rejects_non_web_controller() {
+    fn registration_accepts_did_key_controller() {
         let mut input = fields();
-        input.controller_did = "did:key:z6Mk...".into();
+        input.controller_did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into();
+        assert!(validate_registration_fields(&input).is_ok());
+    }
+
+    #[test]
+    fn registration_rejects_invalid_controller_did() {
+        let mut input = fields();
+        input.controller_did = "did:unknown:issuer".into();
         assert!(matches!(
             validate_registration_fields(&input),
             Err(ChainOwnerError::InvalidArgument(_))

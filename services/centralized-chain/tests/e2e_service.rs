@@ -147,6 +147,7 @@ async fn full_centralized_governance_and_anchor_flow() {
             AnchorCreateOptions {
                 subject: Some(AnchorSubject::Email("alice@example.com".into())),
                 public_payload: None,
+                service_id: None,
             },
         )
         .await
@@ -189,6 +190,7 @@ async fn full_centralized_governance_and_anchor_flow() {
             AnchorCreateOptions {
                 subject: Some(AnchorSubject::Email("alice@example.com".into())),
                 public_payload: None,
+                service_id: None,
             },
         )
         .await
@@ -217,6 +219,7 @@ async fn full_centralized_governance_and_anchor_flow() {
             AnchorCreateOptions {
                 subject: Some(AnchorSubject::Email("alice@example.com".into())),
                 public_payload: None,
+                service_id: None,
             },
         )
         .await
@@ -451,6 +454,7 @@ async fn full_centralized_governance_and_anchor_flow() {
             AnchorCreateOptions {
                 subject: Some(AnchorSubject::Email("alice@example.com".into())),
                 public_payload: None,
+                service_id: None,
             },
         )
         .await

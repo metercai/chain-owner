@@ -1,6 +1,8 @@
 //! HTTP wire DTOs shared by the client and the centralized service.
 
-use chain_sdk::{AnchorType, BusinessType, ChainRole};
+use chain_sdk::{
+    AnchorType, BusinessType, ChainRole, SelfIdentityBinding, ServiceDidRole, ServiceKind,
+};
 use serde::{Deserialize, Serialize};
 
 /// `POST /participants` body.
@@ -108,4 +110,37 @@ pub struct ServiceErrorBody {
     /// Optional structured details.
     #[serde(default)]
     pub details: Option<serde_json::Value>,
+}
+
+/// `POST /service-authorities` body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterServiceAuthorityBody {
+    /// Approved SS58 chain-account operator.
+    pub operator: String,
+    /// Service kind.
+    pub service_kind: ServiceKind,
+    /// Scope ID.
+    pub scope_id: String,
+    /// Hex-encoded authority signature.
+    pub authority_signature: String,
+}
+
+/// `POST /services` body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterServiceBody {
+    /// Stable ServiceID.
+    pub service_id: String,
+    /// Service kind.
+    pub service_kind: ServiceKind,
+}
+
+/// `POST /services/{id}/dids` body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterServiceDidBody {
+    /// Service/issuer DID.
+    pub did: String,
+    /// Binding role.
+    pub role: ServiceDidRole,
+    /// Unified `SelfIdentityBinding-v1` credential.
+    pub credential: SelfIdentityBinding,
 }

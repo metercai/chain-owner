@@ -1,6 +1,7 @@
 //! In-process Mock backend built on `chain-sdk`'s shared `MockStateHandle`.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -8,6 +9,8 @@ use chain_sdk::keyvault_core::KeyVault;
 use chain_sdk::{
     AnchorType, AssertionPurpose, BusinessType, ChainRole, ChainSdk, ChainSdkError,
     Ed25519Signature, MockChainSdk, MockState, MockStateHandle, ParticipantRecord,
+    SelfIdentityBinding, ServiceDidBinding, ServiceDidRole, ServiceDidState, ServiceIdentity,
+    ServiceIdentityState, ServiceKind,
 };
 
 use crate::config::{ChainOwnerConfig, IssuerPolicy};
@@ -21,10 +24,10 @@ use crate::proof::{
     DEFAULT_MAX_CLOCK_SKEW_SECS, verify_controller_did_proof, verify_delegation_authorization,
     verify_operator_rotation_proof, verify_registration_proof,
 };
-use crate::sdk::ChainOwnerSdk;
+use crate::sdk::{ChainOwnerSdk, ServiceRegistryAdmin};
 use crate::types::{
     ForceUpdateControllerDidRequest, OwnerIdentity, RegistrationChallenge, RegistrationFields,
-    UpdateOperatorRequest,
+    ServiceAuthorityRecord, ServiceRegistryRecord, UpdateOperatorRequest,
 };
 
 /// Mock chain-owner SDK.
@@ -35,6 +38,13 @@ pub struct MockChainOwnerSdk {
     mock: Arc<MockChainSdk>,
     state: MockStateHandle,
     policy: IssuerPolicy,
+    service_registry: Arc<Mutex<MockServiceRegistry>>,
+}
+
+#[derive(Default)]
+struct MockServiceRegistry {
+    authorities: BTreeMap<String, ServiceAuthorityRecord>,
+    identities: BTreeMap<String, ServiceIdentity>,
 }
 
 pub(crate) fn build_with_vault(
@@ -68,6 +78,7 @@ pub(crate) fn build_with_vault(
         mock,
         state: handle,
         policy: config.policy.clone(),
+        service_registry: Arc::new(Mutex::new(MockServiceRegistry::default())),
     }))
 }
 
@@ -452,3 +463,166 @@ const _: fn() = || {
     fn assert_object_safe<T: ChainOwnerSdk + ?Sized>() {}
     assert_object_safe::<dyn ChainOwnerSdk>();
 };
+
+#[async_trait]
+impl ServiceRegistryAdmin for MockChainOwnerSdk {
+    async fn approve_platform_authority(
+        &self,
+        operator: &str,
+        service_kind: ServiceKind,
+        scope_id: &str,
+        _authority_signature: &[u8],
+    ) -> Result<ServiceAuthorityRecord, ChainOwnerError> {
+        let record = ServiceAuthorityRecord {
+            authority_id: operator.to_string(),
+            operator: operator.to_string(),
+            service_kind,
+            scope_id: scope_id.to_string(),
+            active: true,
+        };
+        self.service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .authorities
+            .insert(operator.to_string(), record.clone());
+        Ok(record)
+    }
+
+    async fn register_service(
+        &self,
+        service_id: &str,
+        service_kind: ServiceKind,
+    ) -> Result<ServiceRegistryRecord, ChainOwnerError> {
+        let mut registry = self
+            .service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if registry.identities.contains_key(service_id) {
+            return Err(ChainOwnerError::InvalidArgument(format!(
+                "service {service_id} already exists"
+            )));
+        }
+        let identity = ServiceIdentity {
+            service_id: service_id.to_string(),
+            service_kind,
+            service_dids: Vec::new(),
+            issuer_did: None,
+            state: ServiceIdentityState::Active,
+        };
+        registry
+            .identities
+            .insert(service_id.to_string(), identity.clone());
+        Ok(ServiceRegistryRecord {
+            service_id: identity.service_id,
+            service_kind: identity.service_kind,
+            state: identity.state,
+            issuer_did: None,
+        })
+    }
+
+    async fn register_service_did(
+        &self,
+        service_id: &str,
+        did: &str,
+        role: ServiceDidRole,
+        credential: &SelfIdentityBinding,
+    ) -> Result<(), ChainOwnerError> {
+        credential.verify_signature().map_err(|error| {
+            ChainOwnerError::InvalidArgument(format!("service credential: {error}"))
+        })?;
+        if !credential.is_valid_at(now_unix()) {
+            return Err(ChainOwnerError::InvalidArgument(
+                "service credential expired".into(),
+            ));
+        }
+        let mut registry = self
+            .service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let identity = registry.identities.get_mut(service_id).ok_or_else(|| {
+            ChainOwnerError::InvalidArgument(format!("service {service_id} not found"))
+        })?;
+        if identity.state != ServiceIdentityState::Active {
+            return Err(ChainOwnerError::InvalidArgument(
+                "service not active".into(),
+            ));
+        }
+        let binding = ServiceDidBinding {
+            service_id: service_id.to_string(),
+            did: did.to_string(),
+            role,
+            state: ServiceDidState::Active,
+            authority: credential.authority.clone(),
+            epoch: credential.epoch,
+            valid_from: credential.valid_from,
+            valid_until: credential.valid_until,
+        };
+        match role {
+            ServiceDidRole::Issuer => {
+                if let Some(previous) = identity.issuer_did.as_mut() {
+                    previous.state = ServiceDidState::Revoked;
+                }
+                identity.issuer_did = Some(binding);
+            }
+            ServiceDidRole::Service => identity.service_dids.push(binding),
+        }
+        Ok(())
+    }
+
+    async fn revoke_service_did(&self, service_id: &str, did: &str) -> Result<(), ChainOwnerError> {
+        let mut registry = self
+            .service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let identity = registry.identities.get_mut(service_id).ok_or_else(|| {
+            ChainOwnerError::InvalidArgument(format!("service {service_id} not found"))
+        })?;
+        let mut found = false;
+        if let Some(binding) = identity
+            .issuer_did
+            .iter_mut()
+            .chain(identity.service_dids.iter_mut())
+            .find(|binding| binding.did == did && binding.state == ServiceDidState::Active)
+        {
+            binding.state = ServiceDidState::Revoked;
+            found = true;
+        }
+        if !found {
+            return Err(ChainOwnerError::InvalidArgument(
+                "service binding not found".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn revoke_service(&self, service_id: &str) -> Result<(), ChainOwnerError> {
+        let mut registry = self
+            .service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let identity = registry.identities.get_mut(service_id).ok_or_else(|| {
+            ChainOwnerError::InvalidArgument(format!("service {service_id} not found"))
+        })?;
+        identity.state = ServiceIdentityState::Revoked;
+        for binding in identity
+            .service_dids
+            .iter_mut()
+            .chain(identity.issuer_did.iter_mut())
+        {
+            binding.state = ServiceDidState::Revoked;
+        }
+        Ok(())
+    }
+
+    async fn service_identity(&self, service_id: &str) -> Result<ServiceIdentity, ChainOwnerError> {
+        self.service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .identities
+            .get(service_id)
+            .cloned()
+            .ok_or_else(|| {
+                ChainOwnerError::InvalidArgument(format!("service {service_id} not found"))
+            })
+    }
+}

@@ -93,6 +93,9 @@ fn validate_key(value: &str, expected: KeyNamespace) -> Result<KeyId, ChainOwner
         KeyNamespace::ChainAccount => CHAIN_ACCOUNT_PREFIX,
         KeyNamespace::ParticipantDid => PARTICIPANT_DID_PREFIX,
         KeyNamespace::ClientDid => "client-did/",
+        KeyNamespace::ServiceDid => "service-did/",
+        KeyNamespace::IssuerDid => "issuer-did/",
+        KeyNamespace::Attestation => "attestation/",
     };
     debug_assert!(value.starts_with(expected_prefix));
     Ok(key)

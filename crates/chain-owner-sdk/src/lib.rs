@@ -41,12 +41,12 @@ pub use config::{ChainOwnerConfig, IssuerPolicy};
 pub use embedded::{EmbeddedChainOwner, GovernanceState};
 pub use error::ChainOwnerError;
 pub use keys::OwnerKeys;
-pub use sdk::ChainOwnerSdk;
+pub use sdk::{ChainOwnerSdk, ServiceRegistryAdmin};
 pub use types::{
     AnchorRecord, AnchorType, BusinessType, ChainRole, DelegatedAnchorRequest,
     ForceUpdateControllerDidRequest, GovernanceProof, OwnerIdentity, ParticipantRecord,
     ProofPurpose, RegisterParticipantRequest, RegistrationChallenge, RegistrationFields,
-    UpdateOperatorRequest,
+    ServiceAuthorityRecord, ServiceRegistryRecord, UpdateOperatorRequest,
 };
 
 // Re-export the exact dependency surface so downstream crates can use a single

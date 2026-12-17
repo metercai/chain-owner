@@ -18,14 +18,17 @@ use chain_owner_sdk::proof::{
     DEFAULT_MAX_CLOCK_SKEW_SECS, decode_signature_hex, verify_controller_did_proof,
     verify_delegation_authorization, verify_operator_rotation_proof, verify_registration_proof,
 };
+use chain_owner_sdk::types::{ServiceAuthorityRecord, ServiceRegistryRecord};
 use chain_owner_sdk::wire::{
     AnchorIdResponse, DelegatedAnchorBody, ForceUpdateControllerDidBody, NextParticipantIdResponse,
-    ParticipantIdResponse, RegisterAnchorTypeBody, RegisterParticipantBody, UpdateOperatorBody,
+    ParticipantIdResponse, RegisterAnchorTypeBody, RegisterParticipantBody,
+    RegisterServiceAuthorityBody, RegisterServiceBody, RegisterServiceDidBody, UpdateOperatorBody,
 };
 use chain_owner_sdk::{BusinessType, ChainRole, RegistrationFields};
 use chain_sdk::{
     AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor, DidRecord, EventData,
-    ParticipantRecord,
+    ParticipantRecord, ServiceDidBinding, ServiceDidRole, ServiceIdentity, ServiceIdentityState,
+    ServiceKind,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -82,6 +85,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/anchor-types", post(register_anchor_type))
         .route("/business-types", post(register_business_type))
         .route("/delegated-anchors", post(submit_delegated_anchor))
+        .route("/service-authorities", post(approve_platform_authority))
+        .route(
+            "/service-authorities/{operator}",
+            get(get_service_authority),
+        )
+        .route("/services", post(register_service))
+        .route("/services/{service_id}", get(get_service))
+        .route("/services/{service_id}/dids", post(register_service_did))
+        .route(
+            "/services/{service_id}/dids/{did}/revoke",
+            post(revoke_service_did),
+        )
+        .route("/services/{service_id}/revoke", post(revoke_service))
+        .route("/services/{service_id}/history", get(get_service_history))
         .route("/dids/{did}", get(get_did))
         .route("/dids", post(create_did))
         .route("/dids/{did}/update", post(update_did))
@@ -211,6 +228,8 @@ struct CreateAnchorBody {
     subject: Option<AnchorSubject>,
     #[serde(default)]
     public_payload: Option<Value>,
+    #[serde(default)]
+    service_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,7 +292,7 @@ async fn get_anchor_attested(
 async fn list_anchors(
     State(state): ApiState,
     Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Vec<AnchorRecord>>, ApiError> {
+) -> Result<Json<Vec<Value>>, ApiError> {
     let snapshot = state.snapshot().await;
     let anchor_type = query.get("anchor_type").or_else(|| query.get("type"));
     let submitter_id = query
@@ -282,13 +301,43 @@ async fn list_anchors(
         .transpose()
         .map_err(|error| ApiError::invalid(format!("submitter_id: {error}")))?;
     let issuer_did = query.get("issuer_did");
+    // Public listing is subject-scoped so it cannot be used to enumerate every anchor/subject.
+    // Historical/revoked records remain reachable by anchor id, not through this list.
+    let subject = query
+        .get("subject")
+        .map(|value| value.trim().to_lowercase())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ApiError::invalid("subject is required for anchor listing"))?;
+    let now = now_unix();
     let anchors = snapshot
         .anchors
         .values()
         .filter(|anchor| anchor_type.is_none_or(|value| anchor.anchor_type.as_str() == value))
         .filter(|anchor| submitter_id.is_none_or(|value| anchor.submitter_id == value))
         .filter(|anchor| issuer_did.is_none_or(|value| &anchor.issuer_did == value))
-        .cloned()
+        .filter(|anchor| {
+            matches!(
+                anchor.subject.as_ref(),
+                Some(AnchorSubject::Email(email)) if email.eq_ignore_ascii_case(&subject)
+            ) || matches!(
+                anchor.subject.as_ref(),
+                Some(AnchorSubject::Domain(domain)) if domain.eq_ignore_ascii_case(&subject)
+            )
+        })
+        .filter(|anchor| !anchor.revoked && (anchor.valid_until == 0 || anchor.valid_until > now))
+        .map(|anchor| {
+            json!({
+                "anchor_id": anchor.anchor_id,
+                "anchor_type": anchor.anchor_type,
+                "issuer_did": anchor.issuer_did,
+                "payload_hash": anchor.payload_hash,
+                "revoked": anchor.revoked,
+                "created_at": anchor.created_at,
+                "valid_until": anchor.valid_until,
+                "subject": anchor.subject,
+                "public_payload": anchor.public_payload,
+            })
+        })
         .collect();
     Ok(Json(anchors))
 }
@@ -382,6 +431,28 @@ async fn create_anchor(
     let valid_until = request.valid_until;
     let subject = request.subject.clone();
     let public_payload = request.public_payload.clone();
+    let service_id = request.service_id.clone();
+    let event_service_id = service_id.clone();
+    if let Some(service_id) = service_id.as_deref() {
+        let snapshot = state.snapshot().await;
+        let identity = snapshot.service_identities.get(service_id).ok_or_else(|| {
+            ApiError::forbidden(format!("service {service_id} is not registered"))
+        })?;
+        if identity.state != ServiceIdentityState::Active {
+            return Err(ApiError::forbidden(format!(
+                "service {service_id} is not active"
+            )));
+        }
+        let issuer = identity.issuer_did.as_ref().ok_or_else(|| {
+            ApiError::forbidden(format!("service {service_id} has no issuer DID"))
+        })?;
+        if issuer.state != chain_sdk::ServiceDidState::Active || issuer.did != actor.did() {
+            return Err(ApiError::forbidden(format!(
+                "issuer DID {} is not the active issuer for service {service_id}",
+                actor.did()
+            )));
+        }
+    }
     let anchor_id = commit(
         &state,
         &actor,
@@ -391,7 +462,8 @@ async fn create_anchor(
             "payload_hash": payload_hash,
             "valid_until": valid_until,
             "subject": subject,
-            "public_payload": public_payload
+            "public_payload": public_payload,
+            "service_id": service_id
         }),
         move |state| {
             if !state.anchor_types.contains(&anchor_type) {
@@ -415,6 +487,7 @@ async fn create_anchor(
                 valid_until,
                 subject: subject.clone(),
                 public_payload: public_payload.clone(),
+                service_id: service_id.clone(),
             };
             state.anchors.insert(anchor_id.clone(), record);
             Ok(anchor_id)
@@ -425,7 +498,7 @@ async fn create_anchor(
         "AnchorCreated",
         Some(anchor_id.clone()),
         Some(actor.id()),
-        json!({"anchor_type": request.anchor_type}),
+        json!({"anchor_type": request.anchor_type, "service_id": event_service_id}),
     ));
     Ok((StatusCode::CREATED, Json(json!({ "anchor_id": anchor_id }))))
 }
@@ -1480,4 +1553,476 @@ async fn genesis(State(state): ApiState) -> Json<Value> {
         "anchors": anchors,
         "anchor_types": anchor_types,
     }))
+}
+
+// ===== M3 Self Identity supplement: authoritative service registry =====
+
+fn is_root_actor(state: &AppState, actor: &Actor) -> bool {
+    actor.role() == ChainRole::ChainOwner
+        && actor.operator() == state.config.service.root_controller
+}
+
+fn service_scope_kind(kind: ServiceKind) -> &'static str {
+    match kind {
+        ServiceKind::BaseGateway => "system",
+        ServiceKind::AdvancedPlatform => "platform",
+        ServiceKind::ChainOwner => "chain_owner",
+    }
+}
+
+fn platform_authority_allowed(
+    state: &ServiceState,
+    actor: &Actor,
+    service_kind: ServiceKind,
+    service_id: &str,
+) -> bool {
+    state
+        .service_authorities
+        .get(actor.operator())
+        .is_some_and(|authority| {
+            authority.active
+                && authority.service_kind == service_kind
+                && authority.scope_id == service_id
+        })
+}
+
+fn registry_record(identity: &ServiceIdentity) -> ServiceRegistryRecord {
+    ServiceRegistryRecord {
+        service_id: identity.service_id.clone(),
+        service_kind: identity.service_kind,
+        state: identity.state,
+        issuer_did: identity
+            .issuer_did
+            .as_ref()
+            .filter(|binding| binding.state == chain_sdk::ServiceDidState::Active)
+            .map(|binding| binding.did.clone()),
+    }
+}
+
+async fn approve_platform_authority(
+    State(state): ApiState,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = authenticate(&state, &headers, "approve_platform_authority", &body).await?;
+    ensure_root(&state, &actor)?;
+    let request: RegisterServiceAuthorityBody = parse_body(&body)?;
+    chain_sdk::keyvault_core::crypto::ss58_to_account_id(&request.operator)
+        .map_err(|error| ApiError::invalid(format!("invalid operator SS58: {error}")))?;
+    if !request.authority_signature.is_empty() {
+        hex::decode(&request.authority_signature).map_err(|error| {
+            ApiError::invalid(format!("invalid authority_signature hex: {error}"))
+        })?;
+    }
+    let snapshot = state.snapshot().await;
+    let participant_id = snapshot
+        .account_participant
+        .get(&request.operator)
+        .copied()
+        .ok_or_else(|| {
+            ApiError::not_found("PARTICIPANT_NOT_FOUND", "authority operator not registered")
+        })?;
+    if !snapshot
+        .participants
+        .get(&participant_id)
+        .is_some_and(|record| record.active)
+    {
+        return Err(ApiError::conflict(
+            "PARTICIPANT_INACTIVE",
+            "authority operator is inactive",
+        ));
+    }
+    let operator = request.operator.clone();
+    let service_kind = request.service_kind;
+    let scope_id = request.scope_id.clone();
+    let record = commit(
+        &state,
+        &actor,
+        "approve_platform_authority",
+        json!({"operator": operator, "service_kind": service_kind, "scope_id": scope_id}),
+        move |state| {
+            let record = ServiceAuthorityRecord {
+                authority_id: operator.clone(),
+                operator: operator.clone(),
+                service_kind,
+                scope_id: scope_id.clone(),
+                active: true,
+            };
+            state
+                .service_authorities
+                .insert(operator.clone(), record.clone());
+            Ok(record)
+        },
+    )
+    .await?;
+    state.emit(event(
+        "ServiceAuthorityApproved",
+        None,
+        Some(participant_id),
+        json!({"operator": request.operator, "service_kind": request.service_kind, "scope_id": request.scope_id}),
+    ));
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn get_service_authority(
+    State(state): ApiState,
+    Path(operator): Path<String>,
+) -> Result<Json<ServiceAuthorityRecord>, ApiError> {
+    let snapshot = state.snapshot().await;
+    snapshot
+        .service_authorities
+        .get(&operator)
+        .cloned()
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("SERVICE_AUTHORITY_NOT_FOUND", "authority not found"))
+}
+
+async fn register_service(
+    State(state): ApiState,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = authenticate(&state, &headers, "register_service", &body).await?;
+    let request: RegisterServiceBody = parse_body(&body)?;
+    if request.service_id.trim().is_empty() {
+        return Err(ApiError::invalid("service_id must not be empty"));
+    }
+    let root = is_root_actor(&state, &actor);
+    let snapshot = state.snapshot().await;
+    if !root
+        && !platform_authority_allowed(&snapshot, &actor, request.service_kind, &request.service_id)
+    {
+        return Err(ApiError::forbidden(
+            "caller is not root or an approved platform authority for this service",
+        ));
+    }
+    let service_id = request.service_id.clone();
+    let event_service_id = service_id.clone();
+    let service_kind = request.service_kind;
+    let record = commit(
+        &state,
+        &actor,
+        "register_service",
+        json!({"service_id": event_service_id, "service_kind": service_kind}),
+        move |state| {
+            if state.service_identities.contains_key(&service_id) {
+                return Err(ApiError::conflict(
+                    "SERVICE_ALREADY_EXISTS",
+                    format!("service {service_id} already exists"),
+                ));
+            }
+            let identity = ServiceIdentity {
+                service_id: service_id.clone(),
+                service_kind,
+                service_dids: Vec::new(),
+                issuer_did: None,
+                state: ServiceIdentityState::Active,
+            };
+            state
+                .service_identities
+                .insert(service_id.clone(), identity.clone());
+            Ok(registry_record(&identity))
+        },
+    )
+    .await?;
+    state.emit(event(
+        "ServiceRegistered",
+        None,
+        Some(actor.id()),
+        json!({"service_id": event_service_id, "service_kind": service_kind}),
+    ));
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn register_service_did(
+    State(state): ApiState,
+    Path(service_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = authenticate(&state, &headers, "register_service_did", &body).await?;
+    let request: RegisterServiceDidBody = parse_body(&body)?;
+    let credential = request.credential.clone();
+    credential
+        .verify_signature()
+        .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
+    if !credential.is_valid_at(now_unix()) {
+        return Err(ApiError::unprocessable(
+            "INVALID_SERVICE_BINDING",
+            "credential is expired or not yet valid",
+        ));
+    }
+    let snapshot = state.snapshot().await;
+    let identity = snapshot
+        .service_identities
+        .get(&service_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "SERVICE_NOT_FOUND",
+                format!("service {service_id} not found"),
+            )
+        })?;
+    if identity.state != ServiceIdentityState::Active {
+        return Err(ApiError::conflict(
+            "SERVICE_NOT_ACTIVE",
+            format!("service {service_id} is not active"),
+        ));
+    }
+    let root = is_root_actor(&state, &actor);
+    let credential_authority_allowed = if root {
+        credential.authority == actor.operator()
+            || snapshot
+                .service_authorities
+                .get(&credential.authority)
+                .is_some_and(|authority| {
+                    authority.active
+                        && authority.service_kind == identity.service_kind
+                        && authority.scope_id == service_id
+                })
+    } else {
+        credential.authority == actor.operator()
+            && platform_authority_allowed(&snapshot, &actor, identity.service_kind, &service_id)
+    };
+    if !credential_authority_allowed {
+        return Err(ApiError::forbidden(
+            "credential authority is not root or an approved platform authority for this service",
+        ));
+    }
+    let expected_subject_kind = match request.role {
+        ServiceDidRole::Service => "service_did",
+        ServiceDidRole::Issuer => "issuer_did",
+    };
+    if credential.service_id != service_id
+        || credential.subject_did != request.did
+        || credential.subject_kind != expected_subject_kind
+        || credential.scope_kind != service_scope_kind(identity.service_kind)
+        || credential.scope_id != service_id
+    {
+        return Err(ApiError::unprocessable(
+            "INVALID_SERVICE_BINDING",
+            "credential does not match service/did/role/scope",
+        ));
+    }
+    let did = request.did.clone();
+    let event_service_id = service_id.clone();
+    let event_did = did.clone();
+    let role = request.role;
+    let authority = credential.authority.clone();
+    let epoch = credential.epoch;
+    let valid_from = credential.valid_from;
+    let valid_until = credential.valid_until;
+    let binding = ServiceDidBinding {
+        service_id: service_id.clone(),
+        did: did.clone(),
+        role,
+        state: chain_sdk::ServiceDidState::Active,
+        authority,
+        epoch,
+        valid_from,
+        valid_until,
+    };
+    commit(
+        &state,
+        &actor,
+        "register_service_did",
+        json!({"service_id": service_id, "did": did, "role": role, "binding_id": credential.binding_id}),
+        move |state| {
+            let identity = state
+                .service_identities
+                .get(&service_id)
+                .cloned()
+                .ok_or_else(|| ApiError::not_found("SERVICE_NOT_FOUND", "service missing"))?;
+            if identity.state != ServiceIdentityState::Active {
+                return Err(ApiError::conflict(
+                    "SERVICE_NOT_ACTIVE",
+                    "service is not active",
+                ));
+            }
+            if identity
+                .service_dids
+                .iter()
+                .chain(identity.issuer_did.iter())
+                .any(|existing| existing.did == did && existing.state == chain_sdk::ServiceDidState::Active)
+            {
+                return Err(ApiError::conflict(
+                    "DID_ALREADY_BOUND",
+                    "DID is already an active service/issuer binding",
+                ));
+            }
+            let mut identity = identity;
+            let mut history = state
+                .service_binding_history
+                .get(&service_id)
+                .cloned()
+                .unwrap_or_default();
+            match role {
+                ServiceDidRole::Issuer => {
+                    if let Some(mut previous) = identity.issuer_did.take() {
+                        previous.state = chain_sdk::ServiceDidState::Revoked;
+                        history.push(previous);
+                    }
+                    identity.issuer_did = Some(binding.clone());
+                }
+                ServiceDidRole::Service => {
+                    identity.service_dids.push(binding.clone());
+                }
+            }
+            history.push(binding);
+            state
+                .service_binding_history
+                .insert(service_id.clone(), history);
+            state.service_identities.insert(service_id.clone(), identity);
+            Ok(())
+        },
+    )
+    .await?;
+    state.emit(event(
+        "ServiceDidRegistered",
+        None,
+        Some(actor.id()),
+        json!({"service_id": event_service_id, "did": event_did, "role": role}),
+    ));
+    Ok((StatusCode::CREATED, Json(json!({"registered": true}))))
+}
+
+async fn revoke_service_did(
+    State(state): ApiState,
+    Path((service_id, did)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticate(&state, &headers, "revoke_service_did", &body).await?;
+    let snapshot = state.snapshot().await;
+    let identity = snapshot
+        .service_identities
+        .get(&service_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "SERVICE_NOT_FOUND",
+                format!("service {service_id} not found"),
+            )
+        })?;
+    if !is_root_actor(&state, &actor)
+        && !platform_authority_allowed(&snapshot, &actor, identity.service_kind, &service_id)
+    {
+        return Err(ApiError::forbidden(
+            "caller is not root or an approved platform authority for this service",
+        ));
+    }
+    let path_did = did.clone();
+    let event_service_id = service_id.clone();
+    let event_did = did.clone();
+    commit(
+        &state,
+        &actor,
+        "revoke_service_did",
+        json!({"service_id": event_service_id, "did": event_did}),
+        move |state| {
+            let identity = state
+                .service_identities
+                .get_mut(&service_id)
+                .ok_or_else(|| ApiError::not_found("SERVICE_NOT_FOUND", "service missing"))?;
+            let mut revoked = None;
+            if let Some(binding) = identity
+                .issuer_did
+                .iter_mut()
+                .chain(identity.service_dids.iter_mut())
+                .find(|binding| {
+                    binding.did == path_did && binding.state == chain_sdk::ServiceDidState::Active
+                })
+            {
+                binding.state = chain_sdk::ServiceDidState::Revoked;
+                revoked = Some(binding.clone());
+            }
+            let Some(revoked) = revoked else {
+                return Err(ApiError::not_found(
+                    "SERVICE_BINDING_NOT_FOUND",
+                    "active service binding not found",
+                ));
+            };
+            state
+                .service_binding_history
+                .entry(service_id.clone())
+                .or_default()
+                .push(revoked);
+            Ok(())
+        },
+    )
+    .await?;
+    state.emit(event(
+        "ServiceDidRevoked",
+        None,
+        Some(actor.id()),
+        json!({"service_id": event_service_id, "did": event_did}),
+    ));
+    Ok(StatusCode::OK)
+}
+
+async fn revoke_service(
+    State(state): ApiState,
+    Path(service_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let actor = authenticate(&state, &headers, "revoke_service", &body).await?;
+    ensure_root(&state, &actor)?;
+    let path_service_id = service_id.clone();
+    commit(
+        &state,
+        &actor,
+        "revoke_service",
+        json!({"service_id": service_id}),
+        move |state| {
+            let identity = state
+                .service_identities
+                .get_mut(&path_service_id)
+                .ok_or_else(|| ApiError::not_found("SERVICE_NOT_FOUND", "service missing"))?;
+            identity.state = ServiceIdentityState::Revoked;
+            for binding in identity
+                .service_dids
+                .iter_mut()
+                .chain(identity.issuer_did.iter_mut())
+            {
+                binding.state = chain_sdk::ServiceDidState::Revoked;
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    state.emit(event(
+        "ServiceRevoked",
+        None,
+        Some(actor.id()),
+        json!({"service_id": service_id}),
+    ));
+    Ok(StatusCode::OK)
+}
+
+async fn get_service(
+    State(state): ApiState,
+    Path(service_id): Path<String>,
+) -> Result<Json<ServiceIdentity>, ApiError> {
+    let snapshot = state.snapshot().await;
+    snapshot
+        .service_identities
+        .get(&service_id)
+        .cloned()
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("SERVICE_NOT_FOUND", "service not found"))
+}
+
+async fn get_service_history(
+    State(state): ApiState,
+    Path(service_id): Path<String>,
+) -> Json<Vec<ServiceDidBinding>> {
+    let snapshot = state.snapshot().await;
+    Json(
+        snapshot
+            .service_binding_history
+            .get(&service_id)
+            .cloned()
+            .unwrap_or_default(),
+    )
 }
