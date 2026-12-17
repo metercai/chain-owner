@@ -1,6 +1,10 @@
 //! Mock chain-owner service registry admin tests (D7/D11/D15).
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::field_reassign_with_default)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::field_reassign_with_default
+)]
 
 use std::sync::Arc;
 
