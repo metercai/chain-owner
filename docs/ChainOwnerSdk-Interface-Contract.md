@@ -4,7 +4,7 @@
 |---|---|
 | Package | `chain-owner-sdk` v0.3.0 (M3 target; release candidate) |
 | Status | v0.3.0 M3 supplement (M1/M2 not production; no v0.1 compatibility requirement). Progress: direct did-sdk/keyvault dependencies removed (consume chain-sdk re-exports); centralized service supports subject/public_payload and G9 domain checks; G8 attestation endpoint/proof implemented with seed or KeyVault-backed signer. Gateway/trust-root integration remains. M3 Self Identity supplement included (2026-12-17). |
-| Dependencies | `chain-sdk` v0.3.0 (did-sdk 0.4.0, keyvault-core 0.3.0; local path during M3 integration) |
+| Dependencies | `chain-sdk`; `did-sdk` and its internal `keyvault-core` module are used through chain-sdk re-exports |
 | Design inputs | DID+VC trust-chain architecture, ChainOwnerSdk specification |
 | Change rule | M3 v0.2.0 may break v0.1 directly (no migration/compat layer); compatibility freeze starts at M3 |
 
@@ -46,10 +46,9 @@ Rules:
 
 1. `chain-owner` contains `chain-sdk`; `chain-owner-sdk` is the governance facade and must not
    duplicate chain access.
-2. Direct `did-sdk` / `keyvault-core` dependencies are **not** part of the target architecture:
-   types needed by chain-owner must come through `chain-sdk` re-exports. (Current v0.1 has direct
-   did-sdk/keyvault dependencies in `chain-owner-sdk` and the centralized service; see §10 gap
-   O-G1.)
+2. Direct `did-sdk` / `keyvault-core` dependencies are **not** part of the architecture:
+   `chain-owner-sdk` and the centralized service depend only on `chain-sdk`; types needed by
+   chain-owner come through `chain-sdk` re-exports. `keyvault-core` is internal to did-sdk.
 3. `chain-owner` is the anchor authority/governance side. A gateway is an `Issuer` participant /
    access proxy, not the owner of anchor records.
 4. `chain-owner` must not depend on `chain-sdk` internals to bypass its public facade.
@@ -381,7 +380,7 @@ keyvault-core 0.3.0**, remaining on the centralized service backend (real chain/
 
 | ID | Change | Reason / status |
 |---|---|---|
-| O-G1 | Consume `did-sdk` and `keyvault-core` **only through `chain-sdk` re-exports**; remove direct dependencies from `chain-owner-sdk` and `centralized-chain-service` | Enforce §1.1 nesting and one version line. Current gap: Cargo.toml/lock and README carry direct did-sdk/keyvault dependencies. |
+| O-G1 | Consume `did-sdk` and its internal `keyvault-core` **only through `chain-sdk` re-exports** | Enforce §1.1 nesting and one version line. Implemented: `chain-owner-sdk` and `centralized-chain-service` depend only on `chain-sdk`. |
 | O-G2 | Upgrade to chain-sdk v0.2.0; support `AnchorType::KeyEncryption` and `AnchorRecord.public_payload` in governance/write paths | AIMail M3 requires KeyEncryption anchors and enc_pub payload (Q31/Q33). Current v0.1 cannot carry public_payload. |
 | O-G3 | Implement a verifiable anchor read proof (chain-owner attestation) (G8, decision = A) | **Required.** Add a dedicated Ed25519 service attestation key (keyvault-backed; trust root pinned by SDKs); read API returns `AttestedAnchor { anchor_json, proof }` with nonce binding; gateway passes SDK nonce; unsigned GET remains internal/admin. Gateway cannot alter or replay. |
 | O-G4 | Enforce `authorized_domains` for domain-scoped anchors (EmailBinding/DomainControl/KeyEncryption) (G9, decision = A) | **Required.** Add typed `AnchorSubject` (`Email`/`Domain`), persist it on the anchor record, and reject scoped submissions outside the issuer's `authorized_domains` with `DOMAIN_NOT_AUTHORIZED` (empty = no scoped permission). Subject is issuer-declared; preimage content is not parsed (issuer-trust limitation explicit). |

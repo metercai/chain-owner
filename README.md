@@ -4,15 +4,15 @@
 
 | 子项目 | 路径 | 说明 |
 |---|---|---|
-| `chain-owner-sdk` | `crates/chain-owner-sdk` | 链主专用 SDK：治理接口 + 委托锚定 + 链主两类密钥；内嵌 `chain-sdk`（后者内嵌 `did-sdk` / `keyvault-core`） |
+| `chain-owner-sdk` | `crates/chain-owner-sdk` | 链主专用 SDK：治理接口 + 委托锚定 + 链主两类密钥；内嵌 `chain-sdk`，经其 re-export 使用 `did-sdk` / `keyvault-core` |
 | `centralized-chain-service` | `services/centralized-chain` | 中心化模拟链独立 HTTP 服务，二进制 `centralized-state-service`；与 `chain-sdk` 的 `Centralized` 线协议兼容 |
 
 ```text
 centralized-chain-service
   └── chain-owner-sdk（内嵌治理引擎）
-        └── chain-sdk v0.1.1
-              ├── did-sdk v0.2.1
-              └── keyvault-core v0.2.1
+        └── chain-sdk
+              └── did-sdk
+                    └── keyvault-core
 ```
 
 > **M3 target (v0.2.0, spec draft)**: move to `chain-sdk v0.2.0` / `did-sdk 0.3.0`; consume
