@@ -1,10 +1,10 @@
-# ChainOwnerSdk Interface Contract (v0.4.0-rc.4)
+# ChainOwnerSdk Interface Contract (v0.4.0-rc.5)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.4.0-rc.4 |
+| Package | `chain-owner-sdk` v0.4.0-rc.5 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
-| Dependencies | `chain-sdk` v0.4.0-rc.5; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.6; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
 
 ## 1. Position and Boundaries
@@ -440,10 +440,19 @@ types, more than 64 domains) are rejected. `business_types` is never used for
 authorization.
 
 For a `did:key` controller, the proof `signer_did` must equal the target controller
-DID (registration) or the new controller DID (controller rotation). `did:web`
-controllers still have no cryptographic key binding in this pre-release; their proof
-signer is only required to be a valid `did:key`. That `did:web` policy remains an R3
-decision item.
+DID (registration) or the new controller DID (controller rotation). For a `did:web`
+controller, the authoritative host/service must resolve the controller document and
+require the proof signer to be the did:key form of a verification method authorized
+by the document's `authentication` relationship.
+
+The public `chain_owner_sdk::did_web` module exposes `ControllerDidResolver`,
+`authorized_did_web_signer_dids` and an implementation of the resolver trait for
+`chain_sdk::ChainDidWebResolver`. Resolution/network failures map to
+`ChainOwnerError::DidWebResolution`; a document-id mismatch or a document with no
+usable authenticated Ed25519 method maps to `ChainOwnerError::InvalidDidSignature`.
+Proof verification itself remains offline; resolution is a host/service boundary
+operation. The Mock and Embedded local engines do not perform did:web network
+resolution in this pre-release and are not the authoritative governance boundary.
 
 The centralized service consumes successful governance proofs and delegation
 authorizations persistently; the SDK itself (including Mock/Embedded) still has no

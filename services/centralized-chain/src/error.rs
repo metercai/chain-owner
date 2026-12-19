@@ -120,6 +120,11 @@ impl From<chain_owner_sdk::ChainOwnerError> for ApiError {
             E::InvalidDidSignature(message) => {
                 Self::unprocessable("INVALID_DID_SIGNATURE", message)
             }
+            E::DidWebResolution(message) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "DID_WEB_RESOLUTION_FAILED",
+                message,
+            ),
             E::InvalidOperatorSignature(message) => {
                 Self::unprocessable("INVALID_OPERATOR_SIGNATURE", message)
             }

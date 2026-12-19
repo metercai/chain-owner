@@ -262,8 +262,9 @@ dependencies = [
 
 [[package]]
 name = "centralized-chain-service"
-version = "0.4.0-rc.4"
+version = "0.4.0-rc.5"
 dependencies = [
+ "async-trait",
  "axum",
  "chain-owner-sdk",
  "chain-sdk",
@@ -335,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "chain-owner-sdk"
-version = "0.4.0-rc.4"
+version = "0.4.0-rc.5"
 dependencies = [
  "async-trait",
  "chain-sdk",
@@ -353,8 +354,8 @@ dependencies = [
 
 [[package]]
 name = "chain-sdk"
-version = "0.4.0-rc.5"
-source = "git+https://github.com/metercai/chain-sdk?tag=v0.4.0-rc.5#37f8ae170eec4ceb6d83d6fee8040726c7a4baf2"
+version = "0.4.0-rc.6"
+source = "git+https://github.com/metercai/chain-sdk?tag=v0.4.0-rc.6#0eb7df42f36edaf19c1bc73753fb69b30e885c7e"
 dependencies = [
  "async-lock",
  "async-trait",

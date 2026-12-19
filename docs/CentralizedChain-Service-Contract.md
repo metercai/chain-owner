@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.4.0-rc.4)
+# Centralized Chain Service Contract (v0.4.0-rc.5)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.4.0-rc.4; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.5; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.4.0-rc.5; `chain-owner-sdk` v0.4.0-rc.4; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.6; `chain-owner-sdk` v0.4.0-rc.5; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -165,7 +165,7 @@ field. Status/code handling:
 | 409 | State conflict: for example `ANCHOR_REVOKED`, `ANCHOR_PERMANENT`, `ANCHOR_TYPE_NOT_REGISTERED`, `DID_ALREADY_BOUND`, `DID_ALREADY_EXISTS`, `PARTICIPANT_ID_MISMATCH`, `PARTICIPANT_INACTIVE`, `REQUEST_REPLAY`, `SERVICE_ALREADY_EXISTS`, `SERVICE_NOT_ACTIVE` |
 | 422 | Proof or credential validation: `INVALID_DID_SIGNATURE`, `INVALID_OPERATOR_SIGNATURE`, `INVALID_DELEGATION_SIGNATURE`, `PROOF_EXPIRED`, `PROOF_REPLAY`, `INVALID_PROOF`, `INVALID_SERVICE_BINDING` |
 | 500 | `INTERNAL` or `CONFIG` |
-| 503 | `UNAVAILABLE` (admin token not configured) or `ATTESTATION_UNAVAILABLE` (no attestation signer) |
+| 503 | `UNAVAILABLE` (admin token not configured), `ATTESTATION_UNAVAILABLE` (no attestation signer), or `DID_WEB_RESOLUTION_FAILED` (did:web resolution failed during proof binding) |
 
 ### 3.3 Events
 
@@ -279,6 +279,11 @@ proof bytes. Participant registration runs these checks:
 2. Decode `did_signature` as a `GovernanceProof` and verify it against the expected
    next participant id and the registration fields, including the participant DID
    signature and proof timestamp.
+   For a `did:web` controller, resolve the controller document through the service's
+   hardened `did:web` resolver and require the proof signer to be the did:key form
+   of an authorized `authentication` verification method. Resolution failures are
+   503 `DID_WEB_RESOLUTION_FAILED`; a mismatched document/signer or a document with
+   no usable authenticated Ed25519 method is 422 `INVALID_DID_SIGNATURE`.
 3. In the write transaction, require the participant id still to equal the next id,
    and that the controller DID and operator are not already bound.
 4. Write the participant record, both indexes and the incremented next id, and append
@@ -287,7 +292,9 @@ proof bytes. Participant registration runs these checks:
 `by-did` and `by-operator` require the corresponding index. Deactivation of the root
 signer returns 400. A controller-DID update requires a new DID signature when the
 caller is root; a non-root self update may omit the optional proof. With a proof, its
-`new_controller_did` must match. Controller-DID and operator updates reject an already
+`new_controller_did` must match, and a did:web target is resolved and checked for
+controller key binding in the same way as registration. Controller-DID and operator
+updates reject an already
 bound value (409 `DID_ALREADY_BOUND`/`OPERATOR_ALREADY_BOUND`) and inactive
 participants (409 `PARTICIPANT_INACTIVE`). Domain updates replace the stored
 `authorized_domains` list. The operator and controller-DID proofs use the
@@ -642,9 +649,9 @@ R3 audit limitations still open in this pre-release:
 
 - service-side governance proof/delegation replay is consumed persistently; the
   chain-owner-sdk Mock/Embedded host surfaces do not share that table, and the
-  registration signing input still does not cover its timestamp; a did:web controller's
-  proof signer has no cryptographic key binding (did:key targets are bound); a self
-  controller-DID update may omit the new-DID proof;
+  registration signing input still does not cover its timestamp; the local
+  chain-owner-sdk Mock/Embedded surfaces do not resolve did:web (the authoritative
+  service does); a self controller-DID update may omit the new-DID proof;
 - `POST /service-authorities` accepts/ignores the authority signature without
   cryptographic verification; scoped anchor types may omit `service_id`;
 - snapshots/restores are admin-token authenticated, unsigned by the service and can

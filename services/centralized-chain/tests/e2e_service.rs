@@ -6,17 +6,19 @@
     clippy::field_reassign_with_default
 )]
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use centralized_chain_service::{AppState, ServiceConfig, router};
 use chain_owner_sdk::config::ChainOwnerConfig;
+use chain_owner_sdk::did_web::ControllerDidResolver;
 use chain_owner_sdk::governance::{
     controller_did_rotation_signing_input, operator_rotation_signing_input,
     registration_signing_input,
 };
 use chain_owner_sdk::{
-    AnchorType, BusinessType, ChainRole, OwnerIdentity,
+    AnchorType, BusinessType, ChainOwnerError, ChainRole, OwnerIdentity,
     build_centralized_chain_owner_sdk_with_vault,
 };
 use chain_sdk::keyvault_core::{
@@ -29,6 +31,35 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
 const VC_HASH: &str = "blake2b:0000000000000000000000000000000000000000000000000000000000000000";
+
+#[derive(Default)]
+struct TestDidWebResolver {
+    signers: RwLock<HashMap<String, Vec<String>>>,
+}
+
+impl TestDidWebResolver {
+    fn insert(&self, controller_did: &str, signer_did: &str) {
+        self.signers
+            .write()
+            .unwrap()
+            .insert(controller_did.to_string(), vec![signer_did.to_string()]);
+    }
+}
+
+#[async_trait::async_trait]
+impl ControllerDidResolver for TestDidWebResolver {
+    async fn authorized_signer_dids(
+        &self,
+        controller_did: &str,
+    ) -> Result<Vec<String>, ChainOwnerError> {
+        self.signers
+            .read()
+            .unwrap()
+            .get(controller_did)
+            .cloned()
+            .ok_or_else(|| ChainOwnerError::DidWebResolution("not found in test resolver".into()))
+    }
+}
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -102,7 +133,8 @@ async fn full_centralized_governance_and_anchor_flow() {
     let service_signer_did = chain_sdk::keyvault_core::crypto::encode_did_key(
         &service_signer.verifying_key().to_bytes(),
     );
-    let state = AppState::new(service_config).unwrap();
+    let resolver = Arc::new(TestDidWebResolver::default());
+    let state = AppState::new_with_controller_resolver(service_config, resolver.clone()).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -246,6 +278,7 @@ async fn full_centralized_governance_and_anchor_flow() {
     // Register participant 1.
     let participant_vault = MemoryKeystore::new();
     let (participant_key, participant_did) = ed_identity(&participant_vault).await;
+    resolver.insert("did:web:issuer.example.com", &participant_did);
     let participant_chain = participant_vault
         .generate(KeyNamespace::ChainAccount, KeyAlgorithm::Sr25519)
         .await
@@ -314,6 +347,73 @@ async fn full_centralized_governance_and_anchor_flow() {
         1
     );
 
+    // A did:web proof signer must be an authorized authentication key of the
+    // target document, not merely any did:key.
+    let bad_operator_vault = MemoryKeystore::new();
+    let bad_operator_key = bad_operator_vault
+        .generate(KeyNamespace::ChainAccount, KeyAlgorithm::Sr25519)
+        .await
+        .unwrap();
+    let bad_operator = bad_operator_key
+        .0
+        .strip_prefix("chain-account/")
+        .unwrap()
+        .to_string();
+    let bad_controller_did = "did:web:bad.example.com";
+    let bad_challenge = owner
+        .prepare_registration(
+            bad_controller_did,
+            &bad_operator,
+            ChainRole::Issuer,
+            vec![BusinessType::EmailBinding],
+            vec!["mail.example.com".into()],
+        )
+        .await
+        .unwrap();
+    let bad_fields = chain_owner_sdk::RegistrationFields {
+        participant_id: bad_challenge.participant_id,
+        controller_did: bad_controller_did.into(),
+        operator: bad_operator.clone(),
+        chain_role: ChainRole::Issuer,
+        business_types: bad_challenge.business_types.clone(),
+        authorized_domains: bad_challenge.authorized_domains.clone(),
+    };
+    let bad_signature = participant_vault
+        .sign_checked(
+            &participant_key,
+            &registration_signing_input(&bad_fields).unwrap(),
+            KeyNamespace::ParticipantDid,
+            KeyAlgorithm::Ed25519,
+        )
+        .await
+        .unwrap()
+        .0;
+    let bad_proof = chain_owner_sdk::proof::build_registration_proof(
+        &bad_fields,
+        &participant_did,
+        now_unix(),
+        bad_signature,
+        None,
+    )
+    .unwrap();
+    let (_, unrelated_signer) = ed_identity(&MemoryKeystore::new()).await;
+    resolver.insert(bad_controller_did, &unrelated_signer);
+    let error = owner
+        .register_participant(
+            bad_controller_did,
+            &bad_operator,
+            ChainRole::Issuer,
+            bad_fields.business_types.clone(),
+            bad_fields.authorized_domains.clone(),
+            &bad_proof,
+        )
+        .await
+        .unwrap_err();
+    match error {
+        ChainOwnerError::InvalidDidSignature(_) => {}
+        other => panic!("unexpected did:web binding error: {other:?}"),
+    }
+
     // Operator rotation.
     let new_operator_vault = MemoryKeystore::new();
     let new_operator_key = new_operator_vault
@@ -356,6 +456,7 @@ async fn full_centralized_governance_and_anchor_flow() {
     let new_did_vault = MemoryKeystore::new();
     let (new_did_key, new_did) = ed_identity(&new_did_vault).await;
     let new_controller_did = "did:web:new.example.com";
+    resolver.insert(new_controller_did, &new_did);
     let timestamp = now_unix();
     let signature = new_did_vault
         .sign_checked(

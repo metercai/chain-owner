@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use chain_owner_sdk::did_web::ControllerDidResolver;
 use chain_sdk::EventData;
 use serde_json::json;
 use tokio::sync::{RwLock, broadcast};
@@ -30,11 +31,23 @@ pub struct AppState {
     pub started_at: u64,
     /// G8 service attestation signer; `None` when not configured.
     pub attestation: Option<AttestationSigner>,
+    /// did:web controller resolver used for governance proof key binding.
+    pub controller_resolver: Arc<dyn ControllerDidResolver>,
 }
 
 impl AppState {
     /// Open persistence, load/initialize genesis and build the state.
     pub fn new(config: ServiceConfig) -> Result<Arc<Self>, ApiError> {
+        let resolver = chain_sdk::ChainDidWebResolver::new()
+            .map_err(|error| ApiError::config(format!("did:web resolver: {error}")))?;
+        Self::new_with_controller_resolver(config, Arc::new(resolver))
+    }
+
+    /// Build the state with an injected controller resolver (tests/hosts).
+    pub fn new_with_controller_resolver(
+        config: ServiceConfig,
+        controller_resolver: Arc<dyn ControllerDidResolver>,
+    ) -> Result<Arc<Self>, ApiError> {
         config.validate()?;
         let db = Arc::new(Db::open(
             &config.storage.url,
@@ -120,6 +133,7 @@ impl AppState {
             audit_head: RwLock::new(audit_head),
             started_at: now_unix(),
             attestation,
+            controller_resolver,
         }))
     }
 

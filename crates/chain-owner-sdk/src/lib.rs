@@ -24,6 +24,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod backend;
 pub mod canonical;
 pub mod config;
+pub mod did_web;
 pub mod embedded;
 pub mod error;
 pub mod governance;

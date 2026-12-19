@@ -24,7 +24,7 @@ use chain_owner_sdk::wire::{
     ParticipantIdResponse, RegisterAnchorTypeBody, RegisterParticipantBody,
     RegisterServiceAuthorityBody, RegisterServiceBody, RegisterServiceDidBody, UpdateOperatorBody,
 };
-use chain_owner_sdk::{BusinessType, ChainRole, RegistrationFields};
+use chain_owner_sdk::{BusinessType, ChainOwnerError, ChainRole, RegistrationFields};
 use chain_sdk::{
     AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor, DidRecord, EventData,
     ParticipantRecord, ServiceDidBinding, ServiceDidRole, ServiceIdentity, ServiceIdentityState,
@@ -137,6 +137,52 @@ fn request_target(uri: &axum::http::Uri) -> &str {
     uri.path_and_query()
         .map(|value| value.as_str())
         .unwrap_or_else(|| uri.path())
+}
+
+/// Bind a governance proof signer to the target did:web controller document.
+async fn verify_controller_did_binding(
+    state: &AppState,
+    target_did: &str,
+    signer_did: Option<&str>,
+) -> Result<(), ApiError> {
+    if target_did.starts_with("did:key:") {
+        // The pure proof verifiers already require signer == target for did:key.
+        return Ok(());
+    }
+    if !target_did.starts_with("did:web:") {
+        return Err(ApiError::unprocessable(
+            "INVALID_DID_SIGNATURE",
+            "controller DID must be did:web or did:key",
+        ));
+    }
+    let signer_did = signer_did.ok_or_else(|| {
+        ApiError::unprocessable("INVALID_DID_SIGNATURE", "proof is missing signer_did")
+    })?;
+    match state
+        .controller_resolver
+        .authorized_signer_dids(target_did)
+        .await
+    {
+        Ok(signers) => {
+            if signers.iter().any(|signer| signer == signer_did) {
+                Ok(())
+            } else {
+                Err(ApiError::unprocessable(
+                    "INVALID_DID_SIGNATURE",
+                    "proof signer is not an authorized did:web authentication key",
+                ))
+            }
+        }
+        Err(ChainOwnerError::DidWebResolution(message)) => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DID_WEB_RESOLUTION_FAILED",
+            format!("could not resolve {target_did}: {message}"),
+        )),
+        Err(error) => Err(ApiError::unprocessable(
+            "INVALID_DID_SIGNATURE",
+            error.to_string(),
+        )),
+    }
 }
 
 fn parse_body<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
@@ -1034,7 +1080,10 @@ async fn register_participant(
         business_types: request.business_types.clone(),
         authorized_domains: request.authorized_domains.clone(),
     };
-    verify_registration_proof(&signature, &fields, now_unix(), DEFAULT_MAX_CLOCK_SKEW_SECS)?;
+    let proof =
+        verify_registration_proof(&signature, &fields, now_unix(), DEFAULT_MAX_CLOCK_SKEW_SECS)?;
+    verify_controller_did_binding(&state, &fields.controller_did, proof.signer_did.as_deref())
+        .await?;
     let consumed_proof = proof_fingerprint(&signature);
     let record = build_participant_record(&fields)?;
     let id = commit_with_optional_proof(
@@ -1233,6 +1282,7 @@ async fn update_controller_did(
                 "proof DID mismatch",
             ));
         }
+        verify_controller_did_binding(&state, &new_did, proof.signer_did.as_deref()).await?;
         consumed_proof = Some(proof_fingerprint(&signature));
     } else if actor.id() != participant_id {
         return Err(ApiError::forbidden(
@@ -1289,6 +1339,12 @@ async fn force_controller_did(
             "proof DID mismatch",
         ));
     }
+    verify_controller_did_binding(
+        &state,
+        &request.new_controller_did,
+        proof.signer_did.as_deref(),
+    )
+    .await?;
     let new_did = request.new_controller_did.clone();
     let event_did = new_did.clone();
     let consumed_proof = proof_fingerprint(&signature);

@@ -18,6 +18,10 @@ pub enum ChainOwnerError {
     #[error("Invalid DID signature: {0}")]
     InvalidDidSignature(String),
 
+    /// A did:web document could not be resolved.
+    #[error("did:web resolution failed: {0}")]
+    DidWebResolution(String),
+
     /// New operator signature is missing or invalid.
     #[error("Invalid operator signature: {0}")]
     InvalidOperatorSignature(String),
