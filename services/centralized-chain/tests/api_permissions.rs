@@ -1545,6 +1545,26 @@ fn service_credential(
     role: &str,
     epoch: u64,
 ) -> Value {
+    service_credential_with(
+        fixture,
+        service_id,
+        did,
+        subject_kind,
+        vec![role.to_string()],
+        &format!("binding-{epoch}"),
+        epoch,
+    )
+}
+
+fn service_credential_with(
+    fixture: &Fixture,
+    service_id: &str,
+    did: &str,
+    subject_kind: &str,
+    roles: Vec<String>,
+    binding_id: &str,
+    epoch: u64,
+) -> Value {
     let authority = fixture
         .issuer
         .0
@@ -1553,11 +1573,11 @@ fn service_credential(
         .to_string();
     let mut binding = SelfIdentityBinding {
         version: 1,
-        binding_id: format!("binding-{epoch}"),
+        binding_id: binding_id.to_string(),
         service_id: service_id.to_string(),
         subject_did: did.to_string(),
         subject_kind: subject_kind.to_string(),
-        roles: vec![role.to_string()],
+        roles,
         scope_kind: "system".into(),
         scope_id: service_id.to_string(),
         authority_kind: "chain_account".into(),
@@ -1815,6 +1835,31 @@ async fn service_registry_and_service_id_anchor_flow() {
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
 
+    let wrong_role = service_credential_with(
+        &fixture,
+        "service:base",
+        "did:web:issuer.example.com",
+        "issuer_did",
+        vec!["service".into()],
+        "binding-role-mismatch",
+        2,
+    );
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "register_service_did",
+        "/services/service:base/dids",
+        json!({
+            "did": "did:web:issuer.example.com",
+            "role": "issuer",
+            "credential": wrong_role
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "INVALID_SERVICE_BINDING");
+
     let credential = service_credential(
         &fixture,
         "service:base",
@@ -1831,7 +1876,7 @@ async fn service_registry_and_service_id_anchor_flow() {
         json!({
             "did": "did:web:issuer.example.com",
             "role": "issuer",
-            "credential": credential
+            "credential": credential.clone()
         }),
     )
     .await;
@@ -1913,6 +1958,23 @@ async fn service_registry_and_service_id_anchor_flow() {
     )
     .await;
     assert!(response.status().is_success());
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "register_service_did",
+        "/services/service:base/dids",
+        json!({
+            "did": "did:web:issuer.example.com",
+            "role": "issuer",
+            "credential": credential
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "BINDING_ID_REPLAY");
+
     let service: Value = reqwest::get(format!("{}/services/service:base", fixture.base))
         .await
         .unwrap()

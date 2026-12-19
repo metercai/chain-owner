@@ -47,6 +47,7 @@ pub struct MockChainOwnerSdk {
 struct MockServiceRegistry {
     authorities: BTreeMap<String, ServiceAuthorityRecord>,
     identities: BTreeMap<String, ServiceIdentity>,
+    used_binding_ids: BTreeSet<String>,
 }
 
 pub(crate) fn build_with_vault(
@@ -594,7 +595,7 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
             .service_registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let identity = registry.identities.get_mut(service_id).ok_or_else(|| {
+        let identity = registry.identities.get(service_id).ok_or_else(|| {
             ChainOwnerError::InvalidArgument(format!("service {service_id} not found"))
         })?;
         if identity.state != ServiceIdentityState::Active {
@@ -602,6 +603,26 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
                 "service not active".into(),
             ));
         }
+        let required_role = match role {
+            ServiceDidRole::Service => "service",
+            ServiceDidRole::Issuer => "issuer",
+        };
+        if credential.binding_id.trim().is_empty()
+            || credential.roles.iter().all(|value| value != required_role)
+        {
+            return Err(ChainOwnerError::InvalidArgument(
+                "service binding credential roles do not include the requested role".into(),
+            ));
+        }
+        if registry.used_binding_ids.contains(&credential.binding_id) {
+            return Err(ChainOwnerError::BindingIdReplay);
+        }
+        registry
+            .used_binding_ids
+            .insert(credential.binding_id.clone());
+        let identity = registry.identities.get_mut(service_id).ok_or_else(|| {
+            ChainOwnerError::InvalidArgument(format!("service {service_id} not found"))
+        })?;
         let binding = ServiceDidBinding {
             service_id: service_id.to_string(),
             did: did.to_string(),

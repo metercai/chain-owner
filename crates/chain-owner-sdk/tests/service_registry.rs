@@ -137,6 +137,16 @@ async fn mock_service_registry_admin_flow() {
         identity.issuer_did.as_ref().unwrap().did,
         "did:web:identity.example.com:chain-owner"
     );
+    let replay = sdk
+        .register_service_did(
+            "service:base",
+            "did:web:identity.example.com:chain-owner",
+            ServiceDidRole::Issuer,
+            &credential,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(replay, ChainOwnerError::BindingIdReplay));
 
     sdk.revoke_service_did("service:base", "did:web:identity.example.com:chain-owner")
         .await

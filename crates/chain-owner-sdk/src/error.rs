@@ -79,6 +79,10 @@ pub enum ChainOwnerError {
     #[error("Governance proof replay detected")]
     ProofReplay,
 
+    /// Service binding credential identity was already consumed.
+    #[error("Service binding credential was already consumed")]
+    BindingIdReplay,
+
     /// The centralized service returned a structured error.
     #[error("Service error {status} {code}: {message}")]
     Service {

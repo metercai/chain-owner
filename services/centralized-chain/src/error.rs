@@ -144,6 +144,10 @@ impl From<chain_owner_sdk::ChainOwnerError> for ApiError {
             ),
             E::ProofExpired => Self::unprocessable("PROOF_EXPIRED", "proof expired"),
             E::ProofReplay => Self::unprocessable("PROOF_REPLAY", "proof replay"),
+            E::BindingIdReplay => Self::conflict(
+                "BINDING_ID_REPLAY",
+                "service binding credential was already consumed",
+            ),
             E::InvalidProof(message) => Self::unprocessable("INVALID_PROOF", message),
             E::ParticipantIdMismatch { expected, actual } => Self::conflict(
                 "PARTICIPANT_ID_MISMATCH",

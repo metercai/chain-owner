@@ -198,10 +198,24 @@ impl Db {
         audit: Option<&AuditEntry>,
         consumed_proof: Option<&str>,
     ) -> Result<(), ApiError> {
+        self.save_with_consumptions(state, state_hash, audit, consumed_proof, None)
+    }
+
+    /// Persist state/audit together with optional proof and service-binding
+    /// identity consumption. Consumed identities are outside `state_hash` and
+    /// snapshots so a restore cannot replay them.
+    pub fn save_with_consumptions(
+        &self,
+        state: &State,
+        state_hash: &str,
+        audit: Option<&AuditEntry>,
+        consumed_proof: Option<&str>,
+        consumed_binding_id: Option<&str>,
+    ) -> Result<(), ApiError> {
         let mut conn = self.lock()?;
         let transaction = conn.transaction()?;
+        let now = now_unix();
         if let Some(proof_hash) = consumed_proof {
-            let now = now_unix();
             transaction.execute(
                 "DELETE FROM consumed_governance_proofs WHERE consumed_at < ?1",
                 params![now.saturating_sub(CONSUMED_PROOF_RETENTION_SECS) as i64],
@@ -215,6 +229,19 @@ impl Db {
                 return Err(ApiError::unprocessable(
                     "PROOF_REPLAY",
                     "governance proof was already consumed",
+                ));
+            }
+        }
+        if let Some(binding_id) = consumed_binding_id {
+            let inserted = transaction.execute(
+                "INSERT OR IGNORE INTO consumed_service_binding_ids
+                 (binding_id, consumed_at) VALUES (?1, ?2)",
+                params![binding_id, now as i64],
+            )?;
+            if inserted == 0 {
+                return Err(ApiError::conflict(
+                    "BINDING_ID_REPLAY",
+                    "service binding credential was already consumed",
                 ));
             }
         }
@@ -377,6 +404,10 @@ fn migrate(conn: &Connection) -> Result<(), ApiError> {
             nonce TEXT NOT NULL,
             expires_at INTEGER NOT NULL,
             PRIMARY KEY (signer, nonce)
+         );
+         CREATE TABLE IF NOT EXISTS consumed_service_binding_ids (
+            binding_id TEXT PRIMARY KEY,
+            consumed_at INTEGER NOT NULL
          );",
     )
     .map_err(|error| ApiError::config(format!("migrate: {error}")))

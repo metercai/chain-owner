@@ -336,6 +336,7 @@ where
         operation,
         params,
         consumed_proof,
+        None,
         move |state| mutate(state).map(|value| (value, true)),
     )
     .await
@@ -357,7 +358,31 @@ async fn commit_outcome<F, T>(
 where
     F: FnOnce(&mut ServiceState) -> Result<(T, bool), ApiError>,
 {
-    commit_inner(state, actor, operation, params, None, mutate).await
+    commit_inner(state, actor, operation, params, None, None, mutate).await
+}
+
+async fn commit_with_binding_id<F, T>(
+    state: &Arc<AppState>,
+    actor: &Actor,
+    operation: &str,
+    params: Value,
+    consumed_binding_id: &str,
+    mutate: F,
+) -> Result<T, ApiError>
+where
+    F: FnOnce(&mut ServiceState) -> Result<T, ApiError>,
+{
+    commit_inner(
+        state,
+        actor,
+        operation,
+        params,
+        None,
+        Some(consumed_binding_id),
+        move |state| mutate(state).map(|value| (value, true)),
+    )
+    .await
+    .map(|(value, _)| value)
 }
 
 async fn commit_inner<F, T>(
@@ -366,6 +391,7 @@ async fn commit_inner<F, T>(
     operation: &str,
     params: Value,
     consumed_proof: Option<&str>,
+    consumed_binding_id: Option<&str>,
     mutate: F,
 ) -> Result<(T, bool), ApiError>
 where
@@ -391,11 +417,13 @@ where
                 after_hash.clone(),
                 head,
             );
-            if let Err(error) =
-                state
-                    .db
-                    .save_with_consumed_proof(&guard, &after_hash, Some(&entry), consumed_proof)
-            {
+            if let Err(error) = state.db.save_with_consumptions(
+                &guard,
+                &after_hash,
+                Some(&entry),
+                consumed_proof,
+                consumed_binding_id,
+            ) {
                 *guard = before_state;
                 return Err(error);
             }
@@ -2429,6 +2457,22 @@ async fn register_service_did(
         ServiceDidRole::Service => "service_did",
         ServiceDidRole::Issuer => "issuer_did",
     };
+    let required_role = match request.role {
+        ServiceDidRole::Service => "service",
+        ServiceDidRole::Issuer => "issuer",
+    };
+    if credential.binding_id.trim().is_empty() {
+        return Err(ApiError::unprocessable(
+            "INVALID_SERVICE_BINDING",
+            "credential binding_id must not be empty",
+        ));
+    }
+    if !credential.roles.iter().any(|role| role == required_role) {
+        return Err(ApiError::unprocessable(
+            "INVALID_SERVICE_BINDING",
+            format!("credential roles must include {required_role}"),
+        ));
+    }
     if credential.service_id != service_id
         || credential.subject_did != request.did
         || credential.subject_kind != expected_subject_kind
@@ -2458,11 +2502,13 @@ async fn register_service_did(
         valid_from,
         valid_until,
     };
-    commit(
+    let binding_id = credential.binding_id.clone();
+    commit_with_binding_id(
         &state,
         &actor,
         "register_service_did",
-        json!({"service_id": service_id, "did": did, "role": role, "binding_id": credential.binding_id}),
+        json!({"service_id": service_id, "did": did, "role": role, "binding_id": binding_id}),
+        &binding_id,
         move |state| {
             let identity = state
                 .service_identities
@@ -2479,7 +2525,9 @@ async fn register_service_did(
                 .service_dids
                 .iter()
                 .chain(identity.issuer_did.iter())
-                .any(|existing| existing.did == did && existing.state == chain_sdk::ServiceDidState::Active)
+                .any(|existing| {
+                    existing.did == did && existing.state == chain_sdk::ServiceDidState::Active
+                })
             {
                 return Err(ApiError::conflict(
                     "DID_ALREADY_BOUND",
@@ -2508,7 +2556,9 @@ async fn register_service_did(
             state
                 .service_binding_history
                 .insert(service_id.clone(), history);
-            state.service_identities.insert(service_id.clone(), identity);
+            state
+                .service_identities
+                .insert(service_id.clone(), identity);
             Ok(())
         },
     )

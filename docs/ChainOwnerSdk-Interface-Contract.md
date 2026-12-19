@@ -1,8 +1,8 @@
-# ChainOwnerSdk Interface Contract (v0.4.0-rc.13)
+# ChainOwnerSdk Interface Contract (v0.4.0-rc.14)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.4.0-rc.13 |
+| Package | `chain-owner-sdk` v0.4.0-rc.14 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
 | Dependencies | `chain-sdk` v0.4.0-rc.8; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
@@ -417,6 +417,7 @@ The default clock-skew constant is `DEFAULT_MAX_CLOCK_SKEW_SECS = 300`.
 | `InvalidProof(String)` | Malformed or wrong-purpose proof envelope |
 | `ProofExpired` | Proof timestamp outside the accepted window |
 | `ProofReplay` | A governance proof/authorization was already consumed (service or host-provided proof store) |
+| `BindingIdReplay` | A service binding credential `binding_id` was already consumed |
 | `Unsupported(String)` | Operation unsupported by the current backend; also used by the embedded engine's `sign_owner_assertion` |
 | `ConfigError(String)` | Invalid configuration |
 | `SigningFailed(String)` | KeyVault/signing failure |
@@ -534,7 +535,9 @@ enforces the signature and root or scoped platform-authority permission for thes
 operations. The Mock backend maintains an in-memory registry without
 root/platform-authority position checks, but its approval path verifies the same root
 delegation signature; its `register_service_did` still verifies the supplied
-`SelfIdentityBinding` signature and time validity.
+`SelfIdentityBinding` signature and time validity, requires the requested role in the
+credential roles, and consumes `binding_id` process-locally. The centralized service
+consumes `binding_id` durably and globally across all services and restarts.
 
 A `SelfIdentityBinding` is the chain-sdk credential format. Its canonical signature,
 validity window, service/role/scope fields and authority are checked by the host

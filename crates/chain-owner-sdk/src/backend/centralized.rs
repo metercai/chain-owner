@@ -177,6 +177,7 @@ fn map_code(status: u16, error: &ServiceErrorBody, participant_id: Option<u32>) 
         }
         "PROOF_EXPIRED" => ChainOwnerError::ProofExpired,
         "PROOF_REPLAY" => ChainOwnerError::ProofReplay,
+        "BINDING_ID_REPLAY" => ChainOwnerError::BindingIdReplay,
         "PARTICIPANT_NOT_FOUND" => match participant_id {
             Some(id) => ChainOwnerError::ChainSdk(ChainSdkError::ParticipantNotFound(id)),
             None => ChainOwnerError::Service {

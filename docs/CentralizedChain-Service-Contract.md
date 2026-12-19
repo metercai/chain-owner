@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.4.0-rc.13)
+# Centralized Chain Service Contract (v0.4.0-rc.14)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.4.0-rc.13; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.14; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.4.0-rc.8; `chain-owner-sdk` v0.4.0-rc.13; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.8; `chain-owner-sdk` v0.4.0-rc.14; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -176,7 +176,7 @@ field. Status/code handling:
 | 401 | `UNAUTHORIZED`: missing/invalid request signature or headers; `REQUEST_EXPIRED`, `INVALID_REQUEST_NONCE`, `REQUEST_AUTH_VERSION_UNSUPPORTED` |
 | 403 | `UNAUTHORIZED`: authenticated signer lacks the required role or root permission; `DOMAIN_NOT_AUTHORIZED` for scoped anchor domains |
 | 404 | Resource-specific code: `ANCHOR_NOT_FOUND`, `PARTICIPANT_NOT_FOUND`, `DID_NOT_FOUND`, `SERVICE_NOT_FOUND`, `SERVICE_AUTHORITY_NOT_FOUND`, `SERVICE_BINDING_NOT_FOUND` |
-| 409 | State conflict: for example `ANCHOR_REVOKED`, `ANCHOR_PERMANENT`, `ANCHOR_TYPE_NOT_REGISTERED`, `DID_ALREADY_BOUND`, `DID_ALREADY_EXISTS`, `PARTICIPANT_ID_MISMATCH`, `PARTICIPANT_INACTIVE`, `REQUEST_REPLAY`, `SERVICE_ALREADY_EXISTS`, `SERVICE_NOT_ACTIVE`, `SNAPSHOT_HEAD_REGRESSION` |
+| 409 | State conflict: for example `ANCHOR_REVOKED`, `ANCHOR_PERMANENT`, `ANCHOR_TYPE_NOT_REGISTERED`, `DID_ALREADY_BOUND`, `DID_ALREADY_EXISTS`, `PARTICIPANT_ID_MISMATCH`, `PARTICIPANT_INACTIVE`, `REQUEST_REPLAY`, `SERVICE_ALREADY_EXISTS`, `SERVICE_NOT_ACTIVE`, `SNAPSHOT_HEAD_REGRESSION`, `BINDING_ID_REPLAY` |
 | 422 | Proof or credential validation: `INVALID_DID_SIGNATURE`, `INVALID_OPERATOR_SIGNATURE`, `INVALID_DELEGATION_SIGNATURE`, `INVALID_AUTHORITY_DELEGATION`, `INVALID_SNAPSHOT_SIGNATURE`, `PROOF_EXPIRED`, `PROOF_REPLAY`, `INVALID_PROOF`, `INVALID_SERVICE_BINDING` |
 | 500 | `INTERNAL` or `CONFIG` |
 | 503 | `UNAVAILABLE` (admin token not configured), `ATTESTATION_UNAVAILABLE` (no attestation signer), or `DID_WEB_RESOLUTION_FAILED` (did:web resolution failed during proof binding) |
@@ -656,8 +656,13 @@ the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind`,
   be the acting operator (or, for root, the acting operator or an approved authority
   for that service). The credential's `service_id`, `subject_did`, `subject_kind`,
   `scope_kind` and `scope_id` must match the path/body service, DID, role and service
-  kind. `ServiceDidRole::Issuer` replaces the current issuer binding (the previous one
-  is recorded revoked); `ServiceDidRole::Service` adds a service binding.
+  kind. The credential `roles` must include `issuer` for an issuer binding and
+  `service` for a service binding; a missing role is 422 `INVALID_SERVICE_BINDING`.
+  `binding_id` must be non-empty and globally single-use; reuse is 409
+  `BINDING_ID_REPLAY`. The credential `epoch` is currently advisory and is not used to
+  reject an otherwise valid registration. `ServiceDidRole::Issuer` replaces the current
+  issuer binding (the previous one is recorded revoked); `ServiceDidRole::Service` adds
+  a service binding.
 - An active duplicate DID binding is 409 `DID_ALREADY_BOUND`. Revoking a service DID
   revokes one active binding and records it in history; if none is active the route
   returns 404 `SERVICE_BINDING_NOT_FOUND`. Service revocation marks the service and
