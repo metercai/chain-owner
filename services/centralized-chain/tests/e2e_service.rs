@@ -21,11 +21,11 @@ use chain_owner_sdk::{
     AnchorType, BusinessType, ChainOwnerError, ChainRole, OwnerIdentity,
     build_centralized_chain_owner_sdk_with_vault,
 };
+use chain_sdk::AnchorCreateOptions;
 use chain_sdk::keyvault_core::{
     KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
     signing_input::delegation_authorization_v1,
 };
-use chain_sdk::{AnchorCreateOptions, AnchorSubject};
 use futures_util::StreamExt;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
@@ -179,11 +179,11 @@ async fn full_centralized_governance_and_anchor_flow() {
     let anchor_id = owner
         .chain_sdk()
         .create_anchor_with_options(
-            AnchorType::EmailBinding,
+            AnchorType::IssuedVc,
             "blake2b:deadbeef",
             0,
             AnchorCreateOptions {
-                subject: Some(AnchorSubject::Email("alice@example.com".into())),
+                subject: None,
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
@@ -223,11 +223,11 @@ async fn full_centralized_governance_and_anchor_flow() {
     let finite_id = owner
         .chain_sdk()
         .create_anchor_with_options(
-            AnchorType::EmailBinding,
+            AnchorType::IssuedVc,
             "blake2b:finite",
             now_unix() + 3_600,
             AnchorCreateOptions {
-                subject: Some(AnchorSubject::Email("alice@example.com".into())),
+                subject: None,
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
@@ -253,11 +253,11 @@ async fn full_centralized_governance_and_anchor_flow() {
     let permanent_id = owner
         .chain_sdk()
         .create_anchor_with_options(
-            AnchorType::EmailBinding,
+            AnchorType::IssuedVc,
             "blake2b:permanent",
             0,
             AnchorCreateOptions {
-                subject: Some(AnchorSubject::Email("alice@example.com".into())),
+                subject: None,
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
@@ -558,11 +558,11 @@ async fn full_centralized_governance_and_anchor_flow() {
     let after_snapshot = owner
         .chain_sdk()
         .create_anchor_with_options(
-            AnchorType::EmailBinding,
+            AnchorType::IssuedVc,
             "blake2b:after-snapshot",
             0,
             AnchorCreateOptions {
-                subject: Some(AnchorSubject::Email("alice@example.com".into())),
+                subject: None,
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,

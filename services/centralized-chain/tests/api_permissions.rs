@@ -24,6 +24,8 @@ use chain_sdk::{AttestedAnchor, BusinessType, ChainRole, SelfIdentityBinding};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
+const DEFAULT_SERVICE_ID: &str = "service:fixture";
+
 struct Fixture {
     base: String,
     state: Arc<AppState>,
@@ -106,7 +108,7 @@ async fn spawn_fixture(
         axum::serve(listener, router(router_state)).await.unwrap();
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    Fixture {
+    let fixture = Fixture {
         base: format!("http://{address}"),
         state,
         vault,
@@ -115,7 +117,9 @@ async fn spawn_fixture(
         verifier,
         config,
         server,
-    }
+    };
+    ensure_fixture_service(&fixture).await;
+    fixture
 }
 
 async fn restart_fixture(fixture: Fixture) -> Fixture {
@@ -260,7 +264,8 @@ async fn verifier_cannot_create_anchor() {
         "anchor_type": {"kind": "EmailBinding"},
         "payload_hash": "blake2b:aa",
         "valid_until": 0,
-        "subject": {"kind": "Email", "value": "alice@issuer.example.com"}
+        "subject": {"kind": "Email", "value": "alice@issuer.example.com"},
+        "service_id": DEFAULT_SERVICE_ID
     });
     let response = post(
         &fixture,
@@ -291,7 +296,8 @@ async fn issuer_can_create_anchor_after_registration() {
         "anchor_type": {"kind": "EmailBinding"},
         "payload_hash": "blake2b:aa",
         "valid_until": 0,
-        "subject": {"kind": "Email", "value": "alice@issuer.example.com"}
+        "subject": {"kind": "Email", "value": "alice@issuer.example.com"},
+        "service_id": DEFAULT_SERVICE_ID
     });
     let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
@@ -753,7 +759,8 @@ async fn business_types_do_not_affect_authorization() {
         "anchor_type": {"kind": "EmailBinding"},
         "payload_hash": "blake2b:bb",
         "valid_until": 0,
-        "subject": {"kind": "Email", "value": "alice@issuer.example.com"}
+        "subject": {"kind": "Email", "value": "alice@issuer.example.com"},
+        "service_id": DEFAULT_SERVICE_ID
     });
     let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
@@ -777,7 +784,8 @@ fn email_anchor_body(idempotency_key: Option<&str>) -> Value {
         "anchor_type": {"kind": "EmailBinding"},
         "payload_hash": "blake2b:aa",
         "valid_until": 0,
-        "subject": {"kind": "Email", "value": "alice@issuer.example.com"}
+        "subject": {"kind": "Email", "value": "alice@issuer.example.com"},
+        "service_id": DEFAULT_SERVICE_ID
     });
     if let Some(key) = idempotency_key {
         body["idempotency_key"] = json!(key);
@@ -811,7 +819,8 @@ async fn create_anchor_rejects_unauthorized_subject_domain() {
         "anchor_type": {"kind": "EmailBinding"},
         "payload_hash": "blake2b:aa",
         "valid_until": 0,
-        "subject": {"kind": "Email", "value": "alice@other.example.com"}
+        "subject": {"kind": "Email", "value": "alice@other.example.com"},
+        "service_id": DEFAULT_SERVICE_ID
     });
     let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
     assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
@@ -827,7 +836,8 @@ async fn create_anchor_requires_matching_subject_kind() {
     let missing = json!({
         "anchor_type": {"kind": "EmailBinding"},
         "payload_hash": "blake2b:aa",
-        "valid_until": 0
+        "valid_until": 0,
+        "service_id": DEFAULT_SERVICE_ID
     });
     let response = post(
         &fixture,
@@ -843,7 +853,8 @@ async fn create_anchor_requires_matching_subject_kind() {
         "anchor_type": {"kind": "EmailBinding"},
         "payload_hash": "blake2b:aa",
         "valid_until": 0,
-        "subject": {"kind": "Domain", "value": "issuer.example.com"}
+        "subject": {"kind": "Domain", "value": "issuer.example.com"},
+        "service_id": DEFAULT_SERVICE_ID
     });
     let response = post(
         &fixture,
@@ -854,6 +865,35 @@ async fn create_anchor_requires_matching_subject_kind() {
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn scoped_anchor_requires_service_id() {
+    let fixture = fixture().await;
+    for (anchor_type, subject) in [
+        (
+            "EmailBinding",
+            json!({"kind": "Email", "value": "alice@issuer.example.com"}),
+        ),
+        (
+            "KeyEncryption",
+            json!({"kind": "Email", "value": "alice@issuer.example.com"}),
+        ),
+        (
+            "DomainControl",
+            json!({"kind": "Domain", "value": "issuer.example.com"}),
+        ),
+    ] {
+        register_anchor_type(&fixture, anchor_type).await;
+        let mut body = email_anchor_body(None);
+        body["anchor_type"] = json!({"kind": anchor_type});
+        body["subject"] = subject;
+        body.as_object_mut().unwrap().remove("service_id");
+        let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["code"], "INVALID_ARGUMENT");
+    }
 }
 
 #[tokio::test]
@@ -943,7 +983,8 @@ async fn idempotent_create_anchor_rejects_conflicts_and_invalid_keys() {
         "payload_hash": "blake2b:bb",
         "valid_until": 0,
         "subject": {"kind": "Email", "value": "alice@issuer.example.com"},
-        "idempotency_key": "conflict-key"
+        "idempotency_key": "conflict-key",
+        "service_id": DEFAULT_SERVICE_ID
     });
     let response = post(
         &fixture,
@@ -972,7 +1013,8 @@ async fn idempotent_create_anchor_rejects_conflicts_and_invalid_keys() {
         "payload_hash": "blake2b:aa",
         "valid_until": 0,
         "subject": {"kind": "Email", "value": "alice@other.example.com"},
-        "idempotency_key": "retry-after-failure"
+        "idempotency_key": "retry-after-failure",
+        "service_id": DEFAULT_SERVICE_ID
     });
     let response = post(
         &fixture,
@@ -1141,7 +1183,8 @@ async fn key_encryption_anchor_persists_subject_and_public_payload() {
         "payload_hash": "blake2b:aa",
         "valid_until": 0,
         "subject": {"kind": "Email", "value": "alice@issuer.example.com"},
-        "public_payload": {"enc_pub_b64": "AAAA"}
+        "public_payload": {"enc_pub_b64": "AAAA"},
+        "service_id": DEFAULT_SERVICE_ID
     });
     let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
@@ -1169,7 +1212,8 @@ async fn anchor_attestation_proofs_are_nonce_bound() {
         "anchor_type": {"kind": "EmailBinding"},
         "payload_hash": "blake2b:aa",
         "valid_until": 0,
-        "subject": {"kind": "Email", "value": "alice@issuer.example.com"}
+        "subject": {"kind": "Email", "value": "alice@issuer.example.com"},
+        "service_id": DEFAULT_SERVICE_ID
     });
     let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
@@ -1456,6 +1500,111 @@ fn service_credential(
     });
     binding.signature = hex::encode(signature.0);
     serde_json::to_value(binding).unwrap()
+}
+
+fn root_service_credential(
+    fixture: &Fixture,
+    service_id: &str,
+    did: &str,
+    subject_kind: &str,
+    role: &str,
+    epoch: u64,
+) -> Value {
+    let authority = fixture
+        .owner
+        .0
+        .strip_prefix("chain-account/")
+        .unwrap()
+        .to_string();
+    let mut binding = SelfIdentityBinding {
+        version: 1,
+        binding_id: format!("fixture-{role}-{epoch}"),
+        service_id: service_id.to_string(),
+        subject_did: did.to_string(),
+        subject_kind: subject_kind.to_string(),
+        roles: vec![role.to_string()],
+        scope_kind: "system".into(),
+        scope_id: service_id.to_string(),
+        authority_kind: "chain_account".into(),
+        authority,
+        issued_at: 1,
+        valid_from: 0,
+        valid_until: None,
+        epoch,
+        signature: String::new(),
+    };
+    let preimage = binding.canonical_preimage();
+    let signature = futures_executor::block_on(async {
+        fixture
+            .vault
+            .sign_checked(
+                &fixture.owner,
+                preimage.as_bytes(),
+                KeyNamespace::ChainAccount,
+                KeyAlgorithm::Sr25519,
+            )
+            .await
+            .unwrap()
+    });
+    binding.signature = hex::encode(signature.0);
+    serde_json::to_value(binding).unwrap()
+}
+
+async fn ensure_fixture_service(fixture: &Fixture) {
+    let existing = reqwest::get(format!("{}/services/{DEFAULT_SERVICE_ID}", fixture.base))
+        .await
+        .unwrap();
+    let needs_binding = if existing.status() == reqwest::StatusCode::NOT_FOUND {
+        let response = post(
+            fixture,
+            &fixture.owner,
+            "register_service",
+            "/services",
+            json!({
+                "service_id": DEFAULT_SERVICE_ID,
+                "service_kind": "base_gateway"
+            }),
+        )
+        .await;
+        assert!(
+            response.status().is_success(),
+            "fixture service registration failed: {}",
+            response.status()
+        );
+        true
+    } else {
+        assert!(existing.status().is_success());
+        let record: Value = existing.json().await.unwrap();
+        record["issuer_did"].is_null()
+    };
+    if !needs_binding {
+        return;
+    }
+    let credential = root_service_credential(
+        fixture,
+        DEFAULT_SERVICE_ID,
+        "did:web:issuer.example.com",
+        "issuer_did",
+        "issuer",
+        1,
+    );
+    let response = post(
+        fixture,
+        &fixture.owner,
+        "register_service_did",
+        &format!("/services/{DEFAULT_SERVICE_ID}/dids"),
+        json!({
+            "did": "did:web:issuer.example.com",
+            "role": "issuer",
+            "credential": credential
+        }),
+    )
+    .await;
+    assert!(
+        response.status().is_success(),
+        "fixture issuer binding failed: {}",
+        response.status()
+    );
 }
 
 #[tokio::test]

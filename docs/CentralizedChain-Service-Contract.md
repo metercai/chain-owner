@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.4.0-rc.7)
+# Centralized Chain Service Contract (v0.4.0-rc.8)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.4.0-rc.7; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.8; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.4.0-rc.8; `chain-owner-sdk` v0.4.0-rc.7; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.8; `chain-owner-sdk` v0.4.0-rc.8; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -209,7 +209,7 @@ target DID. Reads are public unless noted.
 |---|---|---|---|---|
 | GET | `/anchors` | Public | Query: `subject` (required); optional `anchor_type` or `type`, `submitter_id`, `issuer_did` | JSON array of live, subject-scoped anchor views |
 | GET | `/anchors/{anchor_id}` | Public | — | `AnchorRecord`; 404 |
-| POST | `/anchors` | Issuer or ChainOwner | `{anchor_type, payload_hash, valid_until, issuer_did?, subject?, public_payload?, service_id?, idempotency_key?}` | 201 `{anchor_id}`; 200 on idempotent replay |
+| POST | `/anchors` | Issuer or ChainOwner | `{anchor_type, payload_hash, valid_until, issuer_did?, subject?, public_payload?, service_id?, idempotency_key?}`; `service_id` required for scoped types | 201 `{anchor_id}`; 200 on idempotent replay |
 | GET | `/anchors/{anchor_id}/attested?nonce=<...>` | Public | — | `AttestedAnchor`; 400 without nonce; 503 without signer |
 | POST | `/anchors/{anchor_id}/revoke` | Issuer/ChainOwner who is submitter or any ChainOwner | `{}` | 200 |
 | POST | `/anchors/{anchor_id}/renew` | Issuer/ChainOwner who is submitter or any ChainOwner | `{valid_until}` or `{new_valid_until}` | 200 |
@@ -418,7 +418,7 @@ a missing/wrong token returns 401.
 | Operation | Requirement |
 |---|---|
 | Anchor/participant/service reads and attested reads, DID read, service history, health, audit queries, genesis, metrics, events | Public |
-| Create anchor | Active `Issuer` or `ChainOwner`; subject/domain and optional service checks also apply |
+| Create anchor | Active `Issuer` or `ChainOwner`; subject/domain checks apply, and scoped types require an active service issuer binding |
 | Revoke/renew anchor | Active `Issuer` or `ChainOwner`, and submitter or any `ChainOwner` |
 | Register/deactivate participant, rotate operator, force controller DID | `root` |
 | Update participant domains | `root` |
@@ -451,13 +451,12 @@ validated against VC content.
 `public_payload` is optional opaque JSON stored on the anchor and returned by reads;
 the service does not parse or validate its contents.
 
-`service_id` is optional for every anchor type. When supplied, the service requires an
-existing, active service and an active issuer binding whose DID equals the signer's
-controller DID; otherwise it returns 403. The request signature still authenticates
-the signer. There is no current requirement that a scoped anchor carry a
-`service_id`, and no `service_id`-based check is applied when it is absent. The
-`issuer_did` body field is optional and, when present, must equal the signer's
-controller DID.
+`service_id` is required for `EmailBinding`, `KeyEncryption`, and `DomainControl`
+anchors; omitting it is 400 `INVALID_ARGUMENT`. It is optional for other anchor
+types. When supplied, the service requires an existing, active service and an active
+issuer binding whose DID equals the signer's controller DID; otherwise it returns
+403. The request signature still authenticates the signer. The `issuer_did` body field
+is optional and, when present, must equal the signer's controller DID.
 
 `GET /anchors` requires the subject filter and returns only the live subject-scoped
 projection described in §4.1; it is not a full-state enumeration. An anchor with no
@@ -653,7 +652,7 @@ R3 audit limitations still open in this pre-release:
   chain-owner-sdk Mock/Embedded surfaces do not resolve did:web (the authoritative
   service does);
 - `POST /service-authorities` accepts/ignores the authority signature without
-  cryptographic verification; scoped anchor types may omit `service_id`;
+  cryptographic verification;
 - snapshots/restores are admin-token authenticated, unsigned by the service and can
   roll state back; restore provenance is not anchored externally;
 - no multi-instance guard and no production-mode rejection of the documented

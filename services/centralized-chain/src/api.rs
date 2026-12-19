@@ -631,6 +631,13 @@ fn validate_subject(
     Ok(())
 }
 
+fn requires_service_id(anchor_type: &AnchorType) -> bool {
+    matches!(
+        anchor_type,
+        AnchorType::EmailBinding | AnchorType::KeyEncryption | AnchorType::DomainControl
+    )
+}
+
 async fn create_anchor(
     State(state): ApiState,
     headers: HeaderMap,
@@ -660,6 +667,17 @@ async fn create_anchor(
     }
     if let Some(key) = request.idempotency_key.as_deref() {
         validate_idempotency_key(key)?;
+    }
+    if requires_service_id(&request.anchor_type)
+        && request
+            .service_id
+            .as_deref()
+            .is_none_or(|service_id| service_id.trim().is_empty())
+    {
+        return Err(ApiError::invalid(format!(
+            "service_id is required for {:?}",
+            request.anchor_type
+        )));
     }
     let actor_clone = actor.clone();
     let actor_id = actor.id();

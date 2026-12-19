@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "centralized-chain-service"
-version = "0.4.0-rc.7"
+version = "0.4.0-rc.8"
 dependencies = [
  "async-trait",
  "axum",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "chain-owner-sdk"
-version = "0.4.0-rc.7"
+version = "0.4.0-rc.8"
 dependencies = [
  "async-trait",
  "chain-sdk",
