@@ -15,8 +15,15 @@ centralized-chain-service
                     └── keyvault-core（模块）
 ```
 
-当前版本 **v0.4.0-rc.17**，依赖 `chain-sdk` v0.4.0-rc.10；`did-sdk` v0.5.0-rc.2（含
-`keyvault-core` 模块）只通过 `chain-sdk` 的 re-export 消费。仓库内不直接依赖 `did-sdk`。
+当前版本 **v0.4.0**（final tag），依赖 `chain-sdk` **v0.4.0**（final tag）与 `did-sdk`
+**v0.5.0**（final tag）；`did-sdk`（含 `keyvault-core` 模块）只通过 `chain-sdk` 的
+re-export 消费。仓库内不直接依赖 `did-sdk`。
+
+> **0.4.0 breaking changes:** 写请求使用 v2 签名；controller 变更要求 new-controller proof；
+> `authorized_domains` 仅 root 可更新；scope 锚强制 `service_id`；governance proof/delegation
+> authorization 持久化一次性消费；service binding credential roles/`binding_id` 一次性校验；
+> production 强制显式 G8 signer 并拒绝公开 dev root；snapshot restore 校验签名与单调 floor。
+> 不保留旧写请求签名/旧 state 兼容。
 
 ## 当前状态
 
@@ -35,17 +42,18 @@ SQLite 获取单实例锁。中心化服务提供
 | `chain-owner-sdk` Mock | ✅ |
 | `chain-owner-sdk` Centralized | ✅ |
 | 中心化服务 | ✅ 单实例 SQLite |
-| participant/service attestation | ✅ 服务端；chain-sdk CS-2 待接入 |
+| participant/service attestation | ✅ 服务端；chain-sdk CS-2 已验证消费 |
 | create-anchor 幂等 | ✅ 服务端持久化 |
 | 选择性披露兼容 | ✅ `anchor_payload_hash` / `vc_hash` 与 did-sdk 对齐 |
 | 多实例 HA | ⏭️ 未实现 |
 
-- 接口契约（v0.4.0-rc.17）：
+- 接口契约（v0.4.0）：
   [`docs/ChainOwnerSdk-Interface-Contract.md`](docs/ChainOwnerSdk-Interface-Contract.md)、
   [`docs/CentralizedChain-Service-Contract.md`](docs/CentralizedChain-Service-Contract.md)
-- 当前限制：Chain 写链、真实链节点连接、多实例 HA 与 PostgreSQL 存储未实现；R3 审计发现
-  的请求签名 target/重放、治理 proof 重放、authority signature、启动时状态/审计链校验等
-  尚未闭环项见服务契约 §10。
+- 当前限制：Chain 写链、真实链节点连接、多实例 HA 与 PostgreSQL 存储未实现；
+  D7 C（registration signing input v2，含 timestamp/nonce）延后；Mock/Embedded 的 proof
+  持久化消费与 did:web resolver 由宿主注入；snapshot floor 未锚定外部监控。生产部署需
+  显式配置 signer/root，并遵守单实例 SQLite 与备份边界。详见服务契约 §10。
 
 ## 快速开始
 
