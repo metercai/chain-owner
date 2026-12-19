@@ -1,8 +1,8 @@
-# ChainOwnerSdk Interface Contract (v0.4.0-rc.1)
+# ChainOwnerSdk Interface Contract (v0.4.0-rc.2)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.4.0-rc.1 |
+| Package | `chain-owner-sdk` v0.4.0-rc.2 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
 | Dependencies | `chain-sdk` v0.4.0-rc.4; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
@@ -439,9 +439,11 @@ normalized order returned by the challenge. Registration accepts `did:web` or a 
 types, more than 64 domains) are rejected. `business_types` is never used for
 authorization.
 
-The code does not require the proof `signer_did` to equal the participant's controller
-DID or the new controller DID; those fields are checked for presence/format and
-consistency with the request.
+For a `did:key` controller, the proof `signer_did` must equal the target controller
+DID (registration) or the new controller DID (controller rotation). `did:web`
+controllers still have no cryptographic key binding in this pre-release; their proof
+signer is only required to be a valid `did:key`. That `did:web` policy remains an R3
+decision item.
 
 There is no persistent consumed-proof/replay cache; freshness is enforced only by the
 timestamp window. `ProofReplay` exists for mapping a service error code.

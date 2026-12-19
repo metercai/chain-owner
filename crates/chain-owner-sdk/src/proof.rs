@@ -101,6 +101,12 @@ pub fn verify_registration_proof(
             "proof controller_did does not match registration fields".into(),
         ));
     }
+    if fields.controller_did.starts_with("did:key:") && signer_did != fields.controller_did.as_str()
+    {
+        return Err(ChainOwnerError::InvalidDidSignature(
+            "did:key controller proof must be signed by the controller DID".into(),
+        ));
+    }
     let public_key = decode_did_key_pubkey(signer_did)
         .map_err(|error| ChainOwnerError::InvalidDidSignature(error.to_string()))?;
     let signing_input = registration_signing_input(fields)?;
@@ -218,6 +224,11 @@ pub fn verify_controller_did_proof(
         .new_controller_did
         .as_deref()
         .ok_or_else(|| ChainOwnerError::InvalidDidSignature("missing new_controller_did".into()))?;
+    if new_controller_did.starts_with("did:key:") && signer_did != new_controller_did {
+        return Err(ChainOwnerError::InvalidDidSignature(
+            "did:key controller rotation proof must be signed by the new controller DID".into(),
+        ));
+    }
     let public_key = decode_did_key_pubkey(signer_did)
         .map_err(|error| ChainOwnerError::InvalidDidSignature(error.to_string()))?;
     let signing_input = controller_did_rotation_signing_input(
@@ -452,6 +463,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registration_did_key_controller_binds_the_proof_signer() {
+        let (vault, key, did) = ed_key().await;
+        let mut fields = fields();
+        fields.controller_did = did.clone();
+        let signature = sign_ed(&vault, &key, &registration_signing_input(&fields).unwrap()).await;
+        let bytes = build_registration_proof(&fields, &did, NOW, signature, None).unwrap();
+        verify_registration_proof(&bytes, &fields, NOW, 300).unwrap();
+
+        let (other_vault, other_key, other_did) = ed_key().await;
+        let signature = sign_ed(
+            &other_vault,
+            &other_key,
+            &registration_signing_input(&fields).unwrap(),
+        )
+        .await;
+        let bytes = build_registration_proof(&fields, &other_did, NOW, signature, None).unwrap();
+        assert!(matches!(
+            verify_registration_proof(&bytes, &fields, NOW, 300),
+            Err(ChainOwnerError::InvalidDidSignature(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn registration_proof_rejects_tamper() {
         let fields = fields();
         let (vault, key, did) = ed_key().await;
@@ -535,6 +569,32 @@ mod tests {
         let bytes = build_controller_did_proof(7, new_did, &did, NOW, signature).unwrap();
         let proof = verify_controller_did_proof(&bytes, 7, NOW, 300).unwrap();
         assert_eq!(proof.new_controller_did.as_deref(), Some(new_did));
+    }
+
+    #[tokio::test]
+    async fn controller_did_key_rotation_binds_the_proof_signer() {
+        let (vault, key, did) = ed_key().await;
+        let signature = sign_ed(
+            &vault,
+            &key,
+            &controller_did_rotation_signing_input(7, &did, NOW),
+        )
+        .await;
+        let bytes = build_controller_did_proof(7, &did, &did, NOW, signature).unwrap();
+        verify_controller_did_proof(&bytes, 7, NOW, 300).unwrap();
+
+        let (other_vault, other_key, other_did) = ed_key().await;
+        let signature = sign_ed(
+            &other_vault,
+            &other_key,
+            &controller_did_rotation_signing_input(7, &did, NOW),
+        )
+        .await;
+        let bytes = build_controller_did_proof(7, &did, &other_did, NOW, signature).unwrap();
+        assert!(matches!(
+            verify_controller_did_proof(&bytes, 7, NOW, 300),
+            Err(ChainOwnerError::InvalidDidSignature(_))
+        ));
     }
 
     #[tokio::test]

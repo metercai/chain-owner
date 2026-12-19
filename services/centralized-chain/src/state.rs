@@ -171,4 +171,86 @@ impl State {
         }
         Ok(id)
     }
+
+    /// Validate persisted-state indexes, id links and sequence invariants.
+    pub fn validate_invariants(&self, root_controller: &str) -> Result<(), String> {
+        self.validate_root(root_controller)?;
+        for (id, participant) in &self.participants {
+            if participant.participant_id != *id {
+                return Err(format!(
+                    "participant map key {id} does not match record id {}",
+                    participant.participant_id
+                ));
+            }
+            if self.account_participant.get(&participant.operator) != Some(id) {
+                return Err(format!(
+                    "operator index for participant {id} is missing or stale"
+                ));
+            }
+            if self.did_participant.get(&participant.controller_did) != Some(id) {
+                return Err(format!(
+                    "controller DID index for participant {id} is missing or stale"
+                ));
+            }
+        }
+        for (operator, id) in &self.account_participant {
+            match self.participants.get(id) {
+                Some(participant) if participant.operator == *operator => {}
+                _ => {
+                    return Err(format!(
+                        "operator index entry {operator} does not reference a matching participant"
+                    ));
+                }
+            }
+        }
+        for (did, id) in &self.did_participant {
+            match self.participants.get(id) {
+                Some(participant) if participant.controller_did == *did => {}
+                _ => {
+                    return Err(format!(
+                        "controller DID index entry {did} does not reference a matching participant"
+                    ));
+                }
+            }
+        }
+        if let Some(max_id) = self.participants.keys().next_back()
+            && self.next_participant_id <= *max_id
+        {
+            return Err(format!(
+                "next_participant_id {} is not greater than max participant id {max_id}",
+                self.next_participant_id
+            ));
+        }
+        let mut max_anchor_seq = 0u64;
+        for (anchor_id, anchor) in &self.anchors {
+            if anchor.anchor_id != *anchor_id {
+                return Err(format!(
+                    "anchor map key {anchor_id} does not match record id {}",
+                    anchor.anchor_id
+                ));
+            }
+            let digits = anchor_id
+                .strip_prefix("0x")
+                .ok_or_else(|| format!("anchor id {anchor_id} is not 0x-prefixed"))?;
+            if digits.len() != 64 {
+                return Err(format!("anchor id {anchor_id} must have 64 hex digits"));
+            }
+            let sequence = u64::from_str_radix(digits, 16)
+                .map_err(|error| format!("anchor id {anchor_id}: {error}"))?;
+            max_anchor_seq = max_anchor_seq.max(sequence);
+            if !self.participants.contains_key(&anchor.submitter_id) {
+                return Err(format!(
+                    "anchor {anchor_id} references missing submitter {}",
+                    anchor.submitter_id
+                ));
+            }
+        }
+        if self.next_anchor_seq != max_anchor_seq {
+            return Err(format!(
+                "next_anchor_seq {} does not match max anchor sequence {max_anchor_seq}",
+                self.next_anchor_seq
+            ));
+        }
+        Ok(())
+    }
 }

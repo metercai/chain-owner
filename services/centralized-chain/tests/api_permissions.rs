@@ -131,6 +131,19 @@ async fn restart_fixture(fixture: Fixture) -> Fixture {
     spawn_fixture(config, vault, owner, issuer, verifier).await
 }
 
+async fn shutdown_fixture(fixture: Fixture) -> ServiceConfig {
+    let Fixture {
+        state,
+        server,
+        config,
+        ..
+    } = fixture;
+    server.abort();
+    let _ = server.await;
+    drop(state);
+    config
+}
+
 async fn fixture_with_seed(seed: Option<String>) -> Fixture {
     fixture_with_storage(seed, "sqlite://:memory:").await
 }
@@ -349,6 +362,15 @@ async fn invalid_signature_is_rejected() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn request_body_limit_is_enforced() {
+    let fixture = fixture().await;
+    let mut body = email_anchor_body(None);
+    body["public_payload"] = json!({"blob": "x".repeat(70_000)});
+    let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+    assert_eq!(response.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
 }
 
 #[tokio::test]
@@ -724,6 +746,30 @@ async fn idempotent_create_anchor_survives_restart() {
         .unwrap()
         .to_string();
     assert_eq!(replay_id, anchor_id);
+}
+
+#[tokio::test]
+async fn startup_rejects_a_tampered_audit_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("service.db");
+    let storage_url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let fixture = fixture_with_storage(Some("11".repeat(32)), &storage_url).await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        email_anchor_body(Some("audit-key")),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let config = shutdown_fixture(fixture).await;
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute("UPDATE audit SET operation = 'tampered' WHERE id = 1", [])
+        .unwrap();
+    drop(conn);
+    assert!(AppState::new(config).is_err());
 }
 
 #[tokio::test]

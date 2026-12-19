@@ -154,8 +154,39 @@ pub fn verify_chain(entries: &[AuditEntry], expected_head: &str) -> Result<(), S
         }
         prev = entry.hash.clone();
     }
-    if !entries.is_empty() && prev != expected_head {
+    if prev != expected_head {
         return Err("audit head mismatch".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn empty_chain_requires_the_genesis_head() {
+        verify_chain(&[], GENESIS_PREV_HASH).unwrap();
+        assert!(verify_chain(&[], "sha256:deadbeef").is_err());
+    }
+
+    #[test]
+    fn detached_head_is_rejected() {
+        let entry = AuditEntry::new(
+            1,
+            "test".into(),
+            "operator".into(),
+            "did:web:test".into(),
+            serde_json::json!({}),
+            AuditResult::Success,
+            "sha256:before".into(),
+            "sha256:after".into(),
+            GENESIS_PREV_HASH.into(),
+        );
+        let mut tampered = entry.clone();
+        tampered.hash = "sha256:tampered".into();
+        assert!(verify_chain(&[tampered], &entry.hash).is_err());
+    }
 }

@@ -4,9 +4,11 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chain_sdk::EventData;
+use serde_json::json;
 use tokio::sync::{RwLock, broadcast};
 
 use crate::attestation::AttestationSigner;
+use crate::audit::{AuditEntry, AuditResult, verify_chain};
 use crate::config::ServiceConfig;
 use crate::db::Db;
 use crate::error::ApiError;
@@ -34,25 +36,80 @@ impl AppState {
     /// Open persistence, load/initialize genesis and build the state.
     pub fn new(config: ServiceConfig) -> Result<Arc<Self>, ApiError> {
         config.validate()?;
-        let db = Arc::new(Db::open(&config.storage.url)?);
+        let db = Arc::new(Db::open(
+            &config.storage.url,
+            config.storage.busy_timeout_ms,
+        )?);
         let loaded = db.load_state()?;
-        let (state, existed) = match loaded {
-            Some((state, _hash)) => (state, true),
-            None => (State::from_genesis(&config.genesis), false),
+        let mut audit_head = db.audit_head()?;
+        let audit_entries = db.list_all_audit()?;
+        verify_chain(&audit_entries, &audit_head)
+            .map_err(|error| ApiError::config(format!("audit chain: {error}")))?;
+        if loaded.is_none() && !audit_entries.is_empty() {
+            return Err(ApiError::config(
+                "persisted state is missing while audit history exists",
+            ));
+        }
+        let (mut state, existed, stored_hash) = match loaded {
+            Some((state, hash)) => (state, true, Some(hash)),
+            None => (State::from_genesis(&config.genesis), false, None),
         };
-        let state = if config.genesis.mode == "always" {
-            State::from_genesis(&config.genesis)
+        if let Some(hash) = stored_hash.as_deref() {
+            if state.hash() != hash {
+                return Err(ApiError::config(
+                    "persisted state hash does not match stored state",
+                ));
+            }
+            if let Some(last) = audit_entries.last()
+                && last.state_hash_after != hash
+            {
+                return Err(ApiError::config(
+                    "persisted state hash does not match the audit chain head",
+                ));
+            }
+        }
+        if config.genesis.mode == "never" && !existed {
+            return Err(ApiError::config(
+                "genesis.mode=never requires persisted state",
+            ));
+        }
+        if config.genesis.mode == "always" {
+            let reset_state = State::from_genesis(&config.genesis);
+            reset_state
+                .validate_invariants(&config.service.root_controller)
+                .map_err(ApiError::config)?;
+            let reset_hash = reset_state.hash();
+            if existed {
+                let before_hash = stored_hash
+                    .clone()
+                    .ok_or_else(|| ApiError::config("persisted state hash missing"))?;
+                let id = db.next_audit_id()?;
+                let entry = AuditEntry::new(
+                    id,
+                    "genesis_reset".into(),
+                    "system".into(),
+                    "service:system".into(),
+                    json!({"mode": "always"}),
+                    AuditResult::Success,
+                    before_hash,
+                    reset_hash.clone(),
+                    audit_head.clone(),
+                );
+                db.save(&reset_state, &reset_hash, Some(&entry))?;
+                audit_head = entry.hash;
+            } else {
+                db.save_state_only(&reset_state, &reset_hash)?;
+            }
+            state = reset_state;
         } else {
             state
-        };
-        state
-            .validate_root(&config.service.root_controller)
-            .map_err(ApiError::config)?;
-        let state_hash = state.hash();
-        if !existed || config.genesis.mode == "always" {
-            db.save_state_only(&state, &state_hash)?;
+                .validate_invariants(&config.service.root_controller)
+                .map_err(ApiError::config)?;
+            if !existed {
+                let state_hash = state.hash();
+                db.save_state_only(&state, &state_hash)?;
+            }
         }
-        let audit_head = db.audit_head()?;
         let attestation = AttestationSigner::from_section(&config.attestation)?;
         let (events, _) = broadcast::channel(config.events.buffer.max(16));
         Ok(Arc::new(Self {

@@ -24,7 +24,6 @@ buffer = 1024
 
 [snapshot]
 include_audit = true
-path = "./data/snapshots"
 
 [genesis]
 root_controller = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"

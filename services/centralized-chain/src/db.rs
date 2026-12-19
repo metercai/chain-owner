@@ -21,7 +21,7 @@ pub struct Db {
 
 impl Db {
     /// Open and migrate the SQLite database.
-    pub fn open(url: &str) -> Result<Self, ApiError> {
+    pub fn open(url: &str, busy_timeout_ms: u64) -> Result<Self, ApiError> {
         let path = sqlite_path(url);
         if path != ":memory:"
             && let Some(parent) = Path::new(&path).parent()
@@ -33,7 +33,7 @@ impl Db {
         }
         let conn = Connection::open(&path)
             .map_err(|error| ApiError::config(format!("open {path}: {error}")))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
+        conn.busy_timeout(std::time::Duration::from_millis(busy_timeout_ms))
             .map_err(|error| ApiError::config(format!("busy_timeout: {error}")))?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         migrate(&conn)?;

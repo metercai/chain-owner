@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.4.0-rc.1)
+# Centralized Chain Service Contract (v0.4.0-rc.2)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.4.0-rc.1; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.2; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.4.0-rc.4; `chain-owner-sdk` v0.4.0-rc.1; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.4; `chain-owner-sdk` v0.4.0-rc.2; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -44,11 +44,11 @@ The binary loads configuration from `--config <path>`, or from `CENTRALIZED_CONF
 
 | Section | Used fields |
 |---|---|
-| `[service]` | `listen`, `root_controller`, `admin_token_env` |
-| `[storage]` | `backend` (must be `sqlite`), `url` |
+| `[service]` | `listen`, `root_controller`, `admin_token_env`, `max_body_bytes` (enforced by the router) |
+| `[storage]` | `backend` (must be `sqlite`), `url`, `busy_timeout_ms` |
 | `[genesis]` | `root_controller`, `mode`, `participants`, `anchor_types` |
 | `[policy]` | `allow_all_issuers`, `allowed_vc_types` |
-| `[audit]` | `log_failures`, `max_query_limit` |
+| `[audit]` | `enabled` and `hash_chain` must be `true`; `log_failures`, `max_query_limit` |
 | `[events]` | `buffer` |
 | `[snapshot]` | `include_audit` |
 | `[attestation]` | signer configuration (§7) |
@@ -58,10 +58,18 @@ The root identity is the active `ChainOwner` participant whose operator equals
 genesis configuration and in the effective state; startup fails otherwise.
 `[genesis].root_controller` must equal `[service].root_controller`.
 
-On startup the service loads persisted state. If none exists it initializes state from
-`[genesis].participants` and `[genesis].anchor_types`; `genesis.mode = "always"`
-reinitializes state from genesis. The genesis participant operator/DID indexes are
-built with the participants.
+On startup the service verifies the persisted audit chain/head, recomputes the stored
+state hash, checks the state/audit hash linkage and validates root/index/sequence
+invariants before serving. If no state exists it initializes state from
+`[genesis].participants` and `[genesis].anchor_types` unless `genesis.mode = "never"`
+(which then fails). `genesis.mode = "always"` reinitializes state from genesis and, when
+replacing persisted state, appends a `genesis_reset` audit entry; `if-empty` initializes
+only missing state. The genesis participant operator/DID indexes are built with the
+participants.
+
+The state hash includes `anchor_idempotency`. There is no v0.3 state-hash migration in
+this pre-release: a state document whose stored hash predates that field fails startup
+fail-closed until it is reset/migrated explicitly.
 
 The admin token is read from the environment variable named by
 `[service].admin_token_env` (default `CENTRALIZED_ADMIN_TOKEN`). If it is unset or
@@ -530,8 +538,9 @@ Idempotent create-anchor replays are not successful writes and append no audit e
 When `[audit].log_failures` is true (the default), failures inside the write
 transaction append an error entry. Authentication, permission and request-validation
 failures occur before the write transaction and are not recorded in the audit. The
-audit chain is verified when a restore includes audit entries; the current startup
-path does not verify the chain.
+audit chain and head are verified at startup; a restore also verifies the chain when
+entries are included and checks that the final audit state hash equals the snapshot
+state hash.
 
 `POST /snapshot` returns:
 
@@ -541,9 +550,10 @@ path does not verify the chain.
 
 Audit entries are included when `[snapshot].include_audit` is true. `POST /restore`
 requires that version string, recomputes and compares `state_hash`, verifies the audit
-chain when entries are included, and validates that the restored state has the
-configured root as an active `ChainOwner`. It replaces the state and appends a
-`restore` audit entry authored by `admin`/`service:admin`. `/genesis` exports
+chain when entries are included, checks state/audit linkage, and validates root,
+participant-index and anchor-sequence invariants of the restored state. It replaces
+the state and appends a `restore` audit entry authored by `admin`/`service:admin`.
+`/genesis` exports
 participants, both participant indexes, `next_participant_id`, anchors and anchor-type
 strings.
 
@@ -603,12 +613,12 @@ R3 audit limitations still open in this pre-release:
 - the request signature covers `op + canonical body` only, not the HTTP method/path
   target and not a timestamp/nonce; route-target replay and request replay remain
   possible until the chain-sdk/chain-owner-sdk signing protocol v2 is adopted;
-- governance proofs have no persisted consumed-proof store; the proof signer is not
-  bound to the controller DID; a self controller-DID update may omit the new-DID
-  proof;
+- governance proofs have no persisted consumed-proof store; a did:web controller's
+  proof signer has no cryptographic key binding (did:key targets are bound); a self
+  controller-DID update may omit the new-DID proof;
 - `POST /service-authorities` accepts/ignores the authority signature without
   cryptographic verification; scoped anchor types may omit `service_id`;
-- startup does not re-verify the stored state hash or complete audit chain, and
-  several advertised configuration fields are not yet enforced;
+- snapshots/restores are admin-token authenticated, unsigned by the service and can
+  roll state back; restore provenance is not anchored externally;
 - no multi-instance guard and no production-mode rejection of the documented
   development root key.

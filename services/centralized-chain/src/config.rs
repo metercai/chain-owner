@@ -87,8 +87,6 @@ pub struct EventSection {
 pub struct SnapshotSection {
     /// Include the audit log in snapshots.
     pub include_audit: bool,
-    /// Snapshot directory (CLI export).
-    pub path: PathBuf,
 }
 
 /// `[genesis]`.
@@ -198,7 +196,6 @@ impl Default for SnapshotSection {
     fn default() -> Self {
         Self {
             include_audit: true,
-            path: PathBuf::from("./data/snapshots"),
         }
     }
 }
@@ -262,6 +259,11 @@ impl ServiceConfig {
         if self.service.listen.trim().is_empty() {
             return Err(crate::error::ApiError::config("service.listen is required"));
         }
+        if self.service.max_body_bytes == 0 {
+            return Err(crate::error::ApiError::config(
+                "service.max_body_bytes must be greater than zero",
+            ));
+        }
         if self.storage.backend != "sqlite" {
             return Err(crate::error::ApiError::config(
                 "v0.1 supports storage.backend = sqlite only",
@@ -270,6 +272,11 @@ impl ServiceConfig {
         if self.genesis.root_controller != self.service.root_controller {
             return Err(crate::error::ApiError::config(
                 "service.root_controller and genesis.root_controller must match",
+            ));
+        }
+        if !self.audit.enabled || !self.audit.hash_chain {
+            return Err(crate::error::ApiError::config(
+                "audit.enabled and audit.hash_chain must both be true in this release",
             ));
         }
         let mut ids = std::collections::HashSet::new();

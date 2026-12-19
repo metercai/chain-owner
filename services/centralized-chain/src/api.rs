@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -46,6 +46,7 @@ type ApiState = State<Arc<AppState>>;
 
 /// Build the service router.
 pub fn router(state: Arc<AppState>) -> Router {
+    let max_body_bytes = state.config.service.max_body_bytes;
     Router::new()
         .route("/health", get(health))
         .route("/anchors", get(list_anchors).post(create_anchor))
@@ -121,6 +122,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/restore", post(restore))
         .route("/events", get(crate::events::events))
         .route("/metrics", get(metrics))
+        .layer(DefaultBodyLimit::max(max_body_bytes))
         .with_state(state)
 }
 
@@ -1705,10 +1707,17 @@ async fn restore(
     if !snapshot.audit.is_empty() {
         crate::audit::verify_chain(&snapshot.audit, &snapshot.audit_head)
             .map_err(ApiError::invalid)?;
+        if let Some(last) = snapshot.audit.last()
+            && last.state_hash_after != snapshot.state_hash
+        {
+            return Err(ApiError::invalid(
+                "snapshot state_hash does not match the audit chain head",
+            ));
+        }
     }
     snapshot
         .state
-        .validate_root(&state.config.service.root_controller)
+        .validate_invariants(&state.config.service.root_controller)
         .map_err(ApiError::invalid)?;
     let mut guard = state.state.write().await;
     let before_hash = guard.hash();
