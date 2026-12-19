@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.4.0-rc.16)
+# Centralized Chain Service Contract (v0.4.0-rc.17)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.4.0-rc.16; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.17; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.4.0-rc.9; `chain-owner-sdk` v0.4.0-rc.16; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.10; `chain-owner-sdk` v0.4.0-rc.17; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -558,8 +558,9 @@ when rotating the signer. `/health` is discovery data, not a trust root. The ser
 has no trust-root configuration or rotation endpoint.
 
 The same signer and trust root are used for anchor, participant and service
-attestations; the distinct domain prefixes prevent cross-record replay. chain-sdk's
-consumption of participant/service attestation is CS-2 and remains a later phase.
+attestations; the distinct domain prefixes prevent cross-record replay. chain-sdk
+`v0.4.0-rc.10` consumes the participant/service attestations (CS-2) for its verified
+participant and service-registry reads; the unsigned reads remain discovery/admin only.
 
 ## 8. State, Persistence, Audit and Snapshots
 
@@ -695,18 +696,19 @@ the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind`,
   chain-sdk as a library.
 - Single-instance SQLite; no HA, multi-instance coordination or external chain process.
 - Anchor, participant and service attestation are available when a signer is
-  configured; chain-sdk's consumption of participant/service attestation (CS-2) is a
-  later phase. Create-anchor idempotency is implemented in the service and chain-sdk
-  rc.5 may send stable keys. There is no event replay and no server-side attestation
-  nonce cache.
+  configured; chain-sdk `v0.4.0-rc.10` consumes participant/service attestation in its
+  verification paths. Create-anchor idempotency is implemented in the service and
+  chain-sdk may send stable keys. There is no event replay and no server-side
+  attestation nonce cache.
 - `GET /anchors` requires a subject query parameter and returns a projection; clients
   that omit it receive 400. chain-sdk's unscoped legacy `list_anchors` method is
   deprecated and cannot satisfy this service; chain-owner clients must use
   `list_anchors_by_subject`. No unscoped enumeration is added.
 - Create-anchor responses return only `{anchor_id}`; there is no service-signed write
   receipt in this release. A client that needs evidence should read the anchor and,
-  via chain-sdk/CS-2, its attested form; a signed create receipt remains a CS-2
-  follow-up.
+  via chain-sdk's existing attested anchor readback (`get_anchor_for_verification` /
+  `get_anchor_attested`); the service itself does not add a separate signed create
+  receipt.
 
 R3 audit limitations still open in this pre-release:
 

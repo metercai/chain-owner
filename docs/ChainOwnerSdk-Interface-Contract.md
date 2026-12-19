@@ -1,10 +1,10 @@
-# ChainOwnerSdk Interface Contract (v0.4.0-rc.16)
+# ChainOwnerSdk Interface Contract (v0.4.0-rc.17)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.4.0-rc.16 |
+| Package | `chain-owner-sdk` v0.4.0-rc.17 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
-| Dependencies | `chain-sdk` v0.4.0-rc.9; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.10; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
 
 ## 1. Position and Boundaries
@@ -402,9 +402,9 @@ pub struct OwnerKeys {
 attestation_trust_root` or `CHAIN_OWNER_ATTESTATION_TRUST_ROOT`). If set, it must be
 an Ed25519 `did:key`; it is passed to the wrapped `chain-sdk` and makes its verified
 anchor reads fail closed on signer mismatch. The service `/health` value is
-discovery data and must never be trusted as a root automatically. The field does not
-define a participant/service attestation trust root; that verification remains a
-chain-sdk CS-2 item for a later phase.
+discovery data and must never be trusted as a root automatically. The same G8 signer
+root is used by chain-sdk `v0.4.0-rc.10` for participant and service attestation
+verification (CS-2).
 
 `IssuerPolicy { allow_all_issuers, allowed_vc_types }`: when `allow_all_issuers` is
 true any VC type is allowed; otherwise only listed VC types are allowed. The policy
@@ -582,9 +582,9 @@ participant signing key, matching chain-sdk's namespace rules.
 - No VC storage, HTTP endpoints, service persistence, audit, events, snapshots or
   process lifecycle.
 - No anchor-attestation signing or trust-root handling. The G8 signer is service-owned.
-- No participant/service attestation verification or client method in this crate;
-  the centralized service now signs such records, while chain-sdk CS-2 is deferred.
-  `ServiceRegistryAdmin::service_identity` remains an unsigned discovery read.
+- This crate does not add participant/service attestation verification; the centralized
+  service signs such records and chain-sdk `v0.4.0-rc.10` consumes them in its verification
+  paths. `ServiceRegistryAdmin::service_identity` remains an unsigned discovery read.
 - No Chain backend in the current crate.
 - Mock service-registry state is process-local and is not part of the wrapped
   `chain-sdk` Mock state persistence.

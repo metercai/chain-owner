@@ -15,7 +15,7 @@ centralized-chain-service
                     └── keyvault-core（模块）
 ```
 
-当前版本 **v0.4.0-rc.16**，依赖 `chain-sdk` v0.4.0-rc.9；`did-sdk` v0.5.0-rc.2（含
+当前版本 **v0.4.0-rc.17**，依赖 `chain-sdk` v0.4.0-rc.10；`did-sdk` v0.5.0-rc.2（含
 `keyvault-core` 模块）只通过 `chain-sdk` 的 re-export 消费。仓库内不直接依赖 `did-sdk`。
 
 ## 当前状态
@@ -40,7 +40,7 @@ SQLite 获取单实例锁。中心化服务提供
 | 选择性披露兼容 | ✅ `anchor_payload_hash` / `vc_hash` 与 did-sdk 对齐 |
 | 多实例 HA | ⏭️ 未实现 |
 
-- 接口契约（v0.4.0-rc.16）：
+- 接口契约（v0.4.0-rc.17）：
   [`docs/ChainOwnerSdk-Interface-Contract.md`](docs/ChainOwnerSdk-Interface-Contract.md)、
   [`docs/CentralizedChain-Service-Contract.md`](docs/CentralizedChain-Service-Contract.md)
 - 当前限制：Chain 写链、真实链节点连接、多实例 HA 与 PostgreSQL 存储未实现；R3 审计发现
