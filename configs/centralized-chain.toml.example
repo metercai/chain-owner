@@ -4,6 +4,10 @@
 
 [service]
 listen = "127.0.0.1:8080"
+# This example is development-only: it uses the public Substrate //Alice root.
+# Set profile = "production" (and configure a non-dev root plus an explicit
+# attestation signer) for any real deployment.
+profile = "development"
 root_controller = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
 admin_token_env = "CENTRALIZED_ADMIN_TOKEN"
 max_body_bytes = 65536
@@ -44,5 +48,8 @@ allowed_vc_types = []
 [attestation]
 # G8 Ed25519 seed (64 hex chars); leave empty to disable attestation.
 # Prefer seed_env in production so the secret is not stored in this file.
+# For a production FileKeystore, set key_id = "attestation/<id>"; production
+# forbids automatic key selection/generation.
 seed_hex = ""
 seed_env = "CENTRALIZED_ATTESTATION_SEED"
+key_id = ""

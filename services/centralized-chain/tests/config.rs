@@ -3,7 +3,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use centralized_chain_service::{AppState, ServiceConfig};
+use chain_sdk::keyvault_core::crypto::account_id_to_ss58;
 
+fn production_config() -> ServiceConfig {
+    let root = account_id_to_ss58(&[7u8; 32], 42);
+    let raw = include_str!("../../../configs/centralized-chain.toml.example")
+        .replace("profile = \"development\"", "profile = \"production\"")
+        .replace("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", &root);
+    ServiceConfig::from_toml_str(&raw).unwrap()
+}
 #[test]
 fn example_config_parses_and_validates() {
     let raw = include_str!("../../../configs/centralized-chain.toml.example");
@@ -109,4 +117,50 @@ fn genesis_always_records_a_reset_audit_entry() {
         )
         .unwrap();
     assert_eq!(resets, 1);
+}
+
+#[test]
+fn production_rejects_known_dev_root() {
+    let raw = include_str!("../../../configs/centralized-chain.toml.example")
+        .replace("profile = \"development\"", "profile = \"production\"");
+    assert!(ServiceConfig::from_toml_str(&raw).is_err());
+}
+
+#[test]
+fn production_requires_explicit_attestation_signer() {
+    let mut config = production_config();
+    config.attestation.seed_env.clear();
+    config.attestation.seed_hex.clear();
+    assert!(config.validate().is_err());
+
+    config.attestation.key_vault_path = std::path::PathBuf::from("/tmp/attestation-vault");
+    assert!(config.validate().is_err());
+}
+
+#[test]
+fn production_starts_with_non_dev_root_and_seed() {
+    let mut config = production_config();
+    config.storage.url = "sqlite://:memory:".into();
+    config.attestation.seed_env.clear();
+    config.attestation.seed_hex = "22".repeat(32);
+    let state = AppState::new(config).unwrap();
+    drop(state);
+}
+
+#[cfg(unix)]
+#[test]
+fn single_instance_lock_blocks_a_second_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("service.db");
+    let url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let raw = include_str!("../../../configs/centralized-chain.toml.example")
+        .replace("sqlite://./data/centralized.db?mode=rwc", &url);
+    let mut config = ServiceConfig::from_toml_str(&raw).unwrap();
+    config.attestation.seed_env.clear();
+    config.attestation.seed_hex = "11".repeat(32);
+    let first = AppState::new(config.clone()).unwrap();
+    assert!(AppState::new(config.clone()).is_err());
+    drop(first);
+    let reopened = AppState::new(config).unwrap();
+    drop(reopened);
 }

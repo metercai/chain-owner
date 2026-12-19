@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.4.0-rc.11)
+# Centralized Chain Service Contract (v0.4.0-rc.12)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.4.0-rc.11; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.12; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.4.0-rc.8; `chain-owner-sdk` v0.4.0-rc.11; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.8; `chain-owner-sdk` v0.4.0-rc.12; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -44,19 +44,32 @@ The binary loads configuration from `--config <path>`, or from `CENTRALIZED_CONF
 
 | Section | Used fields |
 |---|---|
-| `[service]` | `listen`, `root_controller`, `admin_token_env`, `max_body_bytes` (enforced by the router) |
+| `[service]` | `listen`, `profile`, `root_controller`, `admin_token_env`, `max_body_bytes` (enforced by the router) |
 | `[storage]` | `backend` (must be `sqlite`), `url`, `busy_timeout_ms` |
 | `[genesis]` | `root_controller`, `mode`, `participants`, `anchor_types` |
 | `[policy]` | `allow_all_issuers`, `allowed_vc_types` |
 | `[audit]` | `enabled` and `hash_chain` must be `true`; `log_failures`, `max_query_limit` |
 | `[events]` | `buffer` |
 | `[snapshot]` | `include_audit` |
-| `[attestation]` | signer configuration (§7) |
+| `[attestation]` | signer configuration (`seed_hex`, `seed_env`, `key_vault_path`, `key_id`, password fields) (§7) |
 
 The root identity is the active `ChainOwner` participant whose operator equals
 `[service].root_controller`. It must be present as an active `ChainOwner` in the
 genesis configuration and in the effective state; startup fails otherwise.
 `[genesis].root_controller` must equal `[service].root_controller`.
+
+`[service].profile` is `development` (default) or `production`. The example
+configuration is development-only (it uses the public Substrate `//Alice` operator).
+The production profile:
+
+- rejects the known Substrate dev-account roots (`//Alice` through `//Ferdie`);
+- requires a configured attestation signer (seed or FileKeystore);
+- for FileKeystore, requires an explicit `attestation.key_id` in the
+  `attestation/` namespace and rejects both automatic key selection/generation and
+  automatic password generation.
+
+For file-backed SQLite, startup also takes an exclusive lock on `<database>.lock`
+and fails if another service instance holds it; in-memory databases skip this lock.
 
 On startup the service verifies the persisted audit chain/head, recomputes the stored
 state hash, checks the state/audit hash linkage and validates root/index/sequence
@@ -468,11 +481,13 @@ subject is not returned by that list and can be fetched by id.
 The service signs anchor, participant and service-registry records with one dedicated
 Ed25519 signer:
 
-- `[attestation].key_vault_path` selects a FileKeystore; the service uses the first
-  sorted `attestation/` key (Ed25519), or generates one if none exists.
+- `[attestation].key_vault_path` selects a FileKeystore. In development an empty
+  `key_id` selects the first sorted `attestation/` Ed25519 key, or generates one if
+  none exists. Production requires an explicit `[attestation].key_id`.
 - Otherwise `[attestation].seed_env` (an environment variable) or
   `[attestation].seed_hex` supplies a 32-byte Ed25519 seed.
-- If no signer is configured, attestation is disabled.
+- If no signer is configured, attestation is disabled in development. Production
+  startup fails closed without an explicit signer.
 
 Attested endpoints:
 
@@ -658,6 +673,4 @@ R3 audit limitations still open in this pre-release:
   Mock/Embedded surfaces do not resolve did:web (the authoritative service does);
 
 - snapshots/restores are admin-token authenticated, unsigned by the service and can
-  roll state back; restore provenance is not anchored externally;
-- no multi-instance guard and no production-mode rejection of the documented
-  development root key.
+  roll state back; restore provenance is not anchored externally.

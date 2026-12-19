@@ -1,6 +1,6 @@
 //! Application state and router construction.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chain_owner_sdk::did_web::ControllerDidResolver;
@@ -33,6 +33,8 @@ pub struct AppState {
     pub attestation: Option<AttestationSigner>,
     /// did:web controller resolver used for governance proof key binding.
     pub controller_resolver: Arc<dyn ControllerDidResolver>,
+    /// Advisory single-instance lock held for the lifetime of this state.
+    _single_instance_lock: Option<Mutex<rusqlite::Connection>>,
 }
 
 impl AppState {
@@ -49,6 +51,14 @@ impl AppState {
         controller_resolver: Arc<dyn ControllerDidResolver>,
     ) -> Result<Arc<Self>, ApiError> {
         config.validate()?;
+        let attestation =
+            AttestationSigner::from_section(&config.attestation, config.is_production())?;
+        if config.is_production() && attestation.is_none() {
+            return Err(ApiError::config(
+                "production profile requires a configured attestation signer",
+            ));
+        }
+        let single_instance_lock = acquire_single_instance_lock(&config.storage.url)?;
         let db = Arc::new(Db::open(
             &config.storage.url,
             config.storage.busy_timeout_ms,
@@ -123,7 +133,6 @@ impl AppState {
                 db.save_state_only(&state, &state_hash)?;
             }
         }
-        let attestation = AttestationSigner::from_section(&config.attestation)?;
         let (events, _) = broadcast::channel(config.events.buffer.max(16));
         Ok(Arc::new(Self {
             config: Arc::new(config),
@@ -134,6 +143,7 @@ impl AppState {
             started_at: now_unix(),
             attestation,
             controller_resolver,
+            _single_instance_lock: single_instance_lock,
         }))
     }
 
@@ -151,6 +161,36 @@ impl AppState {
     pub async fn audit_head(&self) -> String {
         self.audit_head.read().await.clone()
     }
+}
+
+fn acquire_single_instance_lock(
+    sqlite_url: &str,
+) -> Result<Option<Mutex<rusqlite::Connection>>, ApiError> {
+    let path = crate::db::sqlite_path(sqlite_url);
+    if path == ":memory:" {
+        return Ok(None);
+    }
+    let lock_path = format!("{path}.lock");
+    if let Some(parent) = std::path::Path::new(&path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            ApiError::config(format!("create lock dir {}: {error}", parent.display()))
+        })?;
+    }
+    let connection = rusqlite::Connection::open(&lock_path)
+        .map_err(|error| ApiError::config(format!("open lock database {lock_path}: {error}")))?;
+    connection
+        .busy_timeout(std::time::Duration::ZERO)
+        .map_err(|error| ApiError::config(format!("lock busy_timeout: {error}")))?;
+    connection
+        .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+        .map_err(|error| {
+            ApiError::config(format!(
+                "another service instance holds the single-instance lock {lock_path}: {error}"
+            ))
+        })?;
+    Ok(Some(Mutex::new(connection)))
 }
 
 fn now_unix() -> u64 {

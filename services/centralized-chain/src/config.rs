@@ -8,6 +8,16 @@ use std::path::PathBuf;
 use chain_sdk::{BusinessType, ChainRole};
 use serde::Deserialize;
 
+/// Public Substrate dev-account operators that must never be a production root.
+const KNOWN_DEV_ROOTS: &[&str] = &[
+    "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", // //Alice
+    "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty", // //Bob
+    "5DAAnrj7VHTznn2AWBemMuyBwZWs6FNFjdyVXUeYum3PTXFy", // //Charlie
+    "5HGjWAeFDfFCWPsjFQdVV2Msvz2XtMktvgocEZcCj68kUMaw", // //Dave
+    "5CiPPseXPECbkjWCa6MnjNokrgYjMqmKndv2rSnekmSK2DjL", // //Eve
+    "5FLSigC9HGRKVhB9FiEo4Y3koPsNmBmLJbpXg2mp1hXcS59Y", // //Ferdie
+];
+
 /// Root service configuration.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -39,6 +49,8 @@ pub struct ServiceConfig {
 pub struct ServiceSection {
     /// Listen address.
     pub listen: String,
+    /// Runtime profile: `development` or `production`.
+    pub profile: String,
     /// Chain-owner operator.
     pub root_controller: String,
     /// Environment variable holding the admin token.
@@ -136,6 +148,8 @@ pub struct AttestationSection {
     pub seed_env: String,
     /// Optional FileKeystore directory; when set, attestation uses a KeyVault key.
     pub key_vault_path: PathBuf,
+    /// Explicit attestation KeyId (required for FileKeystore in production).
+    pub key_id: String,
     /// Environment variable holding the KeyVault password.
     pub password_env: String,
     /// KeyVault password file.
@@ -158,6 +172,7 @@ impl Default for ServiceSection {
     fn default() -> Self {
         Self {
             listen: "127.0.0.1:8080".into(),
+            profile: "development".into(),
             root_controller: "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".into(),
             admin_token_env: "CENTRALIZED_ADMIN_TOKEN".into(),
             max_body_bytes: 64 * 1024,
@@ -279,6 +294,43 @@ impl ServiceConfig {
                 "audit.enabled and audit.hash_chain must both be true in this release",
             ));
         }
+        if self.service.profile != "development" && self.service.profile != "production" {
+            return Err(crate::error::ApiError::config(
+                "service.profile expects development|production",
+            ));
+        }
+        if self.service.profile == "production" {
+            if KNOWN_DEV_ROOTS.contains(&self.service.root_controller.as_str()) {
+                return Err(crate::error::ApiError::config(
+                    "production profile rejects known development root_controller keys",
+                ));
+            }
+            let has_seed = !self.attestation.seed_hex.trim().is_empty()
+                || !self.attestation.seed_env.trim().is_empty();
+            let has_vault = !self.attestation.key_vault_path.as_os_str().is_empty();
+            if !has_seed && !has_vault {
+                return Err(crate::error::ApiError::config(
+                    "production profile requires a configured attestation signer",
+                ));
+            }
+            if has_vault && self.attestation.key_id.trim().is_empty() {
+                return Err(crate::error::ApiError::config(
+                    "production attestation FileKeystore requires an explicit attestation.key_id",
+                ));
+            }
+            if self.attestation.allow_auto_generate_password {
+                return Err(crate::error::ApiError::config(
+                    "production profile forbids auto-generated attestation keystore passwords",
+                ));
+            }
+        }
+        if !self.attestation.key_id.trim().is_empty()
+            && self.attestation.key_vault_path.as_os_str().is_empty()
+        {
+            return Err(crate::error::ApiError::config(
+                "attestation.key_id requires attestation.key_vault_path",
+            ));
+        }
         let mut ids = std::collections::HashSet::new();
         let mut dids = std::collections::HashSet::new();
         let mut operators = std::collections::HashSet::new();
@@ -341,5 +393,10 @@ impl ServiceConfig {
     /// Admin token, if configured.
     pub fn admin_token(&self) -> Option<&str> {
         self.admin_token.as_deref()
+    }
+
+    /// Whether the production profile is active.
+    pub fn is_production(&self) -> bool {
+        self.service.profile == "production"
     }
 }

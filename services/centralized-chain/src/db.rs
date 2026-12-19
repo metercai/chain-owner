@@ -331,7 +331,7 @@ fn migrate(conn: &Connection) -> Result<(), ApiError> {
     .map_err(|error| ApiError::config(format!("migrate: {error}")))
 }
 
-fn sqlite_path(url: &str) -> String {
+pub(crate) fn sqlite_path(url: &str) -> String {
     let trimmed = url.strip_prefix("sqlite://").unwrap_or(url);
     let trimmed = trimmed.split('?').next().unwrap_or(trimmed);
     if trimmed.is_empty() {
