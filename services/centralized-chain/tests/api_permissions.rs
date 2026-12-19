@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use centralized_chain_service::{AppState, GenesisParticipant, ServiceConfig, router};
+use chain_owner_sdk::authority::PlatformAuthorityDelegation;
 use chain_owner_sdk::governance::{
     controller_did_rotation_signing_input, operator_rotation_signing_input,
 };
@@ -20,7 +21,7 @@ use chain_sdk::keyvault_core::crypto::{
 use chain_sdk::keyvault_core::{
     KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
 };
-use chain_sdk::{AttestedAnchor, BusinessType, ChainRole, SelfIdentityBinding};
+use chain_sdk::{AttestedAnchor, BusinessType, ChainRole, SelfIdentityBinding, ServiceKind};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -1550,6 +1551,41 @@ fn root_service_credential(
     serde_json::to_value(binding).unwrap()
 }
 
+fn platform_authority_signature(
+    fixture: &Fixture,
+    operator: &str,
+    service_kind: ServiceKind,
+    scope_id: &str,
+) -> String {
+    let authority = fixture
+        .owner
+        .0
+        .strip_prefix("chain-account/")
+        .unwrap()
+        .to_string();
+    let delegation = PlatformAuthorityDelegation::new(
+        authority,
+        operator.to_string(),
+        service_kind,
+        scope_id.to_string(),
+        "",
+    );
+    let input = delegation.signing_input().unwrap();
+    let signature = futures_executor::block_on(async {
+        fixture
+            .vault
+            .sign_checked(
+                &fixture.owner,
+                &input,
+                KeyNamespace::ChainAccount,
+                KeyAlgorithm::Sr25519,
+            )
+            .await
+            .unwrap()
+    });
+    hex::encode(signature.0)
+}
+
 async fn ensure_fixture_service(fixture: &Fixture) {
     let existing = reqwest::get(format!("{}/services/{DEFAULT_SERVICE_ID}", fixture.base))
         .await
@@ -1608,9 +1644,69 @@ async fn ensure_fixture_service(fixture: &Fixture) {
 }
 
 #[tokio::test]
+async fn platform_authority_requires_root_signed_delegation() {
+    let fixture = fixture().await;
+    let issuer_ss58 = fixture.issuer.0.strip_prefix("chain-account/").unwrap();
+    let body = json!({
+        "operator": issuer_ss58,
+        "service_kind": "base_gateway",
+        "scope_id": "service:base",
+        "authority_signature": ""
+    });
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "approve_platform_authority",
+        "/service-authorities",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "INVALID_AUTHORITY_DELEGATION");
+
+    let signature = platform_authority_signature(
+        &fixture,
+        issuer_ss58,
+        ServiceKind::BaseGateway,
+        "service:base",
+    );
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "approve_platform_authority",
+        "/service-authorities",
+        json!({
+            "operator": issuer_ss58,
+            "service_kind": "base_gateway",
+            "scope_id": "service:base",
+            "authority_signature": signature
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let record: Value = response.json().await.unwrap();
+    assert_eq!(record["platform_authority_delegation"]["version"], 1);
+    assert_eq!(
+        record["platform_authority_delegation"]["operator"],
+        serde_json::json!(issuer_ss58)
+    );
+    assert_eq!(
+        record["platform_authority_delegation"]["scope_id"],
+        "service:base"
+    );
+}
+
+#[tokio::test]
 async fn service_registry_and_service_id_anchor_flow() {
     let fixture = fixture().await;
     let issuer_ss58 = fixture.issuer.0.strip_prefix("chain-account/").unwrap();
+    let signature = platform_authority_signature(
+        &fixture,
+        issuer_ss58,
+        ServiceKind::BaseGateway,
+        "service:base",
+    );
 
     let response = post(
         &fixture,
@@ -1621,7 +1717,7 @@ async fn service_registry_and_service_id_anchor_flow() {
             "operator": issuer_ss58,
             "service_kind": "base_gateway",
             "scope_id": "service:base",
-            "authority_signature": ""
+            "authority_signature": signature
         }),
     )
     .await;

@@ -10,6 +10,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chain_owner_sdk::authority::PlatformAuthorityDelegation;
 use chain_owner_sdk::governance::{
     build_delegated_anchor_record, build_participant_record, delegated_anchor_payload_hash,
     validate_delegated_anchor,
@@ -2153,11 +2154,14 @@ async fn approve_platform_authority(
     let request: RegisterServiceAuthorityBody = parse_body(&body)?;
     chain_sdk::keyvault_core::crypto::ss58_to_account_id(&request.operator)
         .map_err(|error| ApiError::invalid(format!("invalid operator SS58: {error}")))?;
-    if !request.authority_signature.is_empty() {
-        hex::decode(&request.authority_signature).map_err(|error| {
-            ApiError::invalid(format!("invalid authority_signature hex: {error}"))
-        })?;
-    }
+    let delegation = PlatformAuthorityDelegation::new(
+        state.config.service.root_controller.clone(),
+        request.operator.clone(),
+        request.service_kind,
+        request.scope_id.clone(),
+        request.authority_signature.clone(),
+    );
+    delegation.verify_signature()?;
     let snapshot = state.snapshot().await;
     let participant_id = snapshot
         .account_participant
@@ -2191,6 +2195,7 @@ async fn approve_platform_authority(
                 service_kind,
                 scope_id: scope_id.clone(),
                 active: true,
+                platform_authority_delegation: delegation,
             };
             state
                 .service_authorities

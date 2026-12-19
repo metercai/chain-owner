@@ -14,6 +14,9 @@ use crate::types::{RegistrationChallenge, ServiceAuthorityRecord, ServiceRegistr
 #[async_trait]
 pub trait ServiceRegistryAdmin: Send + Sync {
     /// Approve a platform authority under root/governance.
+    ///
+    /// `authority_signature` is the root sr25519 signature over the
+    /// `PlatformAuthorityDelegation-v1` credential for these fields.
     async fn approve_platform_authority(
         &self,
         operator: &str,

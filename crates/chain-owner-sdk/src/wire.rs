@@ -121,7 +121,7 @@ pub struct RegisterServiceAuthorityBody {
     pub service_kind: ServiceKind,
     /// Scope ID.
     pub scope_id: String,
-    /// Hex-encoded authority signature.
+    /// Hex-encoded root signature over PlatformAuthorityDelegation-v1.
     pub authority_signature: String,
 }
 

@@ -13,6 +13,7 @@ use chain_sdk::{
     ServiceIdentityState, ServiceKind,
 };
 
+use crate::authority::PlatformAuthorityDelegation;
 use crate::config::{ChainOwnerConfig, IssuerPolicy};
 use crate::error::ChainOwnerError;
 use crate::governance::{
@@ -489,14 +490,23 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
         operator: &str,
         service_kind: ServiceKind,
         scope_id: &str,
-        _authority_signature: &[u8],
+        authority_signature: &[u8],
     ) -> Result<ServiceAuthorityRecord, ChainOwnerError> {
+        let delegation = PlatformAuthorityDelegation::new(
+            self.owner.operator.clone(),
+            operator.to_string(),
+            service_kind,
+            scope_id.to_string(),
+            hex::encode(authority_signature),
+        );
+        delegation.verify_signature()?;
         let record = ServiceAuthorityRecord {
             authority_id: operator.to_string(),
             operator: operator.to_string(),
             service_kind,
             scope_id: scope_id.to_string(),
             active: true,
+            platform_authority_delegation: delegation,
         };
         self.service_registry
             .lock()

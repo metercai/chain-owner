@@ -21,6 +21,7 @@
 /// Crate version from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod authority;
 mod backend;
 pub mod canonical;
 pub mod config;

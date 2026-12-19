@@ -8,9 +8,10 @@
 
 use std::sync::Arc;
 
+use chain_owner_sdk::authority::PlatformAuthorityDelegation;
 use chain_owner_sdk::{
-    ChainOwnerConfig, IssuerPolicy, OwnerIdentity, ServiceAuthorityRecord, ServiceRegistryRecord,
-    build_mock_chain_owner_sdk_with_state,
+    ChainOwnerConfig, ChainOwnerError, IssuerPolicy, OwnerIdentity, ServiceAuthorityRecord,
+    ServiceRegistryRecord, build_mock_chain_owner_sdk_with_state,
 };
 use chain_sdk::config::ChainSdkMode;
 use chain_sdk::keyvault_core::{KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore};
@@ -56,11 +57,39 @@ async fn mock_service_registry_admin_flow() {
     let sdk = build_mock_chain_owner_sdk_with_state(&config, vault.clone(), MockState::default())
         .unwrap();
 
+    assert!(matches!(
+        sdk.approve_platform_authority(&operator, ServiceKind::BaseGateway, "service:base", &[])
+            .await,
+        Err(ChainOwnerError::InvalidPlatformAuthorityDelegation(_))
+    ));
+
+    let delegation = PlatformAuthorityDelegation::new(
+        operator.clone(),
+        operator.clone(),
+        ServiceKind::BaseGateway,
+        "service:base",
+        "",
+    );
+    let signature = vault
+        .sign_checked(
+            &chain,
+            &delegation.signing_input().unwrap(),
+            KeyNamespace::ChainAccount,
+            KeyAlgorithm::Sr25519,
+        )
+        .await
+        .unwrap();
     let authority: ServiceAuthorityRecord = sdk
-        .approve_platform_authority(&operator, ServiceKind::BaseGateway, "service:base", &[])
+        .approve_platform_authority(
+            &operator,
+            ServiceKind::BaseGateway,
+            "service:base",
+            &signature.0,
+        )
         .await
         .unwrap();
     assert!(authority.active);
+    assert_eq!(authority.platform_authority_delegation.authority, operator);
     let service: ServiceRegistryRecord = sdk
         .register_service("service:base", ServiceKind::BaseGateway)
         .await

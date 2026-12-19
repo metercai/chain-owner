@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.4.0-rc.8)
+# Centralized Chain Service Contract (v0.4.0-rc.9)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.4.0-rc.8; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.9; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.4.0-rc.8; `chain-owner-sdk` v0.4.0-rc.8; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.8; `chain-owner-sdk` v0.4.0-rc.9; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -67,9 +67,10 @@ replacing persisted state, appends a `genesis_reset` audit entry; `if-empty` ini
 only missing state. The genesis participant operator/DID indexes are built with the
 participants.
 
-The state hash includes `anchor_idempotency`. There is no v0.3 state-hash migration in
-this pre-release: a state document whose stored hash predates that field fails startup
-fail-closed until it is reset/migrated explicitly.
+The state hash includes `anchor_idempotency` and the root-signed
+`ServiceAuthorityRecord.platform_authority_delegation` credential. There is no old
+state-hash migration in this pre-release: a state document whose stored shape/hash
+predates these fields fails startup fail-closed until it is reset/migrated explicitly.
 
 The admin token is read from the environment variable named by
 `[service].admin_token_env` (default `CENTRALIZED_ADMIN_TOKEN`). If it is unset or
@@ -163,7 +164,7 @@ field. Status/code handling:
 | 403 | `UNAUTHORIZED`: authenticated signer lacks the required role or root permission; `DOMAIN_NOT_AUTHORIZED` for scoped anchor domains |
 | 404 | Resource-specific code: `ANCHOR_NOT_FOUND`, `PARTICIPANT_NOT_FOUND`, `DID_NOT_FOUND`, `SERVICE_NOT_FOUND`, `SERVICE_AUTHORITY_NOT_FOUND`, `SERVICE_BINDING_NOT_FOUND` |
 | 409 | State conflict: for example `ANCHOR_REVOKED`, `ANCHOR_PERMANENT`, `ANCHOR_TYPE_NOT_REGISTERED`, `DID_ALREADY_BOUND`, `DID_ALREADY_EXISTS`, `PARTICIPANT_ID_MISMATCH`, `PARTICIPANT_INACTIVE`, `REQUEST_REPLAY`, `SERVICE_ALREADY_EXISTS`, `SERVICE_NOT_ACTIVE` |
-| 422 | Proof or credential validation: `INVALID_DID_SIGNATURE`, `INVALID_OPERATOR_SIGNATURE`, `INVALID_DELEGATION_SIGNATURE`, `PROOF_EXPIRED`, `PROOF_REPLAY`, `INVALID_PROOF`, `INVALID_SERVICE_BINDING` |
+| 422 | Proof or credential validation: `INVALID_DID_SIGNATURE`, `INVALID_OPERATOR_SIGNATURE`, `INVALID_DELEGATION_SIGNATURE`, `INVALID_AUTHORITY_DELEGATION`, `PROOF_EXPIRED`, `PROOF_REPLAY`, `INVALID_PROOF`, `INVALID_SERVICE_BINDING` |
 | 500 | `INTERNAL` or `CONFIG` |
 | 503 | `UNAVAILABLE` (admin token not configured), `ATTESTATION_UNAVAILABLE` (no attestation signer), or `DID_WEB_RESOLUTION_FAILED` (did:web resolution failed during proof binding) |
 
@@ -600,9 +601,13 @@ the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind`,
 `ServiceDidRole` and `SelfIdentityBinding`.
 
 - `POST /service-authorities` approves a platform authority keyed by operator SS58.
-  The operator must already resolve to an active participant. The request accepts an
-  `authority_signature` string; the current implementation validates only that a
-  non-empty value is hex and does not cryptographically verify it.
+  The operator must already resolve to an active participant. `authority_signature`
+  is the root controller's sr25519 signature (lowercase hex) over the versioned
+  `PlatformAuthorityDelegation-v1` credential containing the root authority,
+  operator, service kind and scope id. The service verifies the signature, stores the
+  signed credential in the `ServiceAuthorityRecord`, and returns it from both POST and
+  GET. An empty/invalid signature is 422 `INVALID_AUTHORITY_DELEGATION`. Version 1 has
+  no embedded expiry; the record's `active` state is the online revocation mechanism.
 - An active authority is scoped by its `service_kind` and `scope_id`. Root may perform
   all service-registry operations. A platform authority may register a service only
   for its matching kind and service id, and may register/revoke service DIDs only for
@@ -651,8 +656,7 @@ R3 audit limitations still open in this pre-release:
   registration signing input still does not cover its timestamp; the local
   chain-owner-sdk Mock/Embedded surfaces do not resolve did:web (the authoritative
   service does);
-- `POST /service-authorities` accepts/ignores the authority signature without
-  cryptographic verification;
+
 - snapshots/restores are admin-token authenticated, unsigned by the service and can
   roll state back; restore provenance is not anchored externally;
 - no multi-instance guard and no production-mode rejection of the documented

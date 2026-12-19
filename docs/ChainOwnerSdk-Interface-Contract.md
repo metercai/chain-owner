@@ -1,8 +1,8 @@
-# ChainOwnerSdk Interface Contract (v0.4.0-rc.8)
+# ChainOwnerSdk Interface Contract (v0.4.0-rc.9)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.4.0-rc.8 |
+| Package | `chain-owner-sdk` v0.4.0-rc.9 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
 | Dependencies | `chain-sdk` v0.4.0-rc.8; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
@@ -497,11 +497,18 @@ controller DID.
 
 `ServiceRegistryAdmin` governs ServiceIDs and their ServiceDID/IssuerDID bindings.
 Root approves a platform authority by its SS58 operator identity; the authority is
-scoped by `service_kind` and `scope_id`. The centralized service enforces root or
-scoped platform-authority permission for these operations. The Mock backend maintains
-an in-memory registry without root/platform-authority position checks; its
-`register_service_did` still verifies the supplied `SelfIdentityBinding` signature and
-time validity.
+scoped by `service_kind` and `scope_id`. The caller supplies `authority_signature`, a
+root sr25519 signature over the `PlatformAuthorityDelegation-v1` credential exposed by
+`chain_owner_sdk::authority::PlatformAuthorityDelegation`: the signing input is
+`PlatformAuthorityDelegation-v1\n` plus canonical JSON of `{version, authority,
+operator, service_kind, scope_id}`. The validators store the signed credential in
+`ServiceAuthorityRecord::platform_authority_delegation`. Version 1 has no expiry; the
+record active state is the online revocation mechanism. The centralized service
+enforces the signature and root or scoped platform-authority permission for these
+operations. The Mock backend maintains an in-memory registry without
+root/platform-authority position checks, but its approval path verifies the same root
+delegation signature; its `register_service_did` still verifies the supplied
+`SelfIdentityBinding` signature and time validity.
 
 A `SelfIdentityBinding` is the chain-sdk credential format. Its canonical signature,
 validity window, service/role/scope fields and authority are checked by the host

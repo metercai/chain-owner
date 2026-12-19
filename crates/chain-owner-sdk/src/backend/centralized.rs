@@ -168,6 +168,9 @@ fn map_code(status: u16, error: &ServiceErrorBody, participant_id: Option<u32>) 
         "INVALID_DID_SIGNATURE" => ChainOwnerError::InvalidDidSignature(message),
         "INVALID_OPERATOR_SIGNATURE" => ChainOwnerError::InvalidOperatorSignature(message),
         "INVALID_DELEGATION_SIGNATURE" => ChainOwnerError::InvalidDelegationSignature(message),
+        "INVALID_AUTHORITY_DELEGATION" => {
+            ChainOwnerError::InvalidPlatformAuthorityDelegation(message)
+        }
         "ISSUER_NOT_AUTHORIZED" => ChainOwnerError::IssuerNotAuthorizedForVcType(message),
         "PARTICIPANT_ALREADY_EXISTS" | "DID_ALREADY_BOUND" | "OPERATOR_ALREADY_BOUND" => {
             ChainOwnerError::ParticipantAlreadyExists(message.clone(), message)
