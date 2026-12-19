@@ -1,8 +1,8 @@
-# ChainOwnerSdk Interface Contract (v0.4.0-rc.9)
+# ChainOwnerSdk Interface Contract (v0.4.0-rc.10)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.4.0-rc.9 |
+| Package | `chain-owner-sdk` v0.4.0-rc.10 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
 | Dependencies | `chain-sdk` v0.4.0-rc.8; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
@@ -59,13 +59,21 @@ governance calls:
   service (the SDK does not implement that server); reads and self anchor writes use
   the wrapped `chain-sdk` Centralized client.
 
-### 2.2 Embedded governance engine: `EmbeddedChainOwner` + `GovernanceState`
+### 2.2 Embedded governance: `GovernanceRules` + `AuthorizedEmbedded` + `GovernanceState`
 
-`EmbeddedChainOwner<S: GovernanceState>` runs the shared validation and record-building
-rules against a host-supplied state adapter. The host implements `GovernanceState`
-and owns persistence, transactions, keys, audit and HTTP. The engine performs no I/O,
-key access, audit or HTTP. `EmbeddedChainOwner::sign_owner_assertion` returns
-`Unsupported`; the host must sign with its own KeyVault.
+`GovernanceRules<S: GovernanceState>` runs the shared validation and record-building
+rules against a host-supplied state adapter. It is a low-level rule engine: it
+performs no I/O, key access, audit or HTTP and does not authenticate callers. Hosts
+must enforce authentication/authorization before invoking its write methods.
+
+`AuthorizedEmbedded<S: GovernanceState>` wraps `GovernanceRules` with a
+`GovernanceActorProvider`. Every governed write obtains the current actor from the
+provider and verifies, against host state, that it is an active `ChainOwner` whose
+operator equals the configured owner operator. The host implements the provider from
+its authenticated transport context and must not trust self-reported caller data.
+The host still implements `GovernanceState` and owns persistence, transactions, keys,
+audit and HTTP. `GovernanceRules::sign_owner_assertion` returns `Unsupported`; the host
+must sign with its own KeyVault.
 
 Both surfaces use the same public pure modules (`governance`, `proof`, `types`,
 `wire`). The centralized service links this crate and applies those governance/proof
@@ -323,8 +331,8 @@ pub use chain_sdk;
 pub use chain_sdk::{did_sdk, keyvault_core};
 ```
 
-Public modules are `canonical` (re-exporting `chain_sdk::canonical_json`), `config`,
-`embedded`, `error`, `governance`, `keys`, `proof`, `sdk`, `types` and `wire`.
+Public modules are `authority`, `canonical` (re-exporting `chain_sdk::canonical_json`),
+`config`, `embedded`, `error`, `governance`, `keys`, `proof`, `sdk`, `types` and `wire`.
 `proof` exposes the proof builders/verifiers and hex helpers; `governance` exposes the
 pure rules and record builders; `wire` exposes the HTTP request body DTOs and
 `ServiceErrorBody`. `VERSION` is the crate version.

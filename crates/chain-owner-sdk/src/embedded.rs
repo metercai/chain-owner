@@ -1,9 +1,14 @@
 //! Host-embeddable governance engine.
 //!
+//! [`GovernanceRules`] is the pure, low-level rule engine: it performs no I/O,
+//! key access or audit, and does **not** authenticate callers. Hosts that need
+//! the default safe API use [`AuthorizedEmbedded`], which requires a
+//! [`GovernanceActorProvider`] and verifies an active `ChainOwner` root before
+//! every governed write.
+//!
 //! The centralized service and a future chain-owner node implement
-//! [`GovernanceState`] (SQLite / pallet adapter); this engine owns the shared
-//! validation rules and proof checks. It performs no I/O, no key access and no
-//! audit; the host wraps each operation in its own transaction/audit.
+//! [`GovernanceState`] (SQLite / pallet adapter); the host owns transactions,
+//! audit and caller authentication.
 
 use std::sync::Arc;
 
@@ -15,8 +20,9 @@ use chain_sdk::{
 use crate::config::IssuerPolicy;
 use crate::error::ChainOwnerError;
 use crate::governance::{
-    build_delegated_anchor_record, build_participant_record, delegated_anchor_payload_hash,
-    prepare_registration as build_challenge, validate_delegated_anchor,
+    authorize_root, build_delegated_anchor_record, build_participant_record,
+    delegated_anchor_payload_hash, prepare_registration as build_challenge,
+    validate_delegated_anchor,
 };
 use crate::proof::{
     DEFAULT_MAX_CLOCK_SKEW_SECS, verify_controller_did_proof, verify_delegation_authorization,
@@ -51,15 +57,18 @@ pub trait GovernanceState: Send + Sync {
     async fn insert_anchor(&self, record: AnchorRecord) -> Result<String, ChainOwnerError>;
 }
 
-/// Embedded governance engine.
-pub struct EmbeddedChainOwner<S: GovernanceState> {
+/// Low-level governance rules over a host-supplied state adapter.
+///
+/// Callers must perform authentication/authorization before invoking write
+/// methods; prefer [`AuthorizedEmbedded`] for the safe embedded API.
+pub struct GovernanceRules<S: GovernanceState> {
     state: Arc<S>,
     owner: OwnerIdentity,
     policy: IssuerPolicy,
 }
 
-impl<S: GovernanceState> EmbeddedChainOwner<S> {
-    /// Create an engine for a host state.
+impl<S: GovernanceState> GovernanceRules<S> {
+    /// Create a rules engine for a host state.
     pub fn new(state: Arc<S>, owner: OwnerIdentity, policy: IssuerPolicy) -> Self {
         Self {
             state,
@@ -307,6 +316,176 @@ impl<S: GovernanceState> EmbeddedChainOwner<S> {
         Err(ChainOwnerError::Unsupported(
             "host must sign owner assertions with its KeyVault".into(),
         ))
+    }
+}
+
+/// Authenticated actor identity presented by the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GovernanceActor {
+    /// Participant id derived from the host's authenticated caller.
+    pub participant_id: u32,
+}
+
+/// Host-side provider for the currently authenticated governance actor.
+#[async_trait]
+pub trait GovernanceActorProvider: Send + Sync {
+    /// Return the actor authenticated for the current operation.
+    async fn actor(&self) -> Result<GovernanceActor, ChainOwnerError>;
+}
+
+/// Embedded governance API with default root authorization.
+///
+/// Every governed write obtains the current actor from the provider and checks
+/// it against the host state as an active `ChainOwner` using the configured
+/// root operator. The host must implement the provider from its authenticated
+/// transport context; self-reported caller data must not be trusted.
+pub struct AuthorizedEmbedded<S: GovernanceState> {
+    rules: GovernanceRules<S>,
+    actor_provider: Arc<dyn GovernanceActorProvider>,
+}
+
+impl<S: GovernanceState> AuthorizedEmbedded<S> {
+    /// Create an authorized embedded API.
+    pub fn new(
+        state: Arc<S>,
+        owner: OwnerIdentity,
+        policy: IssuerPolicy,
+        actor_provider: Arc<dyn GovernanceActorProvider>,
+    ) -> Self {
+        Self {
+            rules: GovernanceRules::new(state, owner, policy),
+            actor_provider,
+        }
+    }
+
+    /// Owner identity.
+    pub fn owner(&self) -> &OwnerIdentity {
+        self.rules.owner()
+    }
+
+    async fn require_root(&self) -> Result<(), ChainOwnerError> {
+        let actor = self.actor_provider.actor().await?;
+        let record = self
+            .rules
+            .state
+            .participant(actor.participant_id)
+            .await?
+            .ok_or(ChainOwnerError::ChainSdk(
+                chain_sdk::ChainSdkError::ParticipantNotFound(actor.participant_id),
+            ))?;
+        authorize_root(&record, &self.rules.owner.operator)
+    }
+
+    /// Next participant id.
+    pub async fn next_participant_id(&self) -> Result<u32, ChainOwnerError> {
+        self.rules.next_participant_id().await
+    }
+
+    /// Build a registration challenge.
+    pub async fn prepare_registration(
+        &self,
+        controller_did: &str,
+        operator: &str,
+        chain_role: ChainRole,
+        business_types: Vec<BusinessType>,
+        authorized_domains: Vec<String>,
+    ) -> Result<RegistrationChallenge, ChainOwnerError> {
+        self.rules
+            .prepare_registration(
+                controller_did,
+                operator,
+                chain_role,
+                business_types,
+                authorized_domains,
+            )
+            .await
+    }
+
+    /// Verify and register a participant (root only).
+    pub async fn register_participant(
+        &self,
+        fields: RegistrationFields,
+        proof: &[u8],
+    ) -> Result<u32, ChainOwnerError> {
+        self.require_root().await?;
+        self.rules.register_participant(fields, proof).await
+    }
+
+    /// Deactivate a participant (root only).
+    pub async fn deactivate_participant(&self, participant_id: u32) -> Result<(), ChainOwnerError> {
+        self.require_root().await?;
+        self.rules.deactivate_participant(participant_id).await
+    }
+
+    /// Register an anchor type (root only).
+    pub async fn register_anchor_type(
+        &self,
+        anchor_type: AnchorType,
+    ) -> Result<(), ChainOwnerError> {
+        self.require_root().await?;
+        self.rules.register_anchor_type(anchor_type).await
+    }
+
+    /// Replace a participant's authorized-domain list (root only).
+    pub async fn update_authorized_domains(
+        &self,
+        participant_id: u32,
+        domains: Vec<String>,
+    ) -> Result<(), ChainOwnerError> {
+        self.require_root().await?;
+        self.rules
+            .update_authorized_domains(participant_id, domains)
+            .await
+    }
+
+    /// Rotate an operator using a new-operator proof (root only).
+    pub async fn update_operator(
+        &self,
+        participant_id: u32,
+        new_operator: &str,
+        proof: &[u8],
+    ) -> Result<(), ChainOwnerError> {
+        self.require_root().await?;
+        self.rules
+            .update_operator(participant_id, new_operator, proof)
+            .await
+    }
+
+    /// Emergency controller DID rotation (root only).
+    pub async fn force_update_controller_did(
+        &self,
+        participant_id: u32,
+        new_controller_did: &str,
+        proof: &[u8],
+    ) -> Result<(), ChainOwnerError> {
+        self.require_root().await?;
+        self.rules
+            .force_update_controller_did(participant_id, new_controller_did, proof)
+            .await
+    }
+
+    /// Verify and submit a delegated anchor (root only).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_delegated_anchor(
+        &self,
+        issuer_did: &str,
+        subject_did: &str,
+        vc_type: &str,
+        vc_hash: &str,
+        authorization_signature: &[u8],
+        valid_until: u64,
+    ) -> Result<String, ChainOwnerError> {
+        self.require_root().await?;
+        self.rules
+            .submit_delegated_anchor(
+                issuer_did,
+                subject_did,
+                vc_type,
+                vc_hash,
+                authorization_signature,
+                valid_until,
+            )
+            .await
     }
 }
 

@@ -15,13 +15,13 @@ centralized-chain-service
                     └── keyvault-core（模块）
 ```
 
-当前版本 **v0.4.0-rc.9**，依赖 `chain-sdk` v0.4.0-rc.8；`did-sdk` v0.5.0-rc.2（含
+当前版本 **v0.4.0-rc.10**，依赖 `chain-sdk` v0.4.0-rc.8；`did-sdk` v0.5.0-rc.2（含
 `keyvault-core` 模块）只通过 `chain-sdk` 的 re-export 消费。仓库内不直接依赖 `did-sdk`。
 
 ## 当前状态
 
 `chain-owner-sdk` 提供 Mock / Centralized 治理后端、治理证明与委托锚定、服务注册表治理，
-以及可供宿主内嵌的 `EmbeddedChainOwner` / `GovernanceState` 规则引擎。中心化服务提供
+以及可供宿主内嵌的 `GovernanceRules` / `AuthorizedEmbedded` / `GovernanceState` 规则引擎。中心化服务提供
 锚定、参与方、DID、治理、委托、服务注册表、审计、事件和快照 API，使用单实例 SQLite；
 在配置 G8 signer 后提供 anchor / participant / service 记录 attestation，并对
 `POST /anchors` 提供持久化幂等语义。
@@ -38,7 +38,7 @@ centralized-chain-service
 | 选择性披露兼容 | ✅ `anchor_payload_hash` / `vc_hash` 与 did-sdk 对齐 |
 | 多实例 HA | ⏭️ 未实现 |
 
-- 接口契约（v0.4.0-rc.9）：
+- 接口契约（v0.4.0-rc.10）：
   [`docs/ChainOwnerSdk-Interface-Contract.md`](docs/ChainOwnerSdk-Interface-Contract.md)、
   [`docs/CentralizedChain-Service-Contract.md`](docs/CentralizedChain-Service-Contract.md)
 - 当前限制：Chain 写链、真实链节点连接、多实例 HA 与 PostgreSQL 存储未实现；R3 审计发现

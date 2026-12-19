@@ -40,7 +40,9 @@ pub use backend::{
     build_mock_chain_owner_sdk, build_mock_chain_owner_sdk_with_state,
 };
 pub use config::{ChainOwnerConfig, IssuerPolicy};
-pub use embedded::{EmbeddedChainOwner, GovernanceState};
+pub use embedded::{
+    AuthorizedEmbedded, GovernanceActor, GovernanceActorProvider, GovernanceRules, GovernanceState,
+};
 pub use error::ChainOwnerError;
 pub use keys::OwnerKeys;
 pub use sdk::{ChainOwnerSdk, ServiceRegistryAdmin};
