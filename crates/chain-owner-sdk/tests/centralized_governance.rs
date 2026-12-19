@@ -208,6 +208,29 @@ async fn next_participant_id_uses_endpoint() {
 }
 
 #[tokio::test]
+async fn update_authorized_domains_is_signed_and_posted() {
+    let server = MockServer::start().await;
+    mount_owner(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/participants/1/domains"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let (sdk, _, public) = sdk(&server).await;
+
+    sdk.update_authorized_domains(1, vec!["mail.example.com".into()])
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let request = requests
+        .iter()
+        .find(|request| request.method == wiremock::http::Method::POST)
+        .unwrap();
+    let body = verify_request(request, &public, "update_authorized_domains");
+    assert_eq!(body["domains"], json!(["mail.example.com"]));
+}
+
+#[tokio::test]
 async fn delegated_anchor_posts_hex_authorization() {
     let server = MockServer::start().await;
     mount_owner(&server).await;

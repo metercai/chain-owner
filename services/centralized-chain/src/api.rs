@@ -1210,7 +1210,7 @@ async fn update_domains(
         &body,
     )
     .await?;
-    ensure_self_or_root(&state, &actor, participant_id)?;
+    ensure_root(&state, &actor)?;
     let request: DomainsBody = parse_body(&body)?;
     commit(
         &state,

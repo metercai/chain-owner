@@ -166,6 +166,23 @@ impl<S: GovernanceState> EmbeddedChainOwner<S> {
         self.state.register_anchor_type(anchor_type).await
     }
 
+    /// Replace a participant's authorized-domain list (root only).
+    pub async fn update_authorized_domains(
+        &self,
+        participant_id: u32,
+        domains: Vec<String>,
+    ) -> Result<(), ChainOwnerError> {
+        let mut record =
+            self.state
+                .participant(participant_id)
+                .await?
+                .ok_or(ChainOwnerError::ChainSdk(
+                    chain_sdk::ChainSdkError::ParticipantNotFound(participant_id),
+                ))?;
+        record.authorized_domains = domains;
+        self.state.update_participant(record).await
+    }
+
     /// Rotate an operator using a new-operator proof.
     pub async fn update_operator(
         &self,

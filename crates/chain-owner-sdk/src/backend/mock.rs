@@ -226,6 +226,24 @@ impl ChainOwnerSdk for MockChainOwnerSdk {
         self.persist().await
     }
 
+    async fn update_authorized_domains(
+        &self,
+        participant_id: u32,
+        domains: Vec<String>,
+    ) -> Result<(), ChainOwnerError> {
+        self.state
+            .update(|state| {
+                let record = state
+                    .participants
+                    .get_mut(&participant_id)
+                    .ok_or_else(|| participant_not_found(participant_id))?;
+                record.authorized_domains = domains;
+                Ok::<(), ChainOwnerError>(())
+            })
+            .await?;
+        self.persist().await
+    }
+
     async fn register_anchor_type(&self, anchor_type: AnchorType) -> Result<(), ChainOwnerError> {
         self.state
             .update(|state| {

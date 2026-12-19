@@ -290,6 +290,27 @@ async fn operator_and_controller_rotation() {
 }
 
 #[tokio::test]
+async fn root_updates_authorized_domains() {
+    let (vault, chain, did) = owner_keys().await;
+    let config = config(&vault, &chain, &did);
+    let sdk = build_mock_chain_owner_sdk_with_state(&config, vault.clone(), MockState::default())
+        .unwrap();
+
+    sdk.update_authorized_domains(0, vec!["example.com".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        sdk.chain_sdk()
+            .get_participant(0)
+            .await
+            .unwrap()
+            .authorized_domains,
+        vec!["example.com"]
+    );
+    assert!(sdk.update_authorized_domains(999, vec![]).await.is_err());
+}
+
+#[tokio::test]
 async fn delegated_anchor_fields_and_policy() {
     let (vault, chain, did) = owner_keys().await;
     let config = config(&vault, &chain, &did);

@@ -272,6 +272,21 @@ impl ChainOwnerSdk for CentralizedChainOwnerSdk {
         Ok(())
     }
 
+    async fn update_authorized_domains(
+        &self,
+        participant_id: u32,
+        domains: Vec<String>,
+    ) -> Result<(), ChainOwnerError> {
+        let path = format!("/participants/{participant_id}/domains");
+        self.signed_post(
+            "update_authorized_domains",
+            &path,
+            &serde_json::json!({ "domains": domains }),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn register_anchor_type(&self, anchor_type: AnchorType) -> Result<(), ChainOwnerError> {
         let body = RegisterAnchorTypeBody { anchor_type };
         self.signed_post("register_anchor_type", "/anchor-types", &body)

@@ -1,10 +1,10 @@
-# ChainOwnerSdk Interface Contract (v0.4.0-rc.6)
+# ChainOwnerSdk Interface Contract (v0.4.0-rc.7)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.4.0-rc.6 |
+| Package | `chain-owner-sdk` v0.4.0-rc.7 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
-| Dependencies | `chain-sdk` v0.4.0-rc.7; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.8; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
 
 ## 1. Position and Boundaries
@@ -128,6 +128,11 @@ pub trait ChainOwnerSdk: ServiceRegistryAdmin + Send + Sync {
 
     async fn deactivate_participant(&self, participant_id: u32)
         -> Result<(), ChainOwnerError>;
+    async fn update_authorized_domains(
+        &self,
+        participant_id: u32,
+        domains: Vec<String>,
+    ) -> Result<(), ChainOwnerError>;
     async fn register_anchor_type(&self, anchor_type: AnchorType)
         -> Result<(), ChainOwnerError>;
 
@@ -415,6 +420,10 @@ helper `governance::authorize_root` encodes the same active/role/operator rule. 
 standalone Mock backend acts as the configured owner and adds no independent caller
 check; it still validates proofs, duplicate bindings, participant activity and the
 owner self-deactivation guard.
+
+Root-managed participant fields, including `authorized_domains`, are updated through
+the root methods (`update_authorized_domains`). The wrapped chain-sdk no longer
+exposes a self-service domain update method.
 
 ### 4.2 Governance proofs
 

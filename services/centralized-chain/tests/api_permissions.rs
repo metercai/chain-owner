@@ -439,6 +439,40 @@ async fn self_controller_update_requires_proof() {
 }
 
 #[tokio::test]
+async fn domain_updates_are_root_only() {
+    let fixture = fixture().await;
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "update_authorized_domains",
+        "/participants/1/domains",
+        json!({"domains": ["self.example.com"]}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "update_authorized_domains",
+        "/participants/1/domains",
+        json!({"domains": ["root.example.com"]}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let participant: Value = reqwest::get(format!("{}/participants/1", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        participant["authorized_domains"],
+        json!(["root.example.com"])
+    );
+}
+
+#[tokio::test]
 async fn governance_proof_replay_is_rejected() {
     let fixture = fixture().await;
     let new_operator_key = fixture
@@ -1213,7 +1247,7 @@ async fn participant_attestation_is_domain_separated_and_current() {
     let domains = json!({"domains": ["issuer.example.com", "issuer2.example.com"]});
     let update = post(
         &fixture,
-        &fixture.issuer,
+        &fixture.owner,
         "update_authorized_domains",
         "/participants/1/domains",
         domains,

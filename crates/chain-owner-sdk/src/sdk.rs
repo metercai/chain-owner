@@ -81,6 +81,13 @@ pub trait ChainOwnerSdk: ServiceRegistryAdmin + Send + Sync {
     /// Deactivate a participant (root only; self-deactivation is rejected).
     async fn deactivate_participant(&self, participant_id: u32) -> Result<(), ChainOwnerError>;
 
+    /// Replace a participant's authorized-domain list (root only).
+    async fn update_authorized_domains(
+        &self,
+        participant_id: u32,
+        domains: Vec<String>,
+    ) -> Result<(), ChainOwnerError>;
+
     /// Register an anchor type (root only).
     async fn register_anchor_type(&self, anchor_type: AnchorType) -> Result<(), ChainOwnerError>;
 

@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.4.0-rc.6)
+# Centralized Chain Service Contract (v0.4.0-rc.7)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.4.0-rc.6; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.7; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.4.0-rc.7; `chain-owner-sdk` v0.4.0-rc.6; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.8; `chain-owner-sdk` v0.4.0-rc.7; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -267,7 +267,7 @@ check.
 | GET | `/participants/next-id` | Public | — | `{participant_id}` |
 | POST | `/participants` | root | `{controller_did, operator, chain_role, business_types, authorized_domains, did_signature}` | 201 `{participant_id}` |
 | POST | `/participants/{participant_id}/deactivate` | root | `{}` | 200 |
-| POST | `/participants/{participant_id}/domains` | self or root | `{domains}` | 200 |
+| POST | `/participants/{participant_id}/domains` | root | `{domains}` | 200; 403 for non-root |
 | POST | `/participants/{participant_id}/controller-did` | self or root | `{controller_did?}`/`{new_controller_did?}`, required `new_did_signature` | 200 |
 | POST | `/participants/{participant_id}/operator` | root | `{new_operator, new_operator_signature}` | 200; 409 for the configured root participant |
 | POST | `/participants/{participant_id}/force-controller-did` | root | `{new_controller_did, new_did_signature}` | 200 |
@@ -296,7 +296,7 @@ did:web target is resolved and checked for controller key binding in the same wa
 registration. Controller-DID and operator updates reject an already
 bound value (409 `DID_ALREADY_BOUND`/`OPERATOR_ALREADY_BOUND`) and inactive
 participants (409 `PARTICIPANT_INACTIVE`). Domain updates replace the stored
-`authorized_domains` list. The operator and controller-DID proofs use the
+`authorized_domains` list; only the root `ChainOwner` may change them. The operator and controller-DID proofs use the
 `GovernanceProof` checks owned by `chain-owner-sdk`.
 
 A successful state change consumes the exact governance proof bytes in the same
@@ -421,7 +421,8 @@ a missing/wrong token returns 401.
 | Create anchor | Active `Issuer` or `ChainOwner`; subject/domain and optional service checks also apply |
 | Revoke/renew anchor | Active `Issuer` or `ChainOwner`, and submitter or any `ChainOwner` |
 | Register/deactivate participant, rotate operator, force controller DID | `root` |
-| Update participant domains or controller DID | Self or `root` |
+| Update participant domains | `root` |
+| Update participant controller DID | Self or `root`; governance proof required |
 | Register anchor types or business types | `root` |
 | Create/update/delete DID | DID self or `root` |
 | Submit delegated anchor | `root` |
