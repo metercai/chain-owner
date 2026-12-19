@@ -10,12 +10,16 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use centralized_chain_service::{AppState, GenesisParticipant, ServiceConfig, router};
-use chain_owner_sdk::governance::operator_rotation_signing_input;
-use chain_owner_sdk::proof::build_operator_rotation_proof;
+use chain_owner_sdk::governance::{
+    controller_did_rotation_signing_input, operator_rotation_signing_input,
+};
+use chain_owner_sdk::proof::{build_controller_did_proof, build_operator_rotation_proof};
 use chain_sdk::keyvault_core::crypto::{
     decode_did_key_pubkey, ed25519::verify, ed25519_dalek::SigningKey, encode_did_key,
 };
-use chain_sdk::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore};
+use chain_sdk::keyvault_core::{
+    KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
+};
 use chain_sdk::{AttestedAnchor, BusinessType, ChainRole, SelfIdentityBinding};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -376,6 +380,62 @@ async fn root_operator_rotation_is_rejected() {
         participant["operator"].as_str().unwrap(),
         fixture.owner.0.strip_prefix("chain-account/").unwrap()
     );
+}
+
+#[tokio::test]
+async fn self_controller_update_requires_proof() {
+    let fixture = fixture().await;
+    let new_vault = MemoryKeystore::new();
+    let new_did_key = new_vault
+        .generate(KeyNamespace::ParticipantDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let PublicKey::Ed25519(bytes) = new_vault.public_key(&new_did_key).await.unwrap() else {
+        panic!("expected ed25519 key");
+    };
+    let new_did = encode_did_key(&bytes);
+
+    let without_proof = post(
+        &fixture,
+        &fixture.issuer,
+        "update_controller_did",
+        "/participants/1/controller-did",
+        json!({"controller_did": new_did.clone()}),
+    )
+    .await;
+    assert_eq!(without_proof.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let timestamp = now_unix();
+    let signature = new_vault
+        .sign_checked(
+            &new_did_key,
+            &controller_did_rotation_signing_input(1, &new_did, timestamp),
+            KeyNamespace::ParticipantDid,
+            KeyAlgorithm::Ed25519,
+        )
+        .await
+        .unwrap()
+        .0;
+    let proof = build_controller_did_proof(1, &new_did, &new_did, timestamp, signature).unwrap();
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "update_controller_did",
+        "/participants/1/controller-did",
+        json!({
+            "controller_did": new_did.clone(),
+            "new_did_signature": hex::encode(proof)
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let record: Value = reqwest::get(format!("{}/participants/1", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(record["controller_did"], serde_json::json!(new_did));
 }
 
 #[tokio::test]

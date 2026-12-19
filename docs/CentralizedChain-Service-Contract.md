@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.4.0-rc.5)
+# Centralized Chain Service Contract (v0.4.0-rc.6)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.4.0-rc.5; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.6; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.4.0-rc.6; `chain-owner-sdk` v0.4.0-rc.5; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.7; `chain-owner-sdk` v0.4.0-rc.6; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -268,7 +268,7 @@ check.
 | POST | `/participants` | root | `{controller_did, operator, chain_role, business_types, authorized_domains, did_signature}` | 201 `{participant_id}` |
 | POST | `/participants/{participant_id}/deactivate` | root | `{}` | 200 |
 | POST | `/participants/{participant_id}/domains` | self or root | `{domains}` | 200 |
-| POST | `/participants/{participant_id}/controller-did` | self or root | `{controller_did?}`/`{new_controller_did?}`, optional `new_did_signature` | 200 |
+| POST | `/participants/{participant_id}/controller-did` | self or root | `{controller_did?}`/`{new_controller_did?}`, required `new_did_signature` | 200 |
 | POST | `/participants/{participant_id}/operator` | root | `{new_operator, new_operator_signature}` | 200; 409 for the configured root participant |
 | POST | `/participants/{participant_id}/force-controller-did` | root | `{new_controller_did, new_did_signature}` | 200 |
 
@@ -290,11 +290,10 @@ proof bytes. Participant registration runs these checks:
    the audit entry.
 
 `by-did` and `by-operator` require the corresponding index. Deactivation of the root
-signer returns 400. A controller-DID update requires a new DID signature when the
-caller is root; a non-root self update may omit the optional proof. With a proof, its
-`new_controller_did` must match, and a did:web target is resolved and checked for
-controller key binding in the same way as registration. Controller-DID and operator
-updates reject an already
+signer returns 400. Every controller-DID update requires a `new_did_signature`
+governance proof, including self updates. Its `new_controller_did` must match, and a
+did:web target is resolved and checked for controller key binding in the same way as
+registration. Controller-DID and operator updates reject an already
 bound value (409 `DID_ALREADY_BOUND`/`OPERATOR_ALREADY_BOUND`) and inactive
 participants (409 `PARTICIPANT_INACTIVE`). Domain updates replace the stored
 `authorized_domains` list. The operator and controller-DID proofs use the
@@ -651,7 +650,7 @@ R3 audit limitations still open in this pre-release:
   chain-owner-sdk Mock/Embedded host surfaces do not share that table, and the
   registration signing input still does not cover its timestamp; the local
   chain-owner-sdk Mock/Embedded surfaces do not resolve did:web (the authoritative
-  service does); a self controller-DID update may omit the new-DID proof;
+  service does);
 - `POST /service-authorities` accepts/ignores the authority signature without
   cryptographic verification; scoped anchor types may omit `service_id`;
 - snapshots/restores are admin-token authenticated, unsigned by the service and can

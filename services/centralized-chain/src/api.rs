@@ -1242,7 +1242,7 @@ async fn update_domains(
 struct ControllerDidBody {
     controller_did: Option<String>,
     new_controller_did: Option<String>,
-    new_did_signature: Option<String>,
+    new_did_signature: String,
 }
 
 async fn update_controller_did(
@@ -1267,35 +1267,28 @@ async fn update_controller_did(
         .new_controller_did
         .or(request.controller_did)
         .ok_or_else(|| ApiError::invalid("controller_did or new_controller_did is required"))?;
-    let mut consumed_proof = None;
-    if let Some(signature) = request.new_did_signature.as_deref() {
-        let signature = decode_signature_hex(signature)?;
-        let proof = verify_controller_did_proof(
-            &signature,
-            participant_id,
-            now_unix(),
-            DEFAULT_MAX_CLOCK_SKEW_SECS,
-        )?;
-        if proof.new_controller_did.as_deref() != Some(new_did.as_str()) {
-            return Err(ApiError::unprocessable(
-                "INVALID_DID_SIGNATURE",
-                "proof DID mismatch",
-            ));
-        }
-        verify_controller_did_binding(&state, &new_did, proof.signer_did.as_deref()).await?;
-        consumed_proof = Some(proof_fingerprint(&signature));
-    } else if actor.id() != participant_id {
-        return Err(ApiError::forbidden(
-            "root must use /force-controller-did with a new DID signature",
+    let signature = decode_signature_hex(&request.new_did_signature)?;
+    let proof = verify_controller_did_proof(
+        &signature,
+        participant_id,
+        now_unix(),
+        DEFAULT_MAX_CLOCK_SKEW_SECS,
+    )?;
+    if proof.new_controller_did.as_deref() != Some(new_did.as_str()) {
+        return Err(ApiError::unprocessable(
+            "INVALID_DID_SIGNATURE",
+            "proof DID mismatch",
         ));
     }
+    verify_controller_did_binding(&state, &new_did, proof.signer_did.as_deref()).await?;
+    let consumed_proof = proof_fingerprint(&signature);
     let event_did = new_did.clone();
     commit_with_optional_proof(
         &state,
         &actor,
         "update_controller_did",
         json!({"participant_id": participant_id, "new_controller_did": new_did}),
-        consumed_proof.as_deref(),
+        Some(&consumed_proof),
         move |state| update_did_index(state, participant_id, &new_did),
     )
     .await?;
