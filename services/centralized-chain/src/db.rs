@@ -95,6 +95,57 @@ impl Db {
         Ok(id)
     }
 
+    /// Latest durable audit id (0 when the audit log is empty).
+    pub fn latest_audit_id(&self) -> Result<u64, ApiError> {
+        let conn = self.lock()?;
+        let id: i64 = conn.query_row("SELECT COALESCE(MAX(id), 0) FROM audit", [], |row| {
+            row.get(0)
+        })?;
+        Ok(id.max(0) as u64)
+    }
+
+    /// Highest snapshot audit head ever issued or restored.
+    pub fn snapshot_floor(&self) -> Result<u64, ApiError> {
+        let conn = self.lock()?;
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'snapshot_floor'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match value {
+            Some(value) => value
+                .parse::<u64>()
+                .map_err(|error| ApiError::internal(format!("snapshot_floor: {error}"))),
+            None => Ok(0),
+        }
+    }
+
+    /// Raise (never lower) the snapshot head floor.
+    pub fn raise_snapshot_floor(&self, audit_id: u64) -> Result<(), ApiError> {
+        let conn = self.lock()?;
+        let current: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'snapshot_floor'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current = current
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        if audit_id <= current {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES('snapshot_floor', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![audit_id.to_string()],
+        )?;
+        Ok(())
+    }
+
     /// Consume an authenticated request nonce for `signer`.
     pub fn consume_request_nonce(
         &self,

@@ -161,7 +161,7 @@ async fn full_centralized_governance_and_anchor_flow() {
     owner_config.key_vault.keys.participant_did = owner_did_key.0.clone();
     owner_config.centralized_endpoint = format!("http://{address}");
     owner_config.did_vc_storage_path = temp_dir("owner-vc");
-    owner_config.attestation_trust_root = Some(service_signer_did);
+    owner_config.attestation_trust_root = Some(service_signer_did.clone());
     let owner = build_centralized_chain_owner_sdk_with_vault(&owner_config, owner_vault.clone())
         .await
         .unwrap();
@@ -551,7 +551,8 @@ async fn full_centralized_governance_and_anchor_flow() {
         .json()
         .await
         .unwrap();
-    assert_eq!(snapshot["version"], "chain-owner-snapshot/1");
+    assert_eq!(snapshot["manifest"]["version"], "chain-owner-snapshot/2");
+    assert_eq!(snapshot["signer"], service_signer_did);
     assert!(snapshot["state"]["anchors"].as_object().unwrap().len() >= 2);
 
     // Restore removes an anchor created after the snapshot and appends a restore audit.

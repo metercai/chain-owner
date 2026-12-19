@@ -29,7 +29,7 @@ use chain_owner_sdk::{BusinessType, ChainOwnerError, ChainRole, RegistrationFiel
 use chain_sdk::{
     AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor, DidRecord, EventData,
     ParticipantRecord, ServiceDidBinding, ServiceDidRole, ServiceIdentity, ServiceIdentityState,
-    ServiceKind,
+    ServiceKind, verify_did_key_signature,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1922,18 +1922,35 @@ async fn audit_head(State(state): ApiState) -> Json<Value> {
     Json(json!({"head": state.audit_head().await}))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct Snapshot {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SnapshotManifest {
     version: String,
     exported_at: u64,
-    state: ServiceState,
     state_hash: String,
     audit_head: String,
+    audit_id: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Snapshot {
+    manifest: SnapshotManifest,
+    state: ServiceState,
     audit: Vec<AuditEntry>,
+    signer: String,
+    signature: String,
+}
+
+fn snapshot_signing_input(manifest: &SnapshotManifest) -> Result<Vec<u8>, ApiError> {
+    let canonical = chain_sdk::canonical_json(manifest)
+        .map_err(|error| ApiError::internal(format!("snapshot manifest: {error}")))?;
+    let mut input = b"ChainOwnerSnapshot-v2\n".to_vec();
+    input.extend_from_slice(&canonical);
+    Ok(input)
 }
 
 async fn snapshot(State(state): ApiState, headers: HeaderMap) -> Result<Json<Snapshot>, ApiError> {
     require_admin(&state, &headers)?;
+    let signer = require_attestation(&state)?;
     let snapshot_state = state.snapshot().await;
     let audit = if state.config.snapshot.include_audit {
         state.db.list_all_audit()?
@@ -1941,13 +1958,23 @@ async fn snapshot(State(state): ApiState, headers: HeaderMap) -> Result<Json<Sna
         Vec::new()
     };
     let state_hash = snapshot_state.hash();
-    Ok(Json(Snapshot {
-        version: "chain-owner-snapshot/1".into(),
+    let audit_head = state.audit_head().await;
+    let audit_id = state.db.latest_audit_id()?;
+    let manifest = SnapshotManifest {
+        version: "chain-owner-snapshot/2".into(),
         exported_at: now_unix(),
-        state: snapshot_state,
         state_hash,
-        audit_head: state.audit_head().await,
+        audit_head,
+        audit_id,
+    };
+    let signature = signer.sign(&snapshot_signing_input(&manifest)?).await?;
+    state.db.raise_snapshot_floor(audit_id)?;
+    Ok(Json(Snapshot {
+        manifest,
+        state: snapshot_state,
         audit,
+        signer: signer.signer_did().to_string(),
+        signature: hex::encode(signature),
     }))
 }
 
@@ -1958,28 +1985,67 @@ async fn restore(
 ) -> Result<StatusCode, ApiError> {
     require_admin(&state, &headers)?;
     let snapshot: Snapshot = parse_body(&body)?;
-    if snapshot.version != "chain-owner-snapshot/1" {
+    let signer = require_attestation(&state)?;
+    if snapshot.manifest.version != "chain-owner-snapshot/2" {
         return Err(ApiError::invalid("unsupported snapshot version"));
     }
+    if snapshot.signer != signer.signer_did() {
+        return Err(ApiError::unprocessable(
+            "INVALID_SNAPSHOT_SIGNATURE",
+            "snapshot signer does not match the configured attestation signer",
+        ));
+    }
+    let signature = hex::decode(&snapshot.signature).map_err(|error| {
+        ApiError::unprocessable(
+            "INVALID_SNAPSHOT_SIGNATURE",
+            format!("invalid snapshot signature hex: {error}"),
+        )
+    })?;
+    if !verify_did_key_signature(
+        &snapshot.signer,
+        &snapshot_signing_input(&snapshot.manifest)?,
+        &signature,
+    ) {
+        return Err(ApiError::unprocessable(
+            "INVALID_SNAPSHOT_SIGNATURE",
+            "snapshot manifest signature mismatch",
+        ));
+    }
     let computed = snapshot.state.hash();
-    if computed != snapshot.state_hash {
+    if computed != snapshot.manifest.state_hash {
         return Err(ApiError::invalid("snapshot state_hash mismatch"));
     }
     if !snapshot.audit.is_empty() {
-        crate::audit::verify_chain(&snapshot.audit, &snapshot.audit_head)
+        crate::audit::verify_chain(&snapshot.audit, &snapshot.manifest.audit_head)
             .map_err(ApiError::invalid)?;
-        if let Some(last) = snapshot.audit.last()
-            && last.state_hash_after != snapshot.state_hash
-        {
-            return Err(ApiError::invalid(
-                "snapshot state_hash does not match the audit chain head",
-            ));
+        if let Some(last) = snapshot.audit.last() {
+            if last.state_hash_after != snapshot.manifest.state_hash {
+                return Err(ApiError::invalid(
+                    "snapshot state_hash does not match the audit chain head",
+                ));
+            }
+            if last.id as u64 != snapshot.manifest.audit_id {
+                return Err(ApiError::invalid(
+                    "snapshot audit_id does not match the audit chain head",
+                ));
+            }
         }
+    }
+    let floor = state.db.snapshot_floor()?;
+    if snapshot.manifest.audit_id < floor {
+        return Err(ApiError::conflict(
+            "SNAPSHOT_HEAD_REGRESSION",
+            format!(
+                "snapshot audit_id {} is older than the monotonic floor {floor}",
+                snapshot.manifest.audit_id
+            ),
+        ));
     }
     snapshot
         .state
         .validate_invariants(&state.config.service.root_controller)
         .map_err(ApiError::invalid)?;
+    state.db.raise_snapshot_floor(snapshot.manifest.audit_id)?;
     let mut guard = state.state.write().await;
     let before_hash = guard.hash();
     *guard = snapshot.state;
@@ -1991,7 +2057,10 @@ async fn restore(
         "restore".into(),
         "admin".into(),
         "service:admin".into(),
-        json!({"version": snapshot.version}),
+        json!({
+            "version": snapshot.manifest.version,
+            "audit_id": snapshot.manifest.audit_id
+        }),
         AuditResult::Success,
         before_hash,
         after_hash.clone(),

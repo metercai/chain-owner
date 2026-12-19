@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.4.0-rc.12)
+# Centralized Chain Service Contract (v0.4.0-rc.13)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.4.0-rc.12; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.13; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.4.0-rc.8; `chain-owner-sdk` v0.4.0-rc.12; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.8; `chain-owner-sdk` v0.4.0-rc.13; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -176,8 +176,8 @@ field. Status/code handling:
 | 401 | `UNAUTHORIZED`: missing/invalid request signature or headers; `REQUEST_EXPIRED`, `INVALID_REQUEST_NONCE`, `REQUEST_AUTH_VERSION_UNSUPPORTED` |
 | 403 | `UNAUTHORIZED`: authenticated signer lacks the required role or root permission; `DOMAIN_NOT_AUTHORIZED` for scoped anchor domains |
 | 404 | Resource-specific code: `ANCHOR_NOT_FOUND`, `PARTICIPANT_NOT_FOUND`, `DID_NOT_FOUND`, `SERVICE_NOT_FOUND`, `SERVICE_AUTHORITY_NOT_FOUND`, `SERVICE_BINDING_NOT_FOUND` |
-| 409 | State conflict: for example `ANCHOR_REVOKED`, `ANCHOR_PERMANENT`, `ANCHOR_TYPE_NOT_REGISTERED`, `DID_ALREADY_BOUND`, `DID_ALREADY_EXISTS`, `PARTICIPANT_ID_MISMATCH`, `PARTICIPANT_INACTIVE`, `REQUEST_REPLAY`, `SERVICE_ALREADY_EXISTS`, `SERVICE_NOT_ACTIVE` |
-| 422 | Proof or credential validation: `INVALID_DID_SIGNATURE`, `INVALID_OPERATOR_SIGNATURE`, `INVALID_DELEGATION_SIGNATURE`, `INVALID_AUTHORITY_DELEGATION`, `PROOF_EXPIRED`, `PROOF_REPLAY`, `INVALID_PROOF`, `INVALID_SERVICE_BINDING` |
+| 409 | State conflict: for example `ANCHOR_REVOKED`, `ANCHOR_PERMANENT`, `ANCHOR_TYPE_NOT_REGISTERED`, `DID_ALREADY_BOUND`, `DID_ALREADY_EXISTS`, `PARTICIPANT_ID_MISMATCH`, `PARTICIPANT_INACTIVE`, `REQUEST_REPLAY`, `SERVICE_ALREADY_EXISTS`, `SERVICE_NOT_ACTIVE`, `SNAPSHOT_HEAD_REGRESSION` |
+| 422 | Proof or credential validation: `INVALID_DID_SIGNATURE`, `INVALID_OPERATOR_SIGNATURE`, `INVALID_DELEGATION_SIGNATURE`, `INVALID_AUTHORITY_DELEGATION`, `INVALID_SNAPSHOT_SIGNATURE`, `PROOF_EXPIRED`, `PROOF_REPLAY`, `INVALID_PROOF`, `INVALID_SERVICE_BINDING` |
 | 500 | `INTERNAL` or `CONFIG` |
 | 503 | `UNAVAILABLE` (admin token not configured), `ATTESTATION_UNAVAILABLE` (no attestation signer), or `DID_WEB_RESOLUTION_FAILED` (did:web resolution failed during proof binding) |
 
@@ -594,18 +594,39 @@ audit chain and head are verified at startup; a restore also verifies the chain 
 entries are included and checks that the final audit state hash equals the snapshot
 state hash.
 
-`POST /snapshot` returns:
+`POST /snapshot` requires the configured G8 attestation signer and returns:
 
 ```json
-{"version":"chain-owner-snapshot/1","exported_at":123,"state":{},"state_hash":"sha256:...","audit_head":"...","audit":[]}
+{
+  "manifest": {
+    "version": "chain-owner-snapshot/2",
+    "exported_at": 123,
+    "state_hash": "sha256:...",
+    "audit_head": "sha256:...",
+    "audit_id": 7
+  },
+  "state": {},
+  "audit": [],
+  "signer": "did:key:...",
+  "signature": "<lowercase hex Ed25519 signature>"
+}
 ```
 
-Audit entries are included when `[snapshot].include_audit` is true. `POST /restore`
-requires that version string, recomputes and compares `state_hash`, verifies the audit
-chain when entries are included, checks state/audit linkage, and validates root,
-participant-index and anchor-sequence invariants of the restored state. It replaces
-the state and appends a `restore` audit entry authored by `admin`/`service:admin`.
-`/genesis` exports
+The signature covers `ChainOwnerSnapshot-v2\n` followed by canonical JSON of the
+manifest. The `audit` array is included when `[snapshot].include_audit` is true.
+Creating a snapshot raises a persistent monotonic floor to the snapshot's `audit_id`
+(in SQLite `meta`, outside state/snapshots).
+
+`POST /restore` requires a configured signer, the exact current signer DID,
+`chain-owner-snapshot/2`, a valid manifest signature, matching `state_hash`, an audit
+chain check when entries are included (including matching the final audit id/state
+hash), and validates the restored state invariants. A manifest whose `audit_id` is
+below the persistent floor is rejected with 409 `SNAPSHOT_HEAD_REGRESSION`; a bad
+signature is 422 `INVALID_SNAPSHOT_SIGNATURE`. Successful restore raises the floor to
+at least the manifest `audit_id`, replaces the state, and appends a `restore` audit
+entry authored by `admin`/`service:admin`. `chain-owner-snapshot/1` snapshots are not
+accepted. `POST /snapshot` and `/restore` return 503 `ATTESTATION_UNAVAILABLE` when no
+signer is configured. `/genesis` exports
 participants, both participant indexes, `next_participant_id`, anchors and anchor-type
 strings.
 
@@ -672,5 +693,6 @@ R3 audit limitations still open in this pre-release:
   hook, and the registration signing input still does not cover its timestamp; local
   Mock/Embedded surfaces do not resolve did:web (the authoritative service does);
 
-- snapshots/restores are admin-token authenticated, unsigned by the service and can
-  roll state back; restore provenance is not anchored externally.
+- snapshots/restores are admin-token authenticated and service-signed with a persistent
+  monotonic snapshot floor; rollback to the latest issued snapshot is still possible,
+  and the floor is not anchored to an external monitor.

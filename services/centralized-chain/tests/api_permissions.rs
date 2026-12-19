@@ -1118,6 +1118,88 @@ async fn idempotent_create_anchor_survives_snapshot_and_restore() {
 }
 
 #[tokio::test]
+async fn snapshot_signature_and_monotonic_floor() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        email_anchor_body(None),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let client = reqwest::Client::new();
+    let first: Value = client
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["manifest"]["version"], "chain-owner-snapshot/2");
+    assert!(!first["signature"].as_str().unwrap().is_empty());
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        email_anchor_body(None),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let second: Value = client
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let restore_old = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&first)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_old.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = restore_old.json().await.unwrap();
+    assert_eq!(error["code"], "SNAPSHOT_HEAD_REGRESSION");
+
+    let restore_current = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&second)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_current.status(), reqwest::StatusCode::OK);
+
+    let mut tampered = second;
+    tampered["signature"] = json!("00".repeat(64));
+    let restore_tampered = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&tampered)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        restore_tampered.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let error: Value = restore_tampered.json().await.unwrap();
+    assert_eq!(error["code"], "INVALID_SNAPSHOT_SIGNATURE");
+}
+
+#[tokio::test]
 async fn idempotent_create_anchor_survives_restart() {
     let dir = tempfile::tempdir().unwrap();
     let storage_url = format!(
