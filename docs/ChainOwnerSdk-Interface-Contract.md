@@ -1,10 +1,10 @@
-# ChainOwnerSdk Interface Contract (v0.4.0-rc.3)
+# ChainOwnerSdk Interface Contract (v0.4.0-rc.4)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.4.0-rc.3 |
+| Package | `chain-owner-sdk` v0.4.0-rc.4 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
-| Dependencies | `chain-sdk` v0.4.0-rc.4; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.5; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
 
 ## 1. Position and Boundaries

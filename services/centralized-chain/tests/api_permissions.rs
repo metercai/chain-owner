@@ -191,11 +191,28 @@ async fn post(
     path: &str,
     body: Value,
 ) -> reqwest::Response {
-    let canonical = chain_sdk::canonical_json(&body).unwrap();
-    let mut payload = Vec::new();
-    payload.extend_from_slice(op.as_bytes());
-    payload.push(b'\n');
-    payload.extend_from_slice(&canonical);
+    let timestamp = chain_sdk::request_auth::current_request_timestamp();
+    let nonce = chain_sdk::request_auth::generate_request_nonce().unwrap();
+    let signature = sign_request(fixture, key, op, path, &body, timestamp, &nonce).await;
+    signed_http(fixture, key, op, path, &body, &signature, timestamp, &nonce)
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn sign_request(
+    fixture: &Fixture,
+    key: &KeyId,
+    op: &str,
+    path: &str,
+    body: &Value,
+    timestamp: u64,
+    nonce: &str,
+) -> String {
+    let canonical = chain_sdk::canonical_json(body).unwrap();
+    let payload = chain_sdk::request_auth::request_signing_input(
+        "POST", path, op, timestamp, nonce, &canonical,
+    );
     let signature = fixture
         .vault
         .sign_checked(
@@ -207,15 +224,29 @@ async fn post(
         .await
         .unwrap()
         .0;
+    hex::encode(signature)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn signed_http(
+    fixture: &Fixture,
+    key: &KeyId,
+    op: &str,
+    path: &str,
+    body: &Value,
+    signature: &str,
+    timestamp: u64,
+    nonce: &str,
+) -> reqwest::RequestBuilder {
     reqwest::Client::new()
         .post(format!("{}{path}", fixture.base))
+        .header("x-chain-version", "2")
+        .header("x-chain-timestamp", timestamp.to_string())
+        .header("x-chain-nonce", nonce)
         .header("x-chain-signer", &key.0)
-        .header("x-chain-signature", hex::encode(signature))
+        .header("x-chain-signature", signature)
         .header("x-chain-op", op)
-        .json(&body)
-        .send()
-        .await
-        .unwrap()
+        .json(body)
 }
 
 #[tokio::test]
@@ -404,8 +435,13 @@ async fn invalid_signature_is_rejected() {
     let fixture = fixture().await;
     let body = json!({"anchor_type": {"kind": "EmailBinding"}, "payload_hash": "blake2b:aa", "valid_until": 0});
     let canonical = chain_sdk::canonical_json(&body).unwrap();
+    let timestamp = chain_sdk::request_auth::current_request_timestamp();
+    let nonce = chain_sdk::request_auth::generate_request_nonce().unwrap();
     let response = reqwest::Client::new()
         .post(format!("{}/anchors", fixture.base))
+        .header("x-chain-version", "2")
+        .header("x-chain-timestamp", timestamp.to_string())
+        .header("x-chain-nonce", nonce)
         .header("x-chain-signer", &fixture.issuer.0)
         .header("x-chain-signature", "00".repeat(64))
         .header("x-chain-op", "create_anchor")
@@ -414,6 +450,184 @@ async fn invalid_signature_is_rejected() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn v1_write_signature_is_rejected() {
+    let fixture = fixture().await;
+    let body = email_anchor_body(None);
+    let canonical = chain_sdk::canonical_json(&body).unwrap();
+    let mut payload = b"create_anchor\n".to_vec();
+    payload.extend_from_slice(&canonical);
+    let signature = fixture
+        .vault
+        .sign_checked(
+            &fixture.issuer,
+            &payload,
+            KeyNamespace::ChainAccount,
+            KeyAlgorithm::Sr25519,
+        )
+        .await
+        .unwrap()
+        .0;
+    let response = reqwest::Client::new()
+        .post(format!("{}/anchors", fixture.base))
+        .header("x-chain-signer", &fixture.issuer.0)
+        .header("x-chain-signature", hex::encode(signature))
+        .header("x-chain-op", "create_anchor")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn request_nonce_replay_is_rejected() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let body = email_anchor_body(None);
+    let timestamp = chain_sdk::request_auth::current_request_timestamp();
+    let nonce = chain_sdk::request_auth::generate_request_nonce().unwrap();
+    let signature = sign_request(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        &body,
+        timestamp,
+        &nonce,
+    )
+    .await;
+    let first = signed_http(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        &body,
+        &signature,
+        timestamp,
+        &nonce,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(first.status(), reqwest::StatusCode::CREATED);
+    let second = signed_http(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        &body,
+        &signature,
+        timestamp,
+        &nonce,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(second.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = second.json().await.unwrap();
+    assert_eq!(error["code"], "REQUEST_REPLAY");
+}
+
+#[tokio::test]
+async fn request_signature_binds_path_and_timestamp() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let first = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        email_anchor_body(None),
+    )
+    .await;
+    assert_eq!(first.status(), reqwest::StatusCode::CREATED);
+    let first_id = first.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        email_anchor_body(None),
+    )
+    .await;
+    assert_eq!(second.status(), reqwest::StatusCode::CREATED);
+    let second_id = second.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let body = json!({});
+    let timestamp = chain_sdk::request_auth::current_request_timestamp();
+    let nonce = chain_sdk::request_auth::generate_request_nonce().unwrap();
+    let first_path = format!("/anchors/{first_id}/revoke");
+    let second_path = format!("/anchors/{second_id}/revoke");
+    let signature = sign_request(
+        &fixture,
+        &fixture.issuer,
+        "revoke_anchor",
+        &first_path,
+        &body,
+        timestamp,
+        &nonce,
+    )
+    .await;
+    let response = signed_http(
+        &fixture,
+        &fixture.issuer,
+        "revoke_anchor",
+        &second_path,
+        &body,
+        &signature,
+        timestamp,
+        &nonce,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let record: Value = reqwest::get(format!("{}/anchors/{second_id}", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(record["revoked"], false);
+
+    let expired_timestamp = timestamp.saturating_sub(301);
+    let nonce = chain_sdk::request_auth::generate_request_nonce().unwrap();
+    let body = email_anchor_body(None);
+    let signature = sign_request(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        &body,
+        expired_timestamp,
+        &nonce,
+    )
+    .await;
+    let response = signed_http(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        &body,
+        &signature,
+        expired_timestamp,
+        &nonce,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "REQUEST_EXPIRED");
 }
 
 #[tokio::test]

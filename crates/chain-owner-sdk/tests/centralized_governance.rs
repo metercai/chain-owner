@@ -112,12 +112,39 @@ fn verify_request(request: &wiremock::Request, public: &[u8; 32], op: &str) -> s
             .unwrap(),
     )
     .unwrap();
+    assert_eq!(
+        request
+            .headers
+            .get("x-chain-version")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "2"
+    );
+    let timestamp: u64 = request
+        .headers
+        .get("x-chain-timestamp")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let nonce = request
+        .headers
+        .get("x-chain-nonce")
+        .unwrap()
+        .to_str()
+        .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
     let canonical = chain_sdk::canonical_json(&body).unwrap();
-    let mut payload = Vec::new();
-    payload.extend_from_slice(op.as_bytes());
-    payload.push(b'\n');
-    payload.extend_from_slice(&canonical);
+    let payload = chain_sdk::request_auth::request_signing_input(
+        "POST",
+        request.url.path(),
+        op,
+        timestamp,
+        nonce,
+        &canonical,
+    );
     assert!(chain_sdk::keyvault_core::crypto::sr25519::verify(
         public, &payload, &signature
     ));

@@ -83,16 +83,36 @@ impl CentralizedChainOwnerSdk {
         path: &str,
         body: &T,
     ) -> Result<reqwest::Response, ChainOwnerError> {
+        let url = self.url(path)?;
+        let path_and_query = match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_owned(),
+        };
         let canonical = chain_sdk::canonical_json(body)?;
-        let mut payload = Vec::with_capacity(op.len() + 1 + canonical.len());
-        payload.extend_from_slice(op.as_bytes());
-        payload.push(b'\n');
-        payload.extend_from_slice(&canonical);
+        let timestamp = chain_sdk::request_auth::current_request_timestamp();
+        let nonce = chain_sdk::request_auth::generate_request_nonce()?;
+        let payload = chain_sdk::request_auth::request_signing_input(
+            "POST",
+            &path_and_query,
+            op,
+            timestamp,
+            &nonce,
+            &canonical,
+        );
         let signature = self.keys.sign_extrinsic(&payload).await?;
         let response = self
             .http
-            .post(self.url(path)?)
+            .post(url)
             .header("content-type", "application/json")
+            .header(
+                chain_sdk::request_auth::HEADER_VERSION,
+                chain_sdk::request_auth::REQUEST_AUTH_VERSION,
+            )
+            .header(
+                chain_sdk::request_auth::HEADER_TIMESTAMP,
+                timestamp.to_string(),
+            )
+            .header(chain_sdk::request_auth::HEADER_NONCE, nonce)
             .header("x-chain-signer", &self.keys.chain_account.0)
             .header("x-chain-signature", hex::encode(&signature.0))
             .header("x-chain-op", op)

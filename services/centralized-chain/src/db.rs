@@ -17,6 +17,8 @@ use crate::state::State;
 /// Keep consumed proof identities longer than a proof can remain time-valid
 /// (the governance proofs use a ±300 s clock-skew window).
 const CONSUMED_PROOF_RETENTION_SECS: u64 = 600;
+/// Consumed request nonces must outlive the ±300 s request acceptance window.
+const CONSUMED_REQUEST_NONCE_RETENTION_SECS: u64 = 600;
 
 /// SQLite-backed store.
 pub struct Db {
@@ -91,6 +93,39 @@ impl Db {
             row.get(0)
         })?;
         Ok(id)
+    }
+
+    /// Consume an authenticated request nonce for `signer`.
+    pub fn consume_request_nonce(
+        &self,
+        signer: &str,
+        nonce: &str,
+        request_timestamp: u64,
+    ) -> Result<(), ApiError> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction()?;
+        let now = now_unix();
+        transaction.execute(
+            "DELETE FROM consumed_request_nonces WHERE expires_at < ?1",
+            params![now as i64],
+        )?;
+        let inserted = transaction.execute(
+            "INSERT OR IGNORE INTO consumed_request_nonces
+             (signer, nonce, expires_at) VALUES (?1, ?2, ?3)",
+            params![
+                signer,
+                nonce,
+                request_timestamp.saturating_add(CONSUMED_REQUEST_NONCE_RETENTION_SECS) as i64
+            ],
+        )?;
+        if inserted == 0 {
+            return Err(ApiError::conflict(
+                "REQUEST_REPLAY",
+                "request nonce was already consumed",
+            ));
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Persist state and optionally append one audit entry in a transaction.
@@ -285,6 +320,12 @@ fn migrate(conn: &Connection) -> Result<(), ApiError> {
          CREATE TABLE IF NOT EXISTS consumed_governance_proofs (
             proof_hash TEXT PRIMARY KEY,
             consumed_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS consumed_request_nonces (
+            signer TEXT NOT NULL,
+            nonce TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            PRIMARY KEY (signer, nonce)
          );",
     )
     .map_err(|error| ApiError::config(format!("migrate: {error}")))

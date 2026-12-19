@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, OriginalUri, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -131,6 +131,12 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default()
+}
+
+fn request_target(uri: &axum::http::Uri) -> &str {
+    uri.path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or_else(|| uri.path())
 }
 
 fn parse_body<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
@@ -582,9 +588,18 @@ fn validate_subject(
 async fn create_anchor(
     State(state): ApiState,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let actor = authenticate(&state, &headers, "create_anchor", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "create_anchor",
+        &body,
+    )
+    .await?;
     ensure_issuer(&actor)?;
     let request: CreateAnchorBody = parse_body(&body)?;
     if let Some(issuer_did) = request.issuer_did.as_deref()
@@ -758,9 +773,18 @@ async fn revoke_anchor(
     State(state): ApiState,
     Path(anchor_id): Path<String>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let actor = authenticate(&state, &headers, "revoke_anchor", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "revoke_anchor",
+        &body,
+    )
+    .await?;
     ensure_issuer(&actor)?;
     let actor_id = actor.id();
     let is_root = actor.role() == ChainRole::ChainOwner;
@@ -805,9 +829,18 @@ async fn renew_anchor(
     State(state): ApiState,
     Path(anchor_id): Path<String>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let actor = authenticate(&state, &headers, "renew_anchor", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "renew_anchor",
+        &body,
+    )
+    .await?;
     ensure_issuer(&actor)?;
     let actor_id = actor.id();
     let is_root = actor.role() == ChainRole::ChainOwner;
@@ -977,9 +1010,18 @@ async fn next_participant_id(State(state): ApiState) -> Json<NextParticipantIdRe
 async fn register_participant(
     State(state): ApiState,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let actor = authenticate(&state, &headers, "register_participant", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "register_participant",
+        &body,
+    )
+    .await?;
     ensure_root(&state, &actor)?;
     let request: RegisterParticipantBody = parse_body(&body)?;
     let signature = decode_signature_hex(&request.did_signature)?;
@@ -1056,9 +1098,18 @@ async fn deactivate_participant(
     State(state): ApiState,
     Path(participant_id): Path<u32>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let actor = authenticate(&state, &headers, "deactivate_participant", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "deactivate_participant",
+        &body,
+    )
+    .await?;
     ensure_root(&state, &actor)?;
     if participant_id == actor.id() {
         return Err(ApiError::invalid("cannot deactivate the root chain owner"));
@@ -1098,9 +1149,18 @@ async fn update_domains(
     State(state): ApiState,
     Path(participant_id): Path<u32>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let actor = authenticate(&state, &headers, "update_authorized_domains", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "update_authorized_domains",
+        &body,
+    )
+    .await?;
     ensure_self_or_root(&state, &actor, participant_id)?;
     let request: DomainsBody = parse_body(&body)?;
     commit(
@@ -1140,9 +1200,18 @@ async fn update_controller_did(
     State(state): ApiState,
     Path(participant_id): Path<u32>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let actor = authenticate(&state, &headers, "update_controller_did", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "update_controller_did",
+        &body,
+    )
+    .await?;
     ensure_self_or_root(&state, &actor, participant_id)?;
     let request: ControllerDidBody = parse_body(&body)?;
     let new_did = request
@@ -1193,9 +1262,18 @@ async fn force_controller_did(
     State(state): ApiState,
     Path(participant_id): Path<u32>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let actor = authenticate(&state, &headers, "force_update_controller_did", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "force_update_controller_did",
+        &body,
+    )
+    .await?;
     ensure_root(&state, &actor)?;
     let request: ForceUpdateControllerDidBody = parse_body(&body)?;
     let signature = decode_signature_hex(&request.new_did_signature)?;
@@ -1236,9 +1314,18 @@ async fn update_operator(
     State(state): ApiState,
     Path(participant_id): Path<u32>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let actor = authenticate(&state, &headers, "update_operator", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "update_operator",
+        &body,
+    )
+    .await?;
     ensure_root(&state, &actor)?;
     let request: UpdateOperatorBody = parse_body(&body)?;
     let signature = decode_signature_hex(&request.new_operator_signature)?;
@@ -1367,9 +1454,18 @@ fn update_operator_index(
 async fn register_anchor_type(
     State(state): ApiState,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let actor = authenticate(&state, &headers, "register_anchor_type", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "register_anchor_type",
+        &body,
+    )
+    .await?;
     ensure_root(&state, &actor)?;
     let request: RegisterAnchorTypeBody = parse_body(&body)?;
     let anchor_type = request.anchor_type.clone();
@@ -1396,9 +1492,18 @@ async fn register_anchor_type(
 async fn register_business_type(
     State(state): ApiState,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let actor = authenticate(&state, &headers, "register_business_type", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "register_business_type",
+        &body,
+    )
+    .await?;
     ensure_root(&state, &actor)?;
     #[derive(Deserialize)]
     struct Body {
@@ -1431,9 +1536,18 @@ async fn register_business_type(
 async fn submit_delegated_anchor(
     State(state): ApiState,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let actor = authenticate(&state, &headers, "submit_delegated_anchor", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "submit_delegated_anchor",
+        &body,
+    )
+    .await?;
     ensure_root(&state, &actor)?;
     let request: DelegatedAnchorBody = parse_body(&body)?;
     let authorization = decode_signature_hex(&request.authorization_signature)?;
@@ -1579,9 +1693,18 @@ struct CreateDidBody {
 async fn create_did(
     State(state): ApiState,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let actor = authenticate(&state, &headers, "create_did", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "create_did",
+        &body,
+    )
+    .await?;
     let request: CreateDidBody = parse_body(&body)?;
     if actor.did() != request.did {
         ensure_root(&state, &actor)?;
@@ -1627,9 +1750,18 @@ async fn update_did(
     State(state): ApiState,
     Path(did): Path<String>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let actor = authenticate(&state, &headers, "update_did", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "update_did",
+        &body,
+    )
+    .await?;
     if actor.did() != did {
         ensure_root(&state, &actor)?;
     }
@@ -1662,9 +1794,18 @@ async fn delete_did(
     State(state): ApiState,
     Path(did): Path<String>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let actor = authenticate(&state, &headers, "delete_did", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "delete_did",
+        &body,
+    )
+    .await?;
     if actor.did() != did {
         ensure_root(&state, &actor)?;
     }
@@ -1929,9 +2070,18 @@ fn registry_record(identity: &ServiceIdentity) -> ServiceRegistryRecord {
 async fn approve_platform_authority(
     State(state): ApiState,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let actor = authenticate(&state, &headers, "approve_platform_authority", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "approve_platform_authority",
+        &body,
+    )
+    .await?;
     ensure_root(&state, &actor)?;
     let request: RegisterServiceAuthorityBody = parse_body(&body)?;
     chain_sdk::keyvault_core::crypto::ss58_to_account_id(&request.operator)
@@ -2007,9 +2157,18 @@ async fn get_service_authority(
 async fn register_service(
     State(state): ApiState,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let actor = authenticate(&state, &headers, "register_service", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "register_service",
+        &body,
+    )
+    .await?;
     let request: RegisterServiceBody = parse_body(&body)?;
     if request.service_id.trim().is_empty() {
         return Err(ApiError::invalid("service_id must not be empty"));
@@ -2065,9 +2224,18 @@ async fn register_service_did(
     State(state): ApiState,
     Path(service_id): Path<String>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let actor = authenticate(&state, &headers, "register_service_did", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "register_service_did",
+        &body,
+    )
+    .await?;
     let request: RegisterServiceDidBody = parse_body(&body)?;
     let credential = request.credential.clone();
     credential
@@ -2217,9 +2385,18 @@ async fn revoke_service_did(
     State(state): ApiState,
     Path((service_id, did)): Path<(String, String)>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let actor = authenticate(&state, &headers, "revoke_service_did", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "revoke_service_did",
+        &body,
+    )
+    .await?;
     let snapshot = state.snapshot().await;
     let identity = snapshot
         .service_identities
@@ -2291,9 +2468,18 @@ async fn revoke_service(
     State(state): ApiState,
     Path(service_id): Path<String>,
     headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let actor = authenticate(&state, &headers, "revoke_service", &body).await?;
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "revoke_service",
+        &body,
+    )
+    .await?;
     ensure_root(&state, &actor)?;
     let path_service_id = service_id.clone();
     commit(
