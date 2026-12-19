@@ -522,7 +522,8 @@ SQLite stores one canonical state document, the audit table and a metadata table
 the current audit head. Successful writes update the state document and append the
 audit entry (and head) in one SQLite transaction. `[storage].backend` must be
 `sqlite`; there is no multi-instance or HA storage. Startup loads persisted state; it
-does not re-verify the stored state hash or the full audit chain.
+verifies the stored state hash, the full audit chain/head and basic state invariants
+before serving (§2).
 
 Each audit entry is:
 
