@@ -15,6 +15,7 @@ use chain_sdk::{
 
 use crate::authority::PlatformAuthorityDelegation;
 use crate::config::{ChainOwnerConfig, IssuerPolicy};
+use crate::did_web::{ControllerDidResolver, verify_controller_signer_binding};
 use crate::error::ChainOwnerError;
 use crate::governance::{
     build_delegated_anchor_record, build_participant_record, delegated_anchor_payload_hash,
@@ -44,6 +45,7 @@ pub struct MockChainOwnerSdk {
     policy: IssuerPolicy,
     service_registry: Arc<Mutex<MockServiceRegistry>>,
     consumed_proofs: Arc<Mutex<BTreeSet<String>>>,
+    controller_resolver: Option<Arc<dyn ControllerDidResolver>>,
 }
 
 #[derive(Default)]
@@ -58,6 +60,7 @@ pub(crate) fn build_with_vault(
     config: &ChainOwnerConfig,
     vault: Arc<dyn KeyVault>,
     state: Option<MockState>,
+    controller_resolver: Option<Arc<dyn ControllerDidResolver>>,
 ) -> Result<Arc<dyn ChainOwnerSdk>, ChainOwnerError> {
     let mut state = state.unwrap_or_default();
     seed_owner(&mut state, &config.owner);
@@ -87,6 +90,7 @@ pub(crate) fn build_with_vault(
         policy: config.policy.clone(),
         service_registry: Arc::new(Mutex::new(MockServiceRegistry::default())),
         consumed_proofs: Arc::new(Mutex::new(BTreeSet::new())),
+        controller_resolver,
     }))
 }
 
@@ -154,6 +158,21 @@ impl MockChainOwnerSdk {
     }
 }
 
+impl MockChainOwnerSdk {
+    async fn verify_controller_binding(
+        &self,
+        controller_did: &str,
+        signer_did: Option<&str>,
+    ) -> Result<(), ChainOwnerError> {
+        verify_controller_signer_binding(
+            self.controller_resolver.as_deref(),
+            controller_did,
+            signer_did,
+        )
+        .await
+    }
+}
+
 #[async_trait]
 impl ChainOwnerSdk for MockChainOwnerSdk {
     fn chain_sdk(&self) -> &Arc<dyn ChainSdk> {
@@ -190,8 +209,13 @@ impl ChainOwnerSdk for MockChainOwnerSdk {
             business_types,
             authorized_domains,
         };
-        let _proof =
+        let governance_proof =
             verify_registration_proof(did_signature, &fields, now_unix(), self.max_skew())?;
+        self.verify_controller_binding(
+            &fields.controller_did,
+            governance_proof.signer_did.as_deref(),
+        )
+        .await?;
         let record = build_participant_record(&fields)?;
         let proof_fp = proof_fingerprint(did_signature);
         let consumed_proofs = Arc::clone(&self.consumed_proofs);
@@ -363,6 +387,8 @@ impl ChainOwnerSdk for MockChainOwnerSdk {
                 "proof new_controller_did does not match request".into(),
             ));
         }
+        self.verify_controller_binding(new_controller_did, proof.signer_did.as_deref())
+            .await?;
         let proof_fp = proof_fingerprint(&request.new_did_signature);
         let consumed_proofs = Arc::clone(&self.consumed_proofs);
         self.state

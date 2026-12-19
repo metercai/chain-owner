@@ -27,6 +27,44 @@ pub trait ControllerDidResolver: Send + Sync {
     ) -> Result<Vec<String>, ChainOwnerError>;
 }
 
+/// Verify a governance proof signer against its target controller.
+///
+/// `did:key` controllers are already bound by the pure proof verifiers. A
+/// `did:web` controller requires a resolver and a proof signer listed in the
+/// resolved document's `authentication` methods. Other DID methods are
+/// rejected. A resolver failure or an absent resolver is reported as
+/// [`ChainOwnerError::DidWebResolution`].
+pub async fn verify_controller_signer_binding(
+    resolver: Option<&dyn ControllerDidResolver>,
+    controller_did: &str,
+    signer_did: Option<&str>,
+) -> Result<(), ChainOwnerError> {
+    if controller_did.starts_with("did:key:") {
+        return Ok(());
+    }
+    if !controller_did.starts_with("did:web:") {
+        return Err(ChainOwnerError::InvalidDidSignature(
+            "controller DID must be did:web or did:key".into(),
+        ));
+    }
+    let signer_did = signer_did.ok_or_else(|| {
+        ChainOwnerError::InvalidDidSignature("proof is missing signer_did".into())
+    })?;
+    let resolver = resolver.ok_or_else(|| {
+        ChainOwnerError::DidWebResolution(format!(
+            "no did:web controller resolver is configured for {controller_did}"
+        ))
+    })?;
+    let signers = resolver.authorized_signer_dids(controller_did).await?;
+    if signers.iter().any(|signer| signer == signer_did) {
+        Ok(())
+    } else {
+        Err(ChainOwnerError::InvalidDidSignature(
+            "proof signer is not an authorized did:web authentication key".into(),
+        ))
+    }
+}
+
 /// Extract authorized did:key signers from a resolved did:web document.
 pub fn authorized_did_web_signer_dids(
     document: &DidDocument,
@@ -109,6 +147,29 @@ mod tests {
         let doc = document(controller, key);
         let signers = authorized_did_web_signer_dids(&doc, controller).unwrap();
         assert_eq!(signers, vec![encode_did_key(&key)]);
+    }
+
+    #[tokio::test]
+    async fn local_binding_requires_a_resolver_for_did_web() {
+        assert!(
+            verify_controller_signer_binding(None, "did:key:z6MkAny", Some("did:key:z6MkAny"))
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            verify_controller_signer_binding(
+                None,
+                "did:web:controller.example",
+                Some("did:key:z6MkAny")
+            )
+            .await,
+            Err(ChainOwnerError::DidWebResolution(_))
+        ));
+        assert!(matches!(
+            verify_controller_signer_binding(None, "did:example:other", Some("did:key:z6MkAny"))
+                .await,
+            Err(ChainOwnerError::InvalidDidSignature(_))
+        ));
     }
 
     #[test]

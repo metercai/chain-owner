@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use chain_owner_sdk::did_web::ControllerDidResolver;
 use chain_owner_sdk::governance::controller_did_rotation_signing_input;
 use chain_owner_sdk::keyvault_core::crypto::encode_did_key;
 use chain_owner_sdk::keyvault_core::{
@@ -154,6 +155,25 @@ impl GovernanceState for MemoryState {
     }
 }
 
+struct StaticResolver {
+    controller_did: String,
+    signer_did: String,
+}
+
+#[async_trait]
+impl ControllerDidResolver for StaticResolver {
+    async fn authorized_signer_dids(
+        &self,
+        controller_did: &str,
+    ) -> Result<Vec<String>, ChainOwnerError> {
+        if controller_did == self.controller_did {
+            Ok(vec![self.signer_did.clone()])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+}
+
 struct FixedActor(u32);
 
 #[async_trait]
@@ -249,4 +269,70 @@ async fn authorized_embedded_consumes_governance_proofs_once() {
         auth.force_update_controller_did(1, &new_did, &proof).await,
         Err(ChainOwnerError::ProofReplay)
     ));
+}
+
+#[tokio::test]
+async fn embedded_did_web_controller_rotation_requires_a_resolver() {
+    let state = Arc::new(MemoryState::new());
+    let owner = OwnerIdentity {
+        participant_id: 0,
+        controller_did: "did:web:identity.example.com:chain-owner".into(),
+        operator: OWNER_OPERATOR.into(),
+    };
+    let signer_vault = MemoryKeystore::new();
+    let signer_key = signer_vault
+        .generate(KeyNamespace::ParticipantDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let PublicKey::Ed25519(bytes) = signer_vault.public_key(&signer_key).await.unwrap() else {
+        panic!("expected ed25519");
+    };
+    let signer_did = encode_did_key(&bytes);
+    let new_controller_did = "did:web:new.example.com";
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let signature = signer_vault
+        .sign_checked(
+            &signer_key,
+            &controller_did_rotation_signing_input(1, new_controller_did, timestamp),
+            KeyNamespace::ParticipantDid,
+            KeyAlgorithm::Ed25519,
+        )
+        .await
+        .unwrap()
+        .0;
+    let proof =
+        build_controller_did_proof(1, new_controller_did, &signer_did, timestamp, signature)
+            .unwrap();
+
+    let without_resolver = AuthorizedEmbedded::new(
+        state.clone(),
+        owner.clone(),
+        IssuerPolicy::default(),
+        Arc::new(FixedActor(0)),
+    );
+    assert!(matches!(
+        without_resolver
+            .force_update_controller_did(1, new_controller_did, &proof)
+            .await,
+        Err(ChainOwnerError::DidWebResolution(_))
+    ));
+
+    let resolver = Arc::new(StaticResolver {
+        controller_did: new_controller_did.to_string(),
+        signer_did: signer_did.clone(),
+    });
+    let with_resolver = AuthorizedEmbedded::new(
+        state,
+        owner,
+        IssuerPolicy::default(),
+        Arc::new(FixedActor(0)),
+    )
+    .with_controller_resolver(resolver);
+    with_resolver
+        .force_update_controller_did(1, new_controller_did, &proof)
+        .await
+        .unwrap();
 }

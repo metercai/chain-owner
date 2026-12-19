@@ -37,7 +37,9 @@ pub mod wire;
 
 pub use backend::{
     build_centralized_chain_owner_sdk_with_vault, build_chain_owner_sdk,
-    build_mock_chain_owner_sdk, build_mock_chain_owner_sdk_with_state,
+    build_mock_chain_owner_sdk, build_mock_chain_owner_sdk_with_controller_resolver,
+    build_mock_chain_owner_sdk_with_state,
+    build_mock_chain_owner_sdk_with_state_and_controller_resolver,
 };
 pub use config::{ChainOwnerConfig, IssuerPolicy};
 pub use embedded::{

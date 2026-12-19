@@ -3,12 +3,16 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
+use chain_owner_sdk::did_web::ControllerDidResolver;
 use chain_owner_sdk::{
     AnchorType, BusinessType, ChainOwnerConfig, ChainOwnerError, ChainRole, IssuerPolicy,
     OwnerIdentity, RegistrationFields, build_mock_chain_owner_sdk_with_state,
+    build_mock_chain_owner_sdk_with_state_and_controller_resolver,
     governance::{
         delegated_anchor_payload_hash, normalize_registration_fields,
         operator_rotation_signing_input, registration_signing_input,
@@ -107,6 +111,38 @@ async fn sign_ed(vault: &MemoryKeystore, key: &KeyId, payload: &[u8]) -> Vec<u8>
         .0
 }
 
+#[derive(Default)]
+struct TestControllerResolver {
+    allowed: Mutex<BTreeMap<String, Vec<String>>>,
+}
+
+impl TestControllerResolver {
+    fn allow(&self, controller_did: &str, signer_did: &str) {
+        self.allowed
+            .lock()
+            .unwrap()
+            .entry(controller_did.to_string())
+            .or_default()
+            .push(signer_did.to_string());
+    }
+}
+
+#[async_trait]
+impl ControllerDidResolver for TestControllerResolver {
+    async fn authorized_signer_dids(
+        &self,
+        controller_did: &str,
+    ) -> Result<Vec<String>, ChainOwnerError> {
+        Ok(self
+            .allowed
+            .lock()
+            .unwrap()
+            .get(controller_did)
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
 async fn sign_sr(vault: &MemoryKeystore, key: &KeyId, payload: &[u8]) -> Vec<u8> {
     vault
         .sign_checked(
@@ -138,13 +174,20 @@ async fn owner_is_seeded_and_identity_exposed() {
 async fn registration_and_duplicate_rejection() {
     let (vault, chain, did) = owner_keys().await;
     let config = config(&vault, &chain, &did);
-    let sdk = build_mock_chain_owner_sdk_with_state(&config, vault.clone(), MockState::default())
-        .unwrap();
+    let resolver = Arc::new(TestControllerResolver::default());
+    let sdk = build_mock_chain_owner_sdk_with_state_and_controller_resolver(
+        &config,
+        vault.clone(),
+        MockState::default(),
+        resolver.clone(),
+    )
+    .unwrap();
 
     let participant = MemoryKeystore::new();
     let (participant_key, participant_did) = ed_identity(&participant).await;
     let (_, participant_operator) = sr_identity(&participant).await;
     let participant_config_did = "did:web:issuer.example.com";
+    resolver.allow(participant_config_did, &participant_did);
 
     let challenge = sdk
         .prepare_registration(
@@ -219,16 +262,87 @@ async fn registration_and_duplicate_rejection() {
 }
 
 #[tokio::test]
+async fn did_web_controller_requires_authorized_resolver() {
+    let (vault, chain, did) = owner_keys().await;
+    let config = config(&vault, &chain, &did);
+    let no_resolver =
+        build_mock_chain_owner_sdk_with_state(&config, vault.clone(), MockState::default())
+            .unwrap();
+
+    let participant = MemoryKeystore::new();
+    let (participant_key, participant_did) = ed_identity(&participant).await;
+    let (_, participant_operator) = sr_identity(&participant).await;
+    let fields = RegistrationFields {
+        participant_id: 1,
+        controller_did: "did:web:issuer.example.com".into(),
+        operator: participant_operator.clone(),
+        chain_role: ChainRole::Issuer,
+        business_types: vec![],
+        authorized_domains: vec![],
+    };
+    let signature = sign_ed(
+        &participant,
+        &participant_key,
+        &registration_signing_input(&fields).unwrap(),
+    )
+    .await;
+    let proof =
+        build_registration_proof(&fields, &participant_did, now_unix(), signature, None).unwrap();
+
+    let result = no_resolver
+        .register_participant(
+            &fields.controller_did,
+            &fields.operator,
+            fields.chain_role,
+            fields.business_types.clone(),
+            fields.authorized_domains.clone(),
+            &proof,
+        )
+        .await;
+    assert!(matches!(result, Err(ChainOwnerError::DidWebResolution(_))));
+
+    let resolver = Arc::new(TestControllerResolver::default());
+    let mismatch = build_mock_chain_owner_sdk_with_state_and_controller_resolver(
+        &config,
+        vault,
+        MockState::default(),
+        resolver,
+    )
+    .unwrap();
+    let result = mismatch
+        .register_participant(
+            &fields.controller_did,
+            &fields.operator,
+            fields.chain_role,
+            fields.business_types,
+            fields.authorized_domains,
+            &proof,
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(ChainOwnerError::InvalidDidSignature(_))
+    ));
+}
+
+#[tokio::test]
 async fn operator_and_controller_rotation() {
     let (vault, chain, did) = owner_keys().await;
     let config = config(&vault, &chain, &did);
-    let sdk = build_mock_chain_owner_sdk_with_state(&config, vault.clone(), MockState::default())
-        .unwrap();
+    let resolver = Arc::new(TestControllerResolver::default());
+    let sdk = build_mock_chain_owner_sdk_with_state_and_controller_resolver(
+        &config,
+        vault.clone(),
+        MockState::default(),
+        resolver.clone(),
+    )
+    .unwrap();
 
     // Register participant 1.
     let participant = MemoryKeystore::new();
     let (participant_key, participant_did) = ed_identity(&participant).await;
     let (_, participant_operator) = sr_identity(&participant).await;
+    resolver.allow("did:web:issuer.example.com", &participant_did);
     let fields = RegistrationFields {
         participant_id: 1,
         controller_did: "did:web:issuer.example.com".into(),
@@ -274,6 +388,7 @@ async fn operator_and_controller_rotation() {
     let new_did_vault = MemoryKeystore::new();
     let (new_did_key, new_did) = ed_identity(&new_did_vault).await;
     let new_controller_did = "did:web:new.example.com";
+    resolver.allow(new_controller_did, &new_did);
     let signature = sign_ed(
         &new_did_vault,
         &new_did_key,
@@ -408,12 +523,19 @@ async fn delegated_anchor_rejected_without_registered_type() {
 async fn deactivate_and_owner_assertion() {
     let (vault, chain, did) = owner_keys().await;
     let config = config(&vault, &chain, &did);
-    let sdk = build_mock_chain_owner_sdk_with_state(&config, vault.clone(), MockState::default())
-        .unwrap();
+    let resolver = Arc::new(TestControllerResolver::default());
+    let sdk = build_mock_chain_owner_sdk_with_state_and_controller_resolver(
+        &config,
+        vault.clone(),
+        MockState::default(),
+        resolver.clone(),
+    )
+    .unwrap();
 
     let participant = MemoryKeystore::new();
     let (participant_key, participant_did) = ed_identity(&participant).await;
     let (_, participant_operator) = sr_identity(&participant).await;
+    resolver.allow("did:web:issuer.example.com", &participant_did);
     let fields = RegistrationFields {
         participant_id: 1,
         controller_did: "did:web:issuer.example.com".into(),

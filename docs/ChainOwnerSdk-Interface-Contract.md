@@ -1,8 +1,8 @@
-# ChainOwnerSdk Interface Contract (v0.4.0-rc.15)
+# ChainOwnerSdk Interface Contract (v0.4.0-rc.16)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.4.0-rc.15 |
+| Package | `chain-owner-sdk` v0.4.0-rc.16 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
 | Dependencies | `chain-sdk` v0.4.0-rc.9; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
@@ -63,8 +63,10 @@ governance calls:
 
 `GovernanceRules<S: GovernanceState>` runs the shared validation and record-building
 rules against a host-supplied state adapter. It is a low-level rule engine: it
-performs no I/O, key access, audit or HTTP and does not authenticate callers. Hosts
-must enforce authentication/authorization before invoking its write methods.
+performs no I/O, key access, audit or HTTP by default and does not authenticate
+callers. A host may inject a `ControllerDidResolver` for did:web controller proof
+binding; without one, did:web registration/rotation fails closed. Hosts must enforce
+authentication/authorization before invoking its write methods.
 
 `AuthorizedEmbedded<S: GovernanceState>` wraps `GovernanceRules` with a
 `GovernanceActorProvider`. Every governed write obtains the current actor from the
@@ -72,7 +74,11 @@ provider and verifies, against host state, that it is an active `ChainOwner` who
 operator equals the configured owner operator. The host implements the provider from
 its authenticated transport context and must not trust self-reported caller data.
 The host still implements `GovernanceState` and owns persistence, transactions, keys,
-audit and HTTP. `GovernanceState` requires `consume_proof(proof_hash)`; the rules engine
+audit and HTTP. For did:web controller proofs the host injects a resolver with
+`GovernanceRules::with_controller_resolver` or
+`AuthorizedEmbedded::with_controller_resolver`; without it, did:web registration and
+controller rotation fail closed with `DidWebResolution`. `GovernanceState` requires
+`consume_proof(proof_hash)`; the rules engine
 calls it after cryptographic/authorization checks and before applying a governed
 mutation. A duplicate must return `ChainOwnerError::ProofReplay`, and the host must make
 consumption durable and atomic with the state mutation. `GovernanceRules::sign_owner_assertion`
@@ -213,6 +219,18 @@ pub fn build_mock_chain_owner_sdk_with_state(
     state: chain_sdk::MockState,
 ) -> Result<Arc<dyn ChainOwnerSdk>, ChainOwnerError>;
 
+pub fn build_mock_chain_owner_sdk_with_controller_resolver(
+    config: &ChainOwnerConfig,
+    controller_resolver: Arc<dyn ControllerDidResolver>,
+) -> Result<Arc<dyn ChainOwnerSdk>, ChainOwnerError>;
+
+pub fn build_mock_chain_owner_sdk_with_state_and_controller_resolver(
+    config: &ChainOwnerConfig,
+    vault: Arc<KeyVault>,
+    state: chain_sdk::MockState,
+    controller_resolver: Arc<dyn ControllerDidResolver>,
+) -> Result<Arc<dyn ChainOwnerSdk>, ChainOwnerError>;
+
 pub async fn build_centralized_chain_owner_sdk_with_vault(
     config: &ChainOwnerConfig,
     vault: Arc<KeyVault>,
@@ -335,7 +353,7 @@ pub use chain_sdk::{did_sdk, keyvault_core};
 ```
 
 Public modules are `authority`, `canonical` (re-exporting `chain_sdk::canonical_json`),
-`config`, `embedded`, `error`, `governance`, `keys`, `proof`, `sdk`, `types` and `wire`.
+`config`, `did_web`, `embedded`, `error`, `governance`, `keys`, `proof`, `sdk`, `types` and `wire`.
 `proof` exposes the proof builders/verifiers, `proof_fingerprint` and hex helpers; `governance` exposes the
 pure rules and record builders; `wire` exposes the HTTP request body DTOs and
 `ServiceErrorBody`. `VERSION` is the crate version.
@@ -482,9 +500,12 @@ The public `chain_owner_sdk::did_web` module exposes `ControllerDidResolver`,
 `chain_sdk::ChainDidWebResolver`. Resolution/network failures map to
 `ChainOwnerError::DidWebResolution`; a document-id mismatch or a document with no
 usable authenticated Ed25519 method maps to `ChainOwnerError::InvalidDidSignature`.
-Proof verification itself remains offline; resolution is a host/service boundary
-operation. The Mock and Embedded local engines do not perform did:web network
-resolution in this pre-release and are not the authoritative governance boundary.
+`verify_controller_signer_binding` centralizes that resolution-bound signer check for
+both the service and local engines. Proof verification itself remains offline; resolution
+is a host/service boundary operation. The Mock and Embedded engines do not perform
+network resolution themselves: a host must inject a `ControllerDidResolver` using the
+Mock builder or `with_controller_resolver`; without one, did:web proofs fail closed with
+`ChainOwnerError::DidWebResolution`.
 
 The centralized service consumes successful governance proofs and delegation
 authorizations persistently and atomically with state/audit. In chain-owner-sdk,

@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.4.0-rc.15)
+# Centralized Chain Service Contract (v0.4.0-rc.16)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.4.0-rc.15; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.16; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.4.0-rc.9; `chain-owner-sdk` v0.4.0-rc.15; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.9; `chain-owner-sdk` v0.4.0-rc.16; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -714,7 +714,8 @@ R3 audit limitations still open in this pre-release:
   chain-owner-sdk Mock consumes proofs only process-locally, the Embedded engine
   delegates durable/atomic consumption to its host `GovernanceState::consume_proof`
   hook, and the registration signing input still does not cover its timestamp; local
-  Mock/Embedded surfaces do not resolve did:web (the authoritative service does);
+  Mock/Embedded engines require a host-injected did:web resolver and do not perform
+  network resolution themselves (the authoritative service uses its hardened resolver);
 
 - snapshots/restores are admin-token authenticated and service-signed with a persistent
   monotonic snapshot floor; rollback to the latest issued snapshot is still possible,

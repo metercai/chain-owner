@@ -146,34 +146,14 @@ async fn verify_controller_did_binding(
     target_did: &str,
     signer_did: Option<&str>,
 ) -> Result<(), ApiError> {
-    if target_did.starts_with("did:key:") {
-        // The pure proof verifiers already require signer == target for did:key.
-        return Ok(());
-    }
-    if !target_did.starts_with("did:web:") {
-        return Err(ApiError::unprocessable(
-            "INVALID_DID_SIGNATURE",
-            "controller DID must be did:web or did:key",
-        ));
-    }
-    let signer_did = signer_did.ok_or_else(|| {
-        ApiError::unprocessable("INVALID_DID_SIGNATURE", "proof is missing signer_did")
-    })?;
-    match state
-        .controller_resolver
-        .authorized_signer_dids(target_did)
-        .await
+    match chain_owner_sdk::did_web::verify_controller_signer_binding(
+        Some(state.controller_resolver.as_ref()),
+        target_did,
+        signer_did,
+    )
+    .await
     {
-        Ok(signers) => {
-            if signers.iter().any(|signer| signer == signer_did) {
-                Ok(())
-            } else {
-                Err(ApiError::unprocessable(
-                    "INVALID_DID_SIGNATURE",
-                    "proof signer is not an authorized did:web authentication key",
-                ))
-            }
-        }
+        Ok(()) => Ok(()),
         Err(ChainOwnerError::DidWebResolution(message)) => Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "DID_WEB_RESOLUTION_FAILED",

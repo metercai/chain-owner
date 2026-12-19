@@ -1,8 +1,10 @@
 //! Host-embeddable governance engine.
 //!
-//! [`GovernanceRules`] is the pure, low-level rule engine: it performs no I/O,
-//! key access or audit, and does **not** authenticate callers. Hosts that need
-//! the default safe API use [`AuthorizedEmbedded`], which requires a
+//! [`GovernanceRules`] is the low-level rule engine: by default it performs no
+//! I/O, key access or audit, and does **not** authenticate callers. A host may
+//! inject a [`ControllerDidResolver`] for did:web controller proof binding; with
+//! no resolver, did:web registration/rotation fails closed. Hosts that need the
+//! default safe API use [`AuthorizedEmbedded`], which requires a
 //! [`GovernanceActorProvider`] and verifies an active `ChainOwner` root before
 //! every governed write.
 //!
@@ -18,6 +20,7 @@ use chain_sdk::{
 };
 
 use crate::config::IssuerPolicy;
+use crate::did_web::{ControllerDidResolver, verify_controller_signer_binding};
 use crate::error::ChainOwnerError;
 use crate::governance::{
     authorize_root, build_delegated_anchor_record, build_participant_record,
@@ -72,6 +75,7 @@ pub struct GovernanceRules<S: GovernanceState> {
     state: Arc<S>,
     owner: OwnerIdentity,
     policy: IssuerPolicy,
+    controller_resolver: Option<Arc<dyn ControllerDidResolver>>,
 }
 
 impl<S: GovernanceState> GovernanceRules<S> {
@@ -81,7 +85,30 @@ impl<S: GovernanceState> GovernanceRules<S> {
             state,
             owner,
             policy,
+            controller_resolver: None,
         }
+    }
+
+    /// Inject the did:web controller resolver used for proof signer binding.
+    ///
+    /// A did:web controller proof fails closed unless a resolver is supplied.
+    #[must_use]
+    pub fn with_controller_resolver(mut self, resolver: Arc<dyn ControllerDidResolver>) -> Self {
+        self.controller_resolver = Some(resolver);
+        self
+    }
+
+    async fn verify_controller_binding(
+        &self,
+        controller_did: &str,
+        signer_did: Option<&str>,
+    ) -> Result<(), ChainOwnerError> {
+        verify_controller_signer_binding(
+            self.controller_resolver.as_deref(),
+            controller_did,
+            signer_did,
+        )
+        .await
     }
 
     /// Owner identity.
@@ -128,7 +155,13 @@ impl<S: GovernanceState> GovernanceRules<S> {
                 actual: fields.participant_id,
             });
         }
-        verify_registration_proof(proof, &fields, now_unix(), DEFAULT_MAX_CLOCK_SKEW_SECS)?;
+        let governance_proof =
+            verify_registration_proof(proof, &fields, now_unix(), DEFAULT_MAX_CLOCK_SKEW_SECS)?;
+        self.verify_controller_binding(
+            &fields.controller_did,
+            governance_proof.signer_did.as_deref(),
+        )
+        .await?;
         if self
             .state
             .participant_by_did(&fields.controller_did)
@@ -260,6 +293,8 @@ impl<S: GovernanceState> GovernanceRules<S> {
                 "proof new_controller_did mismatch".into(),
             ));
         }
+        self.verify_controller_binding(new_controller_did, proof.signer_did.as_deref())
+            .await?;
         if let Some(existing) = self.state.participant_by_did(new_controller_did).await? {
             if existing.participant_id != participant_id {
                 return Err(ChainOwnerError::ParticipantAlreadyExists(
@@ -375,6 +410,13 @@ impl<S: GovernanceState> AuthorizedEmbedded<S> {
             rules: GovernanceRules::new(state, owner, policy),
             actor_provider,
         }
+    }
+
+    /// Inject the did:web controller resolver used for proof signer binding.
+    #[must_use]
+    pub fn with_controller_resolver(mut self, resolver: Arc<dyn ControllerDidResolver>) -> Self {
+        self.rules = self.rules.with_controller_resolver(resolver);
+        self
     }
 
     /// Owner identity.
