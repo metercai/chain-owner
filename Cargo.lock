@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "centralized-chain-service"
-version = "0.4.0-rc.10"
+version = "0.4.0-rc.11"
 dependencies = [
  "async-trait",
  "axum",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "chain-owner-sdk"
-version = "0.4.0-rc.10"
+version = "0.4.0-rc.11"
 dependencies = [
  "async-trait",
  "chain-sdk",
@@ -345,6 +345,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "toml",

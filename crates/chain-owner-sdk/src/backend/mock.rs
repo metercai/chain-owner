@@ -1,6 +1,6 @@
 //! In-process Mock backend built on `chain-sdk`'s shared `MockStateHandle`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,8 +22,8 @@ use crate::governance::{
 };
 use crate::keys::OwnerKeys;
 use crate::proof::{
-    DEFAULT_MAX_CLOCK_SKEW_SECS, verify_controller_did_proof, verify_delegation_authorization,
-    verify_operator_rotation_proof, verify_registration_proof,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, proof_fingerprint, verify_controller_did_proof,
+    verify_delegation_authorization, verify_operator_rotation_proof, verify_registration_proof,
 };
 use crate::sdk::{ChainOwnerSdk, ServiceRegistryAdmin};
 use crate::types::{
@@ -40,6 +40,7 @@ pub struct MockChainOwnerSdk {
     state: MockStateHandle,
     policy: IssuerPolicy,
     service_registry: Arc<Mutex<MockServiceRegistry>>,
+    consumed_proofs: Arc<Mutex<BTreeSet<String>>>,
 }
 
 #[derive(Default)]
@@ -80,6 +81,7 @@ pub(crate) fn build_with_vault(
         state: handle,
         policy: config.policy.clone(),
         service_registry: Arc::new(Mutex::new(MockServiceRegistry::default())),
+        consumed_proofs: Arc::new(Mutex::new(BTreeSet::new())),
     }))
 }
 
@@ -122,6 +124,19 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default()
+}
+
+fn consume_proof_once(
+    consumed: &Arc<Mutex<BTreeSet<String>>>,
+    fingerprint: &str,
+) -> Result<(), ChainOwnerError> {
+    let mut consumed = consumed
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !consumed.insert(fingerprint.to_string()) {
+        return Err(ChainOwnerError::ProofReplay);
+    }
+    Ok(())
 }
 
 impl MockChainOwnerSdk {
@@ -173,6 +188,8 @@ impl ChainOwnerSdk for MockChainOwnerSdk {
         let _proof =
             verify_registration_proof(did_signature, &fields, now_unix(), self.max_skew())?;
         let record = build_participant_record(&fields)?;
+        let proof_fp = proof_fingerprint(did_signature);
+        let consumed_proofs = Arc::clone(&self.consumed_proofs);
         let id = self
             .state
             .update(|state| {
@@ -194,6 +211,7 @@ impl ChainOwnerSdk for MockChainOwnerSdk {
                         actual: expected,
                     });
                 }
+                consume_proof_once(&consumed_proofs, &proof_fp)?;
                 state
                     .did_participant
                     .insert(controller_did.to_string(), expected);
@@ -276,6 +294,8 @@ impl ChainOwnerSdk for MockChainOwnerSdk {
                 "proof new_operator does not match request".into(),
             ));
         }
+        let proof_fp = proof_fingerprint(&request.new_operator_signature);
+        let consumed_proofs = Arc::clone(&self.consumed_proofs);
         self.state
             .update(|state| {
                 let old_operator = {
@@ -302,6 +322,7 @@ impl ChainOwnerSdk for MockChainOwnerSdk {
                         ));
                     }
                 }
+                consume_proof_once(&consumed_proofs, &proof_fp)?;
                 state.account_participant.remove(&old_operator);
                 if let Some(record) = state.participants.get_mut(&participant_id) {
                     record.operator = new_operator.to_string();
@@ -337,6 +358,8 @@ impl ChainOwnerSdk for MockChainOwnerSdk {
                 "proof new_controller_did does not match request".into(),
             ));
         }
+        let proof_fp = proof_fingerprint(&request.new_did_signature);
+        let consumed_proofs = Arc::clone(&self.consumed_proofs);
         self.state
             .update(|state| {
                 let old_did = {
@@ -363,6 +386,7 @@ impl ChainOwnerSdk for MockChainOwnerSdk {
                         ));
                     }
                 }
+                consume_proof_once(&consumed_proofs, &proof_fp)?;
                 state.did_participant.remove(&old_did);
                 if let Some(record) = state.participants.get_mut(&participant_id) {
                     record.controller_did = new_controller_did.to_string();
@@ -403,6 +427,8 @@ impl ChainOwnerSdk for MockChainOwnerSdk {
         }
         let payload_hash =
             delegated_anchor_payload_hash(issuer_did, subject_did, vc_type, vc_hash)?;
+        let proof_fp = proof_fingerprint(authorization_signature);
+        let consumed_proofs = Arc::clone(&self.consumed_proofs);
         let anchor_id = self
             .state
             .update(|state| {
@@ -414,6 +440,7 @@ impl ChainOwnerSdk for MockChainOwnerSdk {
                         ChainSdkError::AnchorTypeNotRegistered(AnchorType::IssuedVc),
                     ));
                 }
+                consume_proof_once(&consumed_proofs, &proof_fp)?;
                 state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
                 let anchor_id = format!("anchor:{}", state.next_anchor_seq);
                 let created_at = if state.current_time == 0 {

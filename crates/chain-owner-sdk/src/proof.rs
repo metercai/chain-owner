@@ -9,6 +9,7 @@ use chain_sdk::keyvault_core::crypto::{
     decode_did_key_pubkey, ed25519, sr25519, ss58_to_account_id,
 };
 use chain_sdk::keyvault_core::signing_input::delegation_authorization_v1;
+use sha2::{Digest, Sha256};
 
 use crate::canonical::canonical_json;
 use crate::error::ChainOwnerError;
@@ -314,6 +315,11 @@ pub fn verify_delegation_authorization(
 /// Encode a raw signature/envelope for an HTTP JSON field (lowercase hex).
 pub fn encode_signature_hex(bytes: &[u8]) -> String {
     hex::encode(bytes)
+}
+
+/// Stable fingerprint of exact governance proof/authorization bytes.
+pub fn proof_fingerprint(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
 /// Decode a lowercase/uppercase hex string from an HTTP JSON field.

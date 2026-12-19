@@ -2,10 +2,16 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use chain_owner_sdk::governance::controller_did_rotation_signing_input;
+use chain_owner_sdk::keyvault_core::crypto::encode_did_key;
+use chain_owner_sdk::keyvault_core::{
+    KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
+};
+use chain_owner_sdk::proof::build_controller_did_proof;
 use chain_owner_sdk::{
     AnchorRecord, AnchorType, AuthorizedEmbedded, ChainOwnerError, ChainRole, GovernanceActor,
     GovernanceActorProvider, GovernanceRules, GovernanceState, IssuerPolicy, OwnerIdentity,
@@ -24,6 +30,7 @@ struct Inner {
     anchor_types: Vec<AnchorType>,
     anchors: Vec<AnchorRecord>,
     next_participant_id: u32,
+    consumed_proofs: BTreeSet<String>,
 }
 
 impl MemoryState {
@@ -59,6 +66,7 @@ impl MemoryState {
                 anchor_types: vec![],
                 anchors: vec![],
                 next_participant_id: 2,
+                consumed_proofs: BTreeSet::new(),
             }),
         }
     }
@@ -136,6 +144,14 @@ impl GovernanceState for MemoryState {
         inner.anchors.push(record);
         Ok(format!("anchor:{}", inner.anchors.len()))
     }
+
+    async fn consume_proof(&self, proof_hash: &str) -> Result<(), ChainOwnerError> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.consumed_proofs.insert(proof_hash.to_string()) {
+            return Err(ChainOwnerError::ProofReplay);
+        }
+        Ok(())
+    }
 }
 
 struct FixedActor(u32);
@@ -185,4 +201,52 @@ async fn authorized_embedded_enforces_root_while_rules_stay_low_level() {
         Err(ChainOwnerError::NotChainOwner)
     ));
     assert!(!state.has_anchor_type(AnchorType::DomainControl));
+}
+
+#[tokio::test]
+async fn authorized_embedded_consumes_governance_proofs_once() {
+    let state = Arc::new(MemoryState::new());
+    let owner = OwnerIdentity {
+        participant_id: 0,
+        controller_did: "did:web:identity.example.com:chain-owner".into(),
+        operator: OWNER_OPERATOR.into(),
+    };
+    let auth = AuthorizedEmbedded::new(
+        state.clone(),
+        owner,
+        IssuerPolicy::default(),
+        Arc::new(FixedActor(0)),
+    );
+    let signer_vault = MemoryKeystore::new();
+    let signer_key = signer_vault
+        .generate(KeyNamespace::ParticipantDid, KeyAlgorithm::Ed25519)
+        .await
+        .unwrap();
+    let PublicKey::Ed25519(bytes) = signer_vault.public_key(&signer_key).await.unwrap() else {
+        panic!("expected ed25519");
+    };
+    let new_did = encode_did_key(&bytes);
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let signature = signer_vault
+        .sign_checked(
+            &signer_key,
+            &controller_did_rotation_signing_input(1, &new_did, timestamp),
+            KeyNamespace::ParticipantDid,
+            KeyAlgorithm::Ed25519,
+        )
+        .await
+        .unwrap()
+        .0;
+    let proof = build_controller_did_proof(1, &new_did, &new_did, timestamp, signature).unwrap();
+
+    auth.force_update_controller_did(1, &new_did, &proof)
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth.force_update_controller_did(1, &new_did, &proof).await,
+        Err(ChainOwnerError::ProofReplay)
+    ));
 }

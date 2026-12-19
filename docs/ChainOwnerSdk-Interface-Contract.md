@@ -1,8 +1,8 @@
-# ChainOwnerSdk Interface Contract (v0.4.0-rc.10)
+# ChainOwnerSdk Interface Contract (v0.4.0-rc.11)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.4.0-rc.10 |
+| Package | `chain-owner-sdk` v0.4.0-rc.11 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
 | Dependencies | `chain-sdk` v0.4.0-rc.8; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
@@ -72,8 +72,11 @@ provider and verifies, against host state, that it is an active `ChainOwner` who
 operator equals the configured owner operator. The host implements the provider from
 its authenticated transport context and must not trust self-reported caller data.
 The host still implements `GovernanceState` and owns persistence, transactions, keys,
-audit and HTTP. `GovernanceRules::sign_owner_assertion` returns `Unsupported`; the host
-must sign with its own KeyVault.
+audit and HTTP. `GovernanceState` requires `consume_proof(proof_hash)`; the rules engine
+calls it after cryptographic/authorization checks and before applying a governed
+mutation. A duplicate must return `ChainOwnerError::ProofReplay`, and the host must make
+consumption durable and atomic with the state mutation. `GovernanceRules::sign_owner_assertion`
+returns `Unsupported`; the host must sign with its own KeyVault.
 
 Both surfaces use the same public pure modules (`governance`, `proof`, `types`,
 `wire`). The centralized service links this crate and applies those governance/proof
@@ -333,7 +336,7 @@ pub use chain_sdk::{did_sdk, keyvault_core};
 
 Public modules are `authority`, `canonical` (re-exporting `chain_sdk::canonical_json`),
 `config`, `embedded`, `error`, `governance`, `keys`, `proof`, `sdk`, `types` and `wire`.
-`proof` exposes the proof builders/verifiers and hex helpers; `governance` exposes the
+`proof` exposes the proof builders/verifiers, `proof_fingerprint` and hex helpers; `governance` exposes the
 pure rules and record builders; `wire` exposes the HTTP request body DTOs and
 `ServiceErrorBody`. `VERSION` is the crate version.
 
@@ -413,7 +416,7 @@ The default clock-skew constant is `DEFAULT_MAX_CLOCK_SKEW_SECS = 300`.
 | `ParticipantIdMismatch { expected, actual }` | Proof targets a different participant id |
 | `InvalidProof(String)` | Malformed or wrong-purpose proof envelope |
 | `ProofExpired` | Proof timestamp outside the accepted window |
-| `ProofReplay` | Service-reported replay code after a proof was consumed; the SDK itself has no replay cache |
+| `ProofReplay` | A governance proof/authorization was already consumed (service or host-provided proof store) |
 | `Unsupported(String)` | Operation unsupported by the current backend; also used by the embedded engine's `sign_owner_assertion` |
 | `ConfigError(String)` | Invalid configuration |
 | `SigningFailed(String)` | KeyVault/signing failure |
@@ -483,9 +486,13 @@ operation. The Mock and Embedded local engines do not perform did:web network
 resolution in this pre-release and are not the authoritative governance boundary.
 
 The centralized service consumes successful governance proofs and delegation
-authorizations persistently; the SDK itself (including Mock/Embedded) still has no
-consumed-proof cache, so those local surfaces enforce only the timestamp window.
-`ProofReplay` remains the service-error mapping.
+authorizations persistently and atomically with state/audit. In chain-owner-sdk,
+`proof::proof_fingerprint` produces the stable `sha256:<hex>` fingerprint: the Mock
+backend keeps a process-local consumed set and the Embedded rules call the host
+`GovernanceState::consume_proof` hook. Mock consumption is not persisted across process
+restarts; Embedded durability/atomicity is the host's transaction responsibility. The
+registration signing input still does not include its own timestamp (D7 C/did-sdk v2
+is deferred).
 
 ### 4.3 Delegated anchoring
 

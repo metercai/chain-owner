@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chain_owner_sdk::{
-    AnchorType, BusinessType, ChainOwnerConfig, ChainRole, IssuerPolicy, OwnerIdentity,
-    RegistrationFields, build_mock_chain_owner_sdk_with_state,
+    AnchorType, BusinessType, ChainOwnerConfig, ChainOwnerError, ChainRole, IssuerPolicy,
+    OwnerIdentity, RegistrationFields, build_mock_chain_owner_sdk_with_state,
     governance::{
         delegated_anchor_payload_hash, normalize_registration_fields,
         operator_rotation_signing_input, registration_signing_input,
@@ -287,6 +287,11 @@ async fn operator_and_controller_rotation() {
         .unwrap();
     let record = sdk.chain_sdk().get_participant(1).await.unwrap();
     assert_eq!(record.controller_did, new_controller_did);
+    assert!(matches!(
+        sdk.force_update_controller_did(1, new_controller_did, &proof)
+            .await,
+        Err(ChainOwnerError::ProofReplay)
+    ));
 }
 
 #[tokio::test]

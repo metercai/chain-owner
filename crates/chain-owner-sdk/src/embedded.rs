@@ -25,8 +25,8 @@ use crate::governance::{
     validate_delegated_anchor,
 };
 use crate::proof::{
-    DEFAULT_MAX_CLOCK_SKEW_SECS, verify_controller_did_proof, verify_delegation_authorization,
-    verify_operator_rotation_proof, verify_registration_proof,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, proof_fingerprint, verify_controller_did_proof,
+    verify_delegation_authorization, verify_operator_rotation_proof, verify_registration_proof,
 };
 use crate::types::{OwnerIdentity, RegistrationChallenge, RegistrationFields};
 
@@ -55,6 +55,13 @@ pub trait GovernanceState: Send + Sync {
     async fn register_anchor_type(&self, anchor_type: AnchorType) -> Result<(), ChainOwnerError>;
     /// Insert an anchor; returns the host-assigned anchor id.
     async fn insert_anchor(&self, record: AnchorRecord) -> Result<String, ChainOwnerError>;
+    /// Consume a governance proof fingerprint (`sha256:<hex>`).
+    ///
+    /// A duplicate must return [`ChainOwnerError::ProofReplay`]. The host must
+    /// make consumption durable and atomic with the corresponding state mutation
+    /// (for example in one SQLite transaction). The engine calls this after
+    /// proof/authorization checks and before applying the mutation.
+    async fn consume_proof(&self, proof_hash: &str) -> Result<(), ChainOwnerError>;
 }
 
 /// Low-level governance rules over a host-supplied state adapter.
@@ -145,6 +152,7 @@ impl<S: GovernanceState> GovernanceRules<S> {
             ));
         }
         let record = build_participant_record(&fields)?;
+        self.state.consume_proof(&proof_fingerprint(proof)).await?;
         self.state.insert_participant(record).await?;
         Ok(expected)
     }
@@ -199,8 +207,9 @@ impl<S: GovernanceState> GovernanceRules<S> {
         new_operator: &str,
         proof: &[u8],
     ) -> Result<(), ChainOwnerError> {
+        let proof_bytes = proof;
         let proof = verify_operator_rotation_proof(
-            proof,
+            proof_bytes,
             participant_id,
             now_unix(),
             DEFAULT_MAX_CLOCK_SKEW_SECS,
@@ -226,6 +235,9 @@ impl<S: GovernanceState> GovernanceRules<S> {
                     chain_sdk::ChainSdkError::ParticipantNotFound(participant_id),
                 ))?;
         record.operator = new_operator.to_string();
+        self.state
+            .consume_proof(&proof_fingerprint(proof_bytes))
+            .await?;
         self.state.update_participant(record).await
     }
 
@@ -236,8 +248,9 @@ impl<S: GovernanceState> GovernanceRules<S> {
         new_controller_did: &str,
         proof: &[u8],
     ) -> Result<(), ChainOwnerError> {
+        let proof_bytes = proof;
         let proof = verify_controller_did_proof(
-            proof,
+            proof_bytes,
             participant_id,
             now_unix(),
             DEFAULT_MAX_CLOCK_SKEW_SECS,
@@ -263,6 +276,9 @@ impl<S: GovernanceState> GovernanceRules<S> {
                     chain_sdk::ChainSdkError::ParticipantNotFound(participant_id),
                 ))?;
         record.controller_did = new_controller_did.to_string();
+        self.state
+            .consume_proof(&proof_fingerprint(proof_bytes))
+            .await?;
         self.state.update_participant(record).await
     }
 
@@ -304,6 +320,9 @@ impl<S: GovernanceState> GovernanceRules<S> {
             now,
             &self.owner.controller_did,
         );
+        self.state
+            .consume_proof(&proof_fingerprint(authorization_signature))
+            .await?;
         self.state.insert_anchor(record).await
     }
 

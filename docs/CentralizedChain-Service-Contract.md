@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.4.0-rc.10)
+# Centralized Chain Service Contract (v0.4.0-rc.11)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.4.0-rc.10; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.11; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.4.0-rc.8; `chain-owner-sdk` v0.4.0-rc.10; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.8; `chain-owner-sdk` v0.4.0-rc.11; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -652,10 +652,10 @@ the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind`,
 R3 audit limitations still open in this pre-release:
 
 - service-side governance proof/delegation replay is consumed persistently; the
-  chain-owner-sdk Mock/Embedded host surfaces do not share that table, and the
-  registration signing input still does not cover its timestamp; the local
-  chain-owner-sdk Mock/Embedded surfaces do not resolve did:web (the authoritative
-  service does);
+  chain-owner-sdk Mock consumes proofs only process-locally, the Embedded engine
+  delegates durable/atomic consumption to its host `GovernanceState::consume_proof`
+  hook, and the registration signing input still does not cover its timestamp; local
+  Mock/Embedded surfaces do not resolve did:web (the authoritative service does);
 
 - snapshots/restores are admin-token authenticated, unsigned by the service and can
   roll state back; restore provenance is not anchored externally;
