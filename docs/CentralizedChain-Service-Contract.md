@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.3.0)
+# Centralized Chain Service Contract (v0.4.0-rc.1)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.3.0; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.1; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.3.0; `chain-owner-sdk` v0.3.0; `did-sdk` 0.4.0 / `keyvault-core` 0.4.0 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.4; `chain-owner-sdk` v0.4.0-rc.1; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -34,8 +34,8 @@ Layer ownership:
 - `chain-sdk` owns client-facing SDK behavior and its client wire compatibility.
 
 Service state is in one running process. Multi-instance operation, leader election
-and HA are not implemented. The service does not implement participant or service
-attestation; only anchors have attestation (§7). Anchor creation is not idempotent.
+and HA are not implemented. The service signs anchor, participant and service-registry
+records (§7) and implements create-anchor idempotency (§4.1).
 
 ## 2. Identity, Startup and Configuration
 
@@ -185,7 +185,7 @@ target DID. Reads are public unless noted.
 |---|---|---|---|---|
 | GET | `/anchors` | Public | Query: `subject` (required); optional `anchor_type` or `type`, `submitter_id`, `issuer_did` | JSON array of live, subject-scoped anchor views |
 | GET | `/anchors/{anchor_id}` | Public | — | `AnchorRecord`; 404 |
-| POST | `/anchors` | Issuer or ChainOwner | `{anchor_type, payload_hash, valid_until, issuer_did?, subject?, public_payload?, service_id?}` | 201 `{anchor_id}` |
+| POST | `/anchors` | Issuer or ChainOwner | `{anchor_type, payload_hash, valid_until, issuer_did?, subject?, public_payload?, service_id?, idempotency_key?}` | 201 `{anchor_id}`; 200 on idempotent replay |
 | GET | `/anchors/{anchor_id}/attested?nonce=<...>` | Public | — | `AttestedAnchor`; 400 without nonce; 503 without signer |
 | POST | `/anchors/{anchor_id}/revoke` | Issuer/ChainOwner who is submitter or any ChainOwner | `{}` | 200 |
 | POST | `/anchors/{anchor_id}/renew` | Issuer/ChainOwner who is submitter or any ChainOwner | `{valid_until}` or `{new_valid_until}` | 200 |
@@ -199,13 +199,30 @@ non-zero and not in the future. Each view contains `anchor_id`, `anchor_type`,
 `public_payload`; it does not contain `submitter_id`, `delegated_by_did` or
 `service_id`.
 
-`POST /anchors` creates one anchor per call. It requires a registered anchor type
-(409 `ANCHOR_TYPE_NOT_REGISTERED` otherwise) and a non-empty `payload_hash`. If the
-body supplies `issuer_did`, it must equal the signer's controller DID (403 otherwise).
-The anchor's submitter is the signer and its issuer/submitter DID is the signer's
-controller DID. `valid_until = 0` means permanent; creation does not check that a
-non-zero `valid_until` is in the future. Validation of `subject`, `public_payload` and
-`service_id` is described in §6.
+`POST /anchors` requires a registered anchor type (409 `ANCHOR_TYPE_NOT_REGISTERED`
+otherwise) and a non-empty `payload_hash`. If the body supplies `issuer_did`, it must
+equal the signer's controller DID (403 otherwise). The anchor's submitter is the
+signer and its issuer/submitter DID is the signer's controller DID. `valid_until = 0`
+means permanent; creation does not check that a non-zero `valid_until` is in the
+future. Validation of `subject`, `public_payload` and `service_id` is described in §6.
+
+Create-anchor idempotency:
+
+- `idempotency_key` is optional for compatibility and, when present, must be 1..=128
+  printable ASCII characters; otherwise 400 `INVALID_IDEMPOTENCY_KEY`. Agents such as
+  chain-sdk send a stable 64-hex key.
+- The scope is `(participant_id, idempotency_key)`. The fingerprint covers the effective
+  `issuer_did`, `anchor_type`, `payload_hash`, `valid_until`, `subject`,
+  `public_payload` and `service_id`.
+- The first valid request creates one anchor, increments `next_anchor_seq`, appends an
+  `AnchorCreated` event/audit entry and returns 201 `{anchor_id}`. A repeat with the
+  same key and fingerprint returns 200 `{anchor_id}` with no new anchor, sequence
+  increment, event or audit entry. A repeat with a different fingerprint returns 409
+  `IDEMPOTENCY_KEY_CONFLICT`. A revoked original anchor still returns its original id.
+- Authentication, role checks and the request signature run before the idempotency
+  lookup. Failed requests do not consume a key.
+- The mapping is persisted in state, is part of the state hash and is preserved by
+  restart and snapshot/restore. It has no cleanup because anchors are not deleted.
 
 `revoke` fails with 404 for an unknown anchor and 409 `ANCHOR_REVOKED` if already
 revoked. `renew` fails with 404 for unknown, 409 `ANCHOR_REVOKED` if revoked, 409
@@ -221,12 +238,14 @@ check.
 | GET | `/participants/{participant_id}` | Public | — | `ParticipantRecord`; 404 |
 | GET | `/participants/by-did/{did}` | Public | — | `ParticipantRecord`; 404 |
 | GET | `/participants/by-operator/{operator}` | Public | — | `ParticipantRecord`; 404 |
+| GET | `/participants/{participant_id}/attested?nonce=<nonce>` | Public | — | `{participant_json, proof}`; 404/503 |
+| GET | `/participants/by-did/{did}/attested?nonce=<nonce>` | Public | — | `{participant_json, proof}`; 404/503 |
 | GET | `/participants/next-id` | Public | — | `{participant_id}` |
 | POST | `/participants` | root | `{controller_did, operator, chain_role, business_types, authorized_domains, did_signature}` | 201 `{participant_id}` |
 | POST | `/participants/{participant_id}/deactivate` | root | `{}` | 200 |
 | POST | `/participants/{participant_id}/domains` | self or root | `{domains}` | 200 |
 | POST | `/participants/{participant_id}/controller-did` | self or root | `{controller_did?}`/`{new_controller_did?}`, optional `new_did_signature` | 200 |
-| POST | `/participants/{participant_id}/operator` | root | `{new_operator, new_operator_signature}` | 200 |
+| POST | `/participants/{participant_id}/operator` | root | `{new_operator, new_operator_signature}` | 200; 409 for the configured root participant |
 | POST | `/participants/{participant_id}/force-controller-did` | root | `{new_controller_did, new_did_signature}` | 200 |
 
 `did_signature`, `new_operator_signature` and `new_did_signature` are lowercase hex
@@ -249,6 +268,13 @@ bound value (409 `DID_ALREADY_BOUND`/`OPERATOR_ALREADY_BOUND`) and inactive
 participants (409 `PARTICIPANT_INACTIVE`). Domain updates replace the stored
 `authorized_domains` list. The operator and controller-DID proofs use the
 `GovernanceProof` checks owned by `chain-owner-sdk`.
+
+The attested participant reads return the current participant record in the form
+described in §7. A root operator rotation for the participant whose operator equals
+`[service].root_controller` is rejected with 409
+`ROOT_OPERATOR_ROTATION_FORBIDDEN`; changing the configured root requires an
+out-of-band config/identity change. The optional self controller-DID proof and the
+absence of governance-proof replay prevention remain R3 audit limitations (§10).
 
 ### 4.3 Types
 
@@ -312,6 +338,7 @@ A disallowed VC type is 403.
 | GET | `/service-authorities/{operator}` | Public | — | `ServiceAuthorityRecord`; 404 |
 | POST | `/services` | root, or approved platform authority for that kind/service | `{service_id, service_kind}` | 201 `ServiceRegistryRecord`; 409 if it exists |
 | GET | `/services/{service_id}` | Public | — | chain-sdk `ServiceIdentity`; 404 |
+| GET | `/services/{service_id}/attested?nonce=<nonce>` | Public | — | `{service_json, proof}`; 404/503 |
 | POST | `/services/{service_id}/dids` | root, or approved platform authority for that service | `{did, role, credential}` | 201 `{"registered":true}` |
 | POST | `/services/{service_id}/dids/{did}/revoke` | root, or approved platform authority for that service | `{}` | 200 |
 | POST | `/services/{service_id}/revoke` | root | `{}` | 200 |
@@ -351,7 +378,7 @@ a missing/wrong token returns 401.
 
 | Operation | Requirement |
 |---|---|
-| Anchor read and list, participants, DID read, service read/history, health, audit queries, genesis, metrics, events | Public |
+| Anchor/participant/service reads and attested reads, DID read, service history, health, audit queries, genesis, metrics, events | Public |
 | Create anchor | Active `Issuer` or `ChainOwner`; subject/domain and optional service checks also apply |
 | Revoke/renew anchor | Active `Issuer` or `ChainOwner`, and submitter or any `ChainOwner` |
 | Register/deactivate participant, rotate operator, force controller DID | `root` |
@@ -396,9 +423,10 @@ controller DID.
 projection described in §4.1; it is not a full-state enumeration. An anchor with no
 subject is not returned by that list and can be fetched by id.
 
-## 7. Anchor Attestation (G8)
+## 7. Record Attestation (G8)
 
-The service can sign anchor read proofs with a dedicated Ed25519 signer:
+The service signs anchor, participant and service-registry records with one dedicated
+Ed25519 signer:
 
 - `[attestation].key_vault_path` selects a FileKeystore; the service uses the first
   sorted `attestation/` key (Ed25519), or generates one if none exists.
@@ -406,8 +434,16 @@ The service can sign anchor read proofs with a dedicated Ed25519 signer:
   `[attestation].seed_hex` supplies a 32-byte Ed25519 seed.
 - If no signer is configured, attestation is disabled.
 
-`GET /anchors/{anchor_id}/attested` requires a non-empty `nonce` query parameter. With
-a configured signer the response is:
+Attested endpoints:
+
+- `GET /anchors/{anchor_id}/attested?nonce=<nonce>` -> `AttestedAnchor`
+  (`anchor_json` + `proof`);
+- `GET /participants/{participant_id}/attested?nonce=<nonce>` and
+  `GET /participants/by-did/{did}/attested?nonce=<nonce>` ->
+  `{participant_json, proof}`;
+- `GET /services/{service_id}/attested?nonce=<nonce>` -> `{service_json, proof}`.
+
+The anchor response shape is:
 
 ```json
 {
@@ -422,23 +458,41 @@ a configured signer the response is:
 }
 ```
 
-The signed message is:
+All three use the same proof object and a domain-separated signed message:
 
 ```text
 AnchorAttestation-v1
 {nonce}
 {attested_at}
 {anchor_json}
+
+ParticipantAttestation-v1
+{nonce}
+{attested_at}
+{participant_json}
+
+ServiceAttestation-v1
+{nonce}
+{attested_at}
+{service_json}
 ```
 
-The signer DID is the dedicated signer's `did:key`; it is also returned by `/health`
-as `attestation_signer`. The trust root is that signer DID: clients must pin it and
-update their pin explicitly when the service's signer changes. The service does not
-provide a trust-root configuration or key-rotation endpoint. The endpoint returns 400
-for a missing nonce, 404 for an unknown anchor, and 503 `ATTESTATION_UNAVAILABLE` when
-no signer is configured. The nonce is caller-supplied and echoed in the proof; there
-is no server-side nonce replay store. This is anchor attestation only; the service
-does not attest participants or services.
+The record JSON is serialized once from the current state, signed, and returned as
+that exact string. The nonce must be present, non-empty, at most 256 bytes, and must
+not contain control characters. It is echoed exactly; there is no server-side nonce
+proof cache. Proofs are regenerated from the current state for every request and
+include inactive/revoked records as-is.
+
+Missing records return 404 (`PARTICIPANT_NOT_FOUND` or `SERVICE_NOT_FOUND`). A
+missing signer returns 503 `ATTESTATION_UNAVAILABLE` and never an unsigned record.
+Malformed nonces return 400. The signer DID is also returned by `/health` as
+`attestation_signer`; clients must pin it out-of-band and update the pin explicitly
+when rotating the signer. `/health` is discovery data, not a trust root. The service
+has no trust-root configuration or rotation endpoint.
+
+The same signer and trust root are used for anchor, participant and service
+attestations; the distinct domain prefixes prevent cross-record replay. chain-sdk's
+consumption of participant/service attestation is CS-2 and remains a later phase.
 
 ## 8. State, Persistence, Audit and Snapshots
 
@@ -447,10 +501,12 @@ The in-memory state is the request-path source of truth. It contains:
 - participants, anchors, `account_participant`, `did_participant`, DIDs;
 - `anchor_types`, `business_types`;
 - `next_participant_id`, `next_anchor_seq`;
+- `anchor_idempotency`: participant id -> idempotency key -> original anchor id and
+  request fingerprint;
 - service authorities, service identities and service binding history.
 
 `state_hash` is `sha256:<hex>` over the canonical JSON projection of the full state
-(including the service registry and history). Anchor ids are `0x` followed by 64
+(including idempotency records, the service registry and history). Anchor ids are `0x` followed by 64
 lowercase hex digits from `next_anchor_seq`. Participant ids are monotonic and never
 reused.
 
@@ -470,6 +526,7 @@ Each audit entry is:
 `result` is `{status:"success"}` or `{status:"error", code, message}`.
 `hash = sha256(canonical_json(entry without hash))`; `prev_hash` starts at
 `sha256:000...` for the empty chain. Successful writes always append an audit entry.
+Idempotent create-anchor replays are not successful writes and append no audit entry.
 When `[audit].log_failures` is true (the default), failures inside the write
 transaction append an error entry. Authentication, permission and request-validation
 failures occur before the write transaction and are not recorded in the audit. The
@@ -533,9 +590,25 @@ the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind`,
   `chain-sdk::ChainSdk`. This service exposes wire routes rather than implementing
   chain-sdk as a library.
 - Single-instance SQLite; no HA, multi-instance coordination or external chain process.
-- No participant or service attestation; anchor attestation is optional and requires a
-  configured signer.
-- No create-anchor idempotency, no event replay, and no server-side anchor-attestation
-  nonce replay store.
+- Anchor, participant and service attestation are available when a signer is
+  configured; chain-sdk's consumption of participant/service attestation (CS-2) is a
+  later phase. Create-anchor idempotency is implemented in the service and chain-sdk
+  rc.4 may send stable keys. There is no event replay and no server-side attestation
+  nonce cache.
 - `GET /anchors` requires a subject query parameter and returns a projection; clients
   that omit it receive 400.
+
+R3 audit limitations still open in this pre-release:
+
+- the request signature covers `op + canonical body` only, not the HTTP method/path
+  target and not a timestamp/nonce; route-target replay and request replay remain
+  possible until the chain-sdk/chain-owner-sdk signing protocol v2 is adopted;
+- governance proofs have no persisted consumed-proof store; the proof signer is not
+  bound to the controller DID; a self controller-DID update may omit the new-DID
+  proof;
+- `POST /service-authorities` accepts/ignores the authority signature without
+  cryptographic verification; scoped anchor types may omit `service_id`;
+- startup does not re-verify the stored state hash or complete audit chain, and
+  several advertised configuration fields are not yet enforced;
+- no multi-instance guard and no production-mode rejection of the documented
+  development root key.

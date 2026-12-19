@@ -17,6 +17,9 @@ test "$(find docs -maxdepth 1 -type f | wc -l | tr -d ' ')" = "2"
 grep -q 'pub trait ChainOwnerSdk' crates/chain-owner-sdk/src/sdk.rs
 grep -q 'pub struct EmbeddedChainOwner' crates/chain-owner-sdk/src/embedded.rs
 grep -q 'route("/delegated-anchors"' services/centralized-chain/src/api.rs
+grep -q 'participants/by-did/{did}/attested' services/centralized-chain/src/api.rs
+grep -q 'services/{service_id}/attested' services/centralized-chain/src/api.rs
+grep -q 'idempotency_key' services/centralized-chain/src/api.rs
 grep -q 'route("/genesis"' services/centralized-chain/src/api.rs
 grep -q 'route("/events"' services/centralized-chain/src/api.rs
 
@@ -32,4 +35,4 @@ if grep -RIn --include='*.rs' 'PRIVATE KEY' crates services >/dev/null 2>&1; the
   exit 1
 fi
 
-echo "[OK] v0.1.0 contracts"
+echo "[OK] v0.4.0-rc.1 contracts"

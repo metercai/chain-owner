@@ -1,10 +1,10 @@
-# ChainOwnerSdk Interface Contract (v0.3.0)
+# ChainOwnerSdk Interface Contract (v0.4.0-rc.1)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.3.0 |
+| Package | `chain-owner-sdk` v0.4.0-rc.1 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
-| Dependencies | `chain-sdk` v0.3.0; `did-sdk` 0.4.0 and `keyvault-core` 0.4.0 are reached only through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.4; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
 
 ## 1. Position and Boundaries
@@ -33,11 +33,11 @@ The crate does not:
 Layering:
 
 ```text
-chain-owner-sdk -> chain-sdk -> did-sdk -> keyvault-core
+chain-owner-sdk -> chain-sdk -> did-sdk (including the keyvault-core module)
 ```
 
-`did-sdk` and `keyvault-core` are not direct dependencies of this crate or of the
-centralized service's architecture. Types are consumed through
+`did-sdk` (and its embedded `keyvault-core` module) is not a direct dependency of this
+crate or of the centralized service's architecture. Types are consumed through
 `chain_sdk::did_sdk` / `chain_sdk::keyvault_core` and re-exported by this crate.
 The only governance backends are Mock and Centralized; there is no Chain backend.
 
@@ -345,6 +345,7 @@ pub struct OwnerKeys {
 | `centralized_endpoint` | Service base URL for Centralized mode |
 | `chain_endpoint`, `require_finalized_node` | Passed to the wrapped `chain-sdk` configuration |
 | `cache_ttl_secs` | Wrapped `chain-sdk` anchor cache TTL |
+| `attestation_trust_root` | Optional pinned G8 signer `did:key` for verified reads in the wrapped `chain-sdk`; not read from `/health` |
 | `policy` | Delegated-anchor `IssuerPolicy` |
 | `resolved_password` | Resolved keystore password; never serialized or logged |
 
@@ -352,6 +353,14 @@ pub struct OwnerKeys {
 `to_chain_sdk_config` fixes the wrapped role to `Issuer`. Precedence is explicit values
 > `CHAIN_OWNER_*` environment variables > TOML > defaults. `load_default` reads
 `CHAIN_OWNER_CONFIG_FILE`, or `./chain-owner-sdk.toml`.
+
+`attestation_trust_root` is configured out-of-band (`[chain_owner_sdk.chain_sdk]
+attestation_trust_root` or `CHAIN_OWNER_ATTESTATION_TRUST_ROOT`). If set, it must be
+an Ed25519 `did:key`; it is passed to the wrapped `chain-sdk` and makes its verified
+anchor reads fail closed on signer mismatch. The service `/health` value is
+discovery data and must never be trusted as a root automatically. The field does not
+define a participant/service attestation trust root; that verification remains a
+chain-sdk CS-2 item for a later phase.
 
 `IssuerPolicy { allow_all_issuers, allowed_vc_types }`: when `allow_all_issuers` is
 true any VC type is allowed; otherwise only listed VC types are allowed. The policy
@@ -484,7 +493,9 @@ summary returned by registration. History and revocation are host-service concer
 - No VC storage, HTTP endpoints, service persistence, audit, events, snapshots or
   process lifecycle.
 - No anchor-attestation signing or trust-root handling. The G8 signer is service-owned.
-- No participant or service attestation.
+- No participant/service attestation verification or client method in this crate;
+  the centralized service now signs such records, while chain-sdk CS-2 is deferred.
+  `ServiceRegistryAdmin::service_identity` remains an unsigned discovery read.
 - No Chain backend in the current crate.
 - Mock service-registry state is process-local and is not part of the wrapped
   `chain-sdk` Mock state persistence.

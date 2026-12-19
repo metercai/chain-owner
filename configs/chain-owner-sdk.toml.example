@@ -25,6 +25,9 @@ participant_did = "participant-did/did_key_<...>"
 
 [chain_owner_sdk.chain_sdk]
 cache_ttl_secs = 300
+# G8 attestation signer to pin for verified chain-sdk reads (discovery-only
+# /health is never used as a trust root).
+# attestation_trust_root = "did:key:z6Mk..."
 
 [chain_owner_sdk.chain_sdk.did]
 vc_storage_path = "./chain-owner-vc-store"

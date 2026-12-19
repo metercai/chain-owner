@@ -13,6 +13,15 @@ use sha2::{Digest, Sha256};
 
 use crate::config::GenesisSection;
 
+/// Persisted create-anchor idempotency mapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorIdempotencyRecord {
+    /// Anchor created by the first request for this scope/key.
+    pub anchor_id: String,
+    /// Hash of the canonical effective create request.
+    pub request_fingerprint: String,
+}
+
 /// Chain-shaped service state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
@@ -34,6 +43,9 @@ pub struct State {
     pub next_participant_id: u32,
     /// next anchor sequence.
     pub next_anchor_seq: u64,
+    /// Idempotency map: participant id -> idempotency key -> original result.
+    #[serde(default)]
+    pub anchor_idempotency: BTreeMap<u32, BTreeMap<String, AnchorIdempotencyRecord>>,
     /// service authorities (M3 Self Identity supplement).
     #[serde(default)]
     pub service_authorities: BTreeMap<String, ServiceAuthorityRecord>,
@@ -123,6 +135,7 @@ impl State {
             "business_types": business_types,
             "next_participant_id": self.next_participant_id,
             "next_anchor_seq": self.next_anchor_seq,
+            "anchor_idempotency": self.anchor_idempotency,
             "service_authorities": self.service_authorities,
             "service_identities": self.service_identities,
             "service_binding_history": self.service_binding_history,

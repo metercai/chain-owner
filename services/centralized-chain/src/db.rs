@@ -216,6 +216,11 @@ impl Db {
         }
         Ok(entries)
     }
+
+    /// Load the complete audit chain (used by full snapshot export).
+    pub fn list_all_audit(&self) -> Result<Vec<AuditEntry>, ApiError> {
+        self.list_audit(None, None, None, i64::MAX as usize)
+    }
 }
 
 fn migrate(conn: &Connection) -> Result<(), ApiError> {

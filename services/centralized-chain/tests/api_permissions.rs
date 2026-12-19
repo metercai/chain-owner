@@ -6,7 +6,12 @@
     clippy::field_reassign_with_default
 )]
 
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use centralized_chain_service::{AppState, GenesisParticipant, ServiceConfig, router};
+use chain_owner_sdk::governance::operator_rotation_signing_input;
+use chain_owner_sdk::proof::build_operator_rotation_proof;
 use chain_sdk::keyvault_core::crypto::{
     decode_did_key_pubkey, ed25519::verify, ed25519_dalek::SigningKey, encode_did_key,
 };
@@ -17,14 +22,17 @@ use tokio::net::TcpListener;
 
 struct Fixture {
     base: String,
-    vault: MemoryKeystore,
+    state: Arc<AppState>,
+    vault: Arc<MemoryKeystore>,
     owner: KeyId,
     issuer: KeyId,
     verifier: KeyId,
+    config: ServiceConfig,
+    server: tokio::task::JoinHandle<()>,
 }
 
-async fn fixture() -> Fixture {
-    let vault = MemoryKeystore::new();
+async fn fixture_with_storage(seed: Option<String>, storage_url: &str) -> Fixture {
+    let vault = Arc::new(MemoryKeystore::new());
     let owner = vault
         .generate(KeyNamespace::ChainAccount, KeyAlgorithm::Sr25519)
         .await
@@ -42,7 +50,7 @@ async fn fixture() -> Fixture {
     let mut config = ServiceConfig::default();
     config.service.listen = "127.0.0.1:0".into();
     config.service.root_controller = ss58(&owner);
-    config.storage.url = "sqlite://:memory:".into();
+    config.storage.url = storage_url.to_string();
     config.genesis.root_controller = ss58(&owner);
     config.genesis.mode = "if-empty".into();
     config.genesis.participants = vec![
@@ -75,21 +83,92 @@ async fn fixture() -> Fixture {
         },
     ];
     config.admin_token = Some("test-admin".into());
-    config.attestation.seed_hex = "11".repeat(32);
-    let state = AppState::new(config).unwrap();
+    config.attestation.seed_hex = seed.unwrap_or_default();
+    spawn_fixture(config, vault, owner, issuer, verifier).await
+}
+
+async fn spawn_fixture(
+    config: ServiceConfig,
+    vault: Arc<MemoryKeystore>,
+    owner: KeyId,
+    issuer: KeyId,
+    verifier: KeyId,
+) -> Fixture {
+    let state = AppState::new(config.clone()).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, router(state)).await.unwrap();
+    let router_state = state.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router(router_state)).await.unwrap();
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     Fixture {
         base: format!("http://{address}"),
+        state,
         vault,
         owner,
         issuer,
         verifier,
+        config,
+        server,
     }
+}
+
+async fn restart_fixture(fixture: Fixture) -> Fixture {
+    let Fixture {
+        base: _,
+        state,
+        vault,
+        owner,
+        issuer,
+        verifier,
+        config,
+        server,
+    } = fixture;
+    server.abort();
+    let _ = server.await;
+    drop(state);
+    spawn_fixture(config, vault, owner, issuer, verifier).await
+}
+
+async fn fixture_with_seed(seed: Option<String>) -> Fixture {
+    fixture_with_storage(seed, "sqlite://:memory:").await
+}
+
+async fn fixture() -> Fixture {
+    fixture_with_seed(Some("11".repeat(32))).await
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn signer_did(seed: u8) -> String {
+    let signer = SigningKey::from_bytes(&[seed; 32]);
+    encode_did_key(&signer.verifying_key().to_bytes())
+}
+
+fn verify_attestation(
+    domain: &str,
+    record_json: &str,
+    proof: &Value,
+    expected_signer: &str,
+    expected_nonce: &str,
+) {
+    assert_eq!(proof["version"], 1);
+    assert_eq!(proof["nonce"], expected_nonce);
+    assert_eq!(proof["signer"], expected_signer);
+    let input = format!(
+        "{domain}\n{}\n{}\n{record_json}",
+        proof["nonce"].as_str().unwrap(),
+        proof["attested_at"].as_u64().unwrap()
+    );
+    let public = decode_did_key_pubkey(expected_signer).unwrap();
+    let signature = hex::decode(proof["signature"].as_str().unwrap()).unwrap();
+    assert!(verify(&public, input.as_bytes(), &signature));
 }
 
 async fn post(
@@ -204,6 +283,58 @@ async fn non_root_cannot_register_participant() {
 }
 
 #[tokio::test]
+async fn root_operator_rotation_is_rejected() {
+    let fixture = fixture().await;
+    let new_operator_key = fixture
+        .vault
+        .generate(KeyNamespace::ChainAccount, KeyAlgorithm::Sr25519)
+        .await
+        .unwrap();
+    let new_operator = new_operator_key
+        .0
+        .strip_prefix("chain-account/")
+        .unwrap()
+        .to_string();
+    let timestamp = now_unix();
+    let signature = fixture
+        .vault
+        .sign_checked(
+            &new_operator_key,
+            &operator_rotation_signing_input(0, &new_operator, timestamp),
+            KeyNamespace::ChainAccount,
+            KeyAlgorithm::Sr25519,
+        )
+        .await
+        .unwrap()
+        .0;
+    let proof = build_operator_rotation_proof(0, &new_operator, timestamp, signature).unwrap();
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "update_operator",
+        "/participants/0/operator",
+        json!({
+            "new_operator": new_operator,
+            "new_operator_signature": hex::encode(proof)
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "ROOT_OPERATOR_ROTATION_FORBIDDEN");
+    let participant: Value = reqwest::get(format!("{}/participants/0", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        participant["operator"].as_str().unwrap(),
+        fixture.owner.0.strip_prefix("chain-account/").unwrap()
+    );
+}
+
+#[tokio::test]
 async fn invalid_signature_is_rejected() {
     let fixture = fixture().await;
     let body = json!({"anchor_type": {"kind": "EmailBinding"}, "payload_hash": "blake2b:aa", "valid_until": 0});
@@ -259,6 +390,37 @@ async fn register_anchor_type(fixture: &Fixture, anchor_type: &str) {
     assert!(response.status().is_success());
 }
 
+fn email_anchor_body(idempotency_key: Option<&str>) -> Value {
+    let mut body = json!({
+        "anchor_type": {"kind": "EmailBinding"},
+        "payload_hash": "blake2b:aa",
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "alice@issuer.example.com"}
+    });
+    if let Some(key) = idempotency_key {
+        body["idempotency_key"] = json!(key);
+    }
+    body
+}
+
+async fn health(base: &str) -> Value {
+    reqwest::get(format!("{base}/health"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn metrics(base: &str) -> String {
+    reqwest::get(format!("{base}/metrics"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn create_anchor_rejects_unauthorized_subject_domain() {
     let fixture = fixture().await;
@@ -310,6 +472,258 @@ async fn create_anchor_requires_matching_subject_kind() {
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn idempotent_create_anchor_replays_without_state_or_audit_changes() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let body = email_anchor_body(Some("idempotent-create"));
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let anchor_id = response.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let before = health(&fixture.base).await;
+    let metrics_before = metrics(&fixture.base).await;
+    let mut events = fixture.state.events.subscribe();
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let replay_id = response.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(replay_id, anchor_id);
+    let after = health(&fixture.base).await;
+    assert_eq!(before["state_hash"], after["state_hash"]);
+    assert_eq!(before["audit_head"], after["audit_head"]);
+    assert_eq!(metrics_before, metrics(&fixture.base).await);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), events.recv())
+            .await
+            .is_err(),
+        "an idempotent replay must not emit AnchorCreated"
+    );
+
+    // A revoked original still returns the original id and never creates a
+    // replacement anchor.
+    let revoke = post(
+        &fixture,
+        &fixture.issuer,
+        "revoke_anchor",
+        &format!("/anchors/{anchor_id}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert!(revoke.status().is_success());
+    let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let replay_id = response.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(replay_id, anchor_id);
+}
+
+#[tokio::test]
+async fn idempotent_create_anchor_rejects_conflicts_and_invalid_keys() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        email_anchor_body(Some("conflict-key")),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+
+    let changed = json!({
+        "anchor_type": {"kind": "EmailBinding"},
+        "payload_hash": "blake2b:bb",
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "alice@issuer.example.com"},
+        "idempotency_key": "conflict-key"
+    });
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        changed,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let value: Value = response.json().await.unwrap();
+    assert_eq!(value["code"], "IDEMPOTENCY_KEY_CONFLICT");
+
+    for key in [String::new(), "x".repeat(129), "bad\nkey".into()] {
+        let mut body = email_anchor_body(Some(&key));
+        body["idempotency_key"] = json!(key);
+        let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let value: Value = response.json().await.unwrap();
+        assert_eq!(value["code"], "INVALID_IDEMPOTENCY_KEY");
+    }
+
+    // A rejected request must not consume the key.
+    let unauthorized = json!({
+        "anchor_type": {"kind": "EmailBinding"},
+        "payload_hash": "blake2b:aa",
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "alice@other.example.com"},
+        "idempotency_key": "retry-after-failure"
+    });
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        unauthorized,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        email_anchor_body(Some("retry-after-failure")),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn concurrent_idempotent_create_anchor_creates_one_anchor() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let body = email_anchor_body(Some("concurrent-key"));
+    let (first, second) = tokio::join!(
+        post(
+            &fixture,
+            &fixture.issuer,
+            "create_anchor",
+            "/anchors",
+            body.clone(),
+        ),
+        post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body,)
+    );
+    let statuses = [first.status(), second.status()];
+    assert!(statuses.contains(&reqwest::StatusCode::CREATED));
+    assert!(statuses.contains(&reqwest::StatusCode::OK));
+    let first_id = first.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second_id = second.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(first_id, second_id);
+    assert!(
+        metrics(&fixture.base)
+            .await
+            .contains("chain_owner_anchors_total 1")
+    );
+}
+
+#[tokio::test]
+async fn idempotent_create_anchor_survives_snapshot_and_restore() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let body = email_anchor_body(Some("snapshot-key"));
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let anchor_id = response.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let client = reqwest::Client::new();
+    let snapshot: Value = client
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let restore = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&snapshot)
+        .send()
+        .await
+        .unwrap();
+    assert!(restore.status().is_success());
+
+    let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let replay_id = response.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(replay_id, anchor_id);
+}
+
+#[tokio::test]
+async fn idempotent_create_anchor_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage_url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("service.db").display()
+    );
+    let fixture = fixture_with_storage(Some("11".repeat(32)), &storage_url).await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let body = email_anchor_body(Some("restart-key"));
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let anchor_id = response.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let fixture = restart_fixture(fixture).await;
+    let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let replay_id = response.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(replay_id, anchor_id);
 }
 
 #[tokio::test]
@@ -387,6 +801,139 @@ async fn anchor_attestation_proofs_are_nonce_bound() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn participant_attestation_is_domain_separated_and_current() {
+    let fixture = fixture().await;
+    let response = reqwest::get(format!(
+        "{}/participants/1/attested?nonce=nonce-1",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    let participant_json = body["participant_json"].as_str().unwrap();
+    verify_attestation(
+        "ParticipantAttestation-v1",
+        participant_json,
+        &body["proof"],
+        &signer_did(0x11),
+        "nonce-1",
+    );
+    let participant: Value = serde_json::from_str(participant_json).unwrap();
+    assert_eq!(participant["participant_id"], 1);
+    assert_eq!(participant["active"], true);
+
+    // The same proof bytes must not verify under another record domain.
+    let wrong_domain_input = format!(
+        "AnchorAttestation-v1\n{}\n{}\n{}",
+        body["proof"]["nonce"].as_str().unwrap(),
+        body["proof"]["attested_at"].as_u64().unwrap(),
+        participant_json
+    );
+    let public = decode_did_key_pubkey(body["proof"]["signer"].as_str().unwrap()).unwrap();
+    let signature = hex::decode(body["proof"]["signature"].as_str().unwrap()).unwrap();
+    assert!(!verify(&public, wrong_domain_input.as_bytes(), &signature));
+
+    // New nonces produce new signatures, and state changes are read fresh.
+    let domains = json!({"domains": ["issuer.example.com", "issuer2.example.com"]});
+    let update = post(
+        &fixture,
+        &fixture.issuer,
+        "update_authorized_domains",
+        "/participants/1/domains",
+        domains,
+    )
+    .await;
+    assert!(update.status().is_success());
+    let response = reqwest::get(format!(
+        "{}/participants/1/attested?nonce=nonce-2",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    let participant_json = body["participant_json"].as_str().unwrap();
+    verify_attestation(
+        "ParticipantAttestation-v1",
+        participant_json,
+        &body["proof"],
+        &signer_did(0x11),
+        "nonce-2",
+    );
+    let participant: Value = serde_json::from_str(participant_json).unwrap();
+    assert_eq!(participant["authorized_domains"][1], "issuer2.example.com");
+
+    // Lookup by DID uses the same signed record format.
+    let response = reqwest::get(format!(
+        "{}/participants/by-did/did:web:issuer.example.com/attested?nonce=nonce-3",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    verify_attestation(
+        "ParticipantAttestation-v1",
+        body["participant_json"].as_str().unwrap(),
+        &body["proof"],
+        &signer_did(0x11),
+        "nonce-3",
+    );
+
+    // Missing records, empty nonces, and oversized nonces fail without a proof.
+    let response = reqwest::get(format!(
+        "{}/participants/999/attested?nonce=x",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "PARTICIPANT_NOT_FOUND");
+    for nonce in ["", &"x".repeat(257)] {
+        let response = reqwest::get(format!(
+            "{}/participants/1/attested?nonce={nonce}",
+            fixture.base
+        ))
+        .await
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn attested_reads_fail_closed_without_a_signer() {
+    let fixture = fixture_with_seed(None).await;
+    for path in [
+        "/participants/1/attested?nonce=x",
+        "/participants/by-did/did:web:issuer.example.com/attested?nonce=x",
+        "/services/missing/attested?nonce=x",
+    ] {
+        let response = reqwest::get(format!("{}{path}", fixture.base))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "ATTESTATION_UNAVAILABLE");
+    }
+}
+
+#[tokio::test]
+async fn service_attestation_is_domain_separated() {
+    let fixture = fixture().await;
+    let response = reqwest::get(format!(
+        "{}/services/missing/attested?nonce=x",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["code"], "SERVICE_NOT_FOUND");
 }
 
 #[tokio::test]
@@ -565,6 +1112,26 @@ async fn service_registry_and_service_id_anchor_flow() {
         .unwrap();
     assert_eq!(service["issuer_did"]["did"], "did:web:issuer.example.com");
     assert_eq!(service["issuer_did"]["state"], "active");
+
+    let response = reqwest::get(format!(
+        "{}/services/service:base/attested?nonce=service-nonce",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let attested: Value = response.json().await.unwrap();
+    let service_json = attested["service_json"].as_str().unwrap();
+    verify_attestation(
+        "ServiceAttestation-v1",
+        service_json,
+        &attested["proof"],
+        &signer_did(0x11),
+        "service-nonce",
+    );
+    let signed_service: Value = serde_json::from_str(service_json).unwrap();
+    assert_eq!(signed_service["service_id"], "service:base");
+    assert_eq!(signed_service["state"], "active");
 
     let response = post(
         &fixture,

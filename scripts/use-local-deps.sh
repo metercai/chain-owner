@@ -20,7 +20,6 @@ chain-sdk = { path = "../chain-sdk" }
 
 [patch."https://github.com/metercai/did-sdk"]
 did-sdk = { path = "../did-sdk" }
-keyvault-core = { path = "../did-sdk/keyvault-core" }
 
 [source.crates-io]
 replace-with = "tuna-sparse"

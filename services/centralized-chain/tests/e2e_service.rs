@@ -97,6 +97,11 @@ async fn full_centralized_governance_and_anchor_flow() {
     }];
     service_config.admin_token = Some("test-admin".into());
     service_config.attestation.seed_hex = "22".repeat(32);
+    let service_signer =
+        chain_sdk::keyvault_core::crypto::ed25519_dalek::SigningKey::from_bytes(&[0x22; 32]);
+    let service_signer_did = chain_sdk::keyvault_core::crypto::encode_did_key(
+        &service_signer.verifying_key().to_bytes(),
+    );
     let state = AppState::new(service_config).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -124,6 +129,7 @@ async fn full_centralized_governance_and_anchor_flow() {
     owner_config.key_vault.keys.participant_did = owner_did_key.0.clone();
     owner_config.centralized_endpoint = format!("http://{address}");
     owner_config.did_vc_storage_path = temp_dir("owner-vc");
+    owner_config.attestation_trust_root = Some(service_signer_did);
     let owner = build_centralized_chain_owner_sdk_with_vault(&owner_config, owner_vault.clone())
         .await
         .unwrap();
@@ -148,6 +154,7 @@ async fn full_centralized_governance_and_anchor_flow() {
                 subject: Some(AnchorSubject::Email("alice@example.com".into())),
                 public_payload: None,
                 service_id: None,
+                idempotency_key: None,
             },
         )
         .await
@@ -191,6 +198,7 @@ async fn full_centralized_governance_and_anchor_flow() {
                 subject: Some(AnchorSubject::Email("alice@example.com".into())),
                 public_payload: None,
                 service_id: None,
+                idempotency_key: None,
             },
         )
         .await
@@ -220,6 +228,7 @@ async fn full_centralized_governance_and_anchor_flow() {
                 subject: Some(AnchorSubject::Email("alice@example.com".into())),
                 public_payload: None,
                 service_id: None,
+                idempotency_key: None,
             },
         )
         .await
@@ -455,6 +464,7 @@ async fn full_centralized_governance_and_anchor_flow() {
                 subject: Some(AnchorSubject::Email("alice@example.com".into())),
                 public_payload: None,
                 service_id: None,
+                idempotency_key: None,
             },
         )
         .await

@@ -33,12 +33,14 @@ use chain_sdk::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::app::AppState;
+use crate::attestation::AttestationSigner;
 use crate::audit::{AuditEntry, AuditResult};
 use crate::auth::{Actor, authenticate, ensure_issuer, ensure_root, ensure_self_or_root};
 use crate::error::ApiError;
-use crate::state::State as ServiceState;
+use crate::state::{AnchorIdempotencyRecord, State as ServiceState};
 
 type ApiState = State<Arc<AppState>>;
 
@@ -58,10 +60,18 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/participants/next-id", get(next_participant_id))
         .route("/participants/by-did/{did}", get(get_participant_by_did))
         .route(
+            "/participants/by-did/{did}/attested",
+            get(get_participant_by_did_attested),
+        )
+        .route(
             "/participants/by-operator/{operator}",
             get(get_participant_by_operator),
         )
         .route("/participants/{participant_id}", get(get_participant))
+        .route(
+            "/participants/{participant_id}/attested",
+            get(get_participant_attested),
+        )
         .route(
             "/participants/{participant_id}/deactivate",
             post(deactivate_participant),
@@ -92,6 +102,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/services", post(register_service))
         .route("/services/{service_id}", get(get_service))
+        .route("/services/{service_id}/attested", get(get_service_attested))
         .route("/services/{service_id}/dids", post(register_service_did))
         .route(
             "/services/{service_id}/dids/{did}/revoke",
@@ -125,6 +136,117 @@ fn parse_body<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
         .map_err(|error| ApiError::invalid(format!("invalid body: {error}")))
 }
 
+const ANCHOR_ATTESTATION_DOMAIN: &str = "AnchorAttestation-v1";
+const PARTICIPANT_ATTESTATION_DOMAIN: &str = "ParticipantAttestation-v1";
+const SERVICE_ATTESTATION_DOMAIN: &str = "ServiceAttestation-v1";
+const MAX_ATTESTATION_NONCE_BYTES: usize = 256;
+
+#[derive(Debug, Serialize)]
+struct AttestedParticipant {
+    participant_json: String,
+    proof: AnchorProof,
+}
+
+#[derive(Debug, Serialize)]
+struct AttestedService {
+    service_json: String,
+    proof: AnchorProof,
+}
+
+fn attestation_nonce(query: &HashMap<String, String>) -> Result<String, ApiError> {
+    let nonce = query
+        .get("nonce")
+        .ok_or_else(|| ApiError::invalid("nonce is required"))?;
+    if nonce.is_empty() {
+        return Err(ApiError::invalid("nonce must not be empty"));
+    }
+    if nonce.len() > MAX_ATTESTATION_NONCE_BYTES {
+        return Err(ApiError::invalid(format!(
+            "nonce must be at most {MAX_ATTESTATION_NONCE_BYTES} bytes"
+        )));
+    }
+    if nonce.chars().any(char::is_control) {
+        return Err(ApiError::invalid(
+            "nonce must not contain control characters",
+        ));
+    }
+    Ok(nonce.clone())
+}
+
+fn require_attestation(state: &AppState) -> Result<&AttestationSigner, ApiError> {
+    state.attestation.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ATTESTATION_UNAVAILABLE",
+            "attestation signer is not configured",
+        )
+    })
+}
+
+async fn sign_attestation(
+    signer: &AttestationSigner,
+    domain: &str,
+    nonce: &str,
+    record_json: &str,
+) -> Result<AnchorProof, ApiError> {
+    let attested_at = now_unix();
+    let message = format!("{domain}\n{nonce}\n{attested_at}\n{record_json}");
+    let signature = signer.sign(message.as_bytes()).await?;
+    Ok(AnchorProof {
+        version: 1,
+        nonce: nonce.to_string(),
+        attested_at,
+        signer: signer.signer_did().to_string(),
+        signature: hex::encode(signature),
+    })
+}
+
+async fn attest_record<T: Serialize>(
+    signer: &AttestationSigner,
+    domain: &str,
+    nonce: &str,
+    record: &T,
+) -> Result<(String, AnchorProof), ApiError> {
+    let record_json = serde_json::to_string(record)
+        .map_err(|error| ApiError::internal(format!("serialize attestation record: {error}")))?;
+    let proof = sign_attestation(signer, domain, nonce, &record_json).await?;
+    Ok((record_json, proof))
+}
+
+fn validate_idempotency_key(key: &str) -> Result<(), ApiError> {
+    if key.is_empty() || key.len() > 128 || key.bytes().any(|byte| !(0x20..=0x7e).contains(&byte)) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_IDEMPOTENCY_KEY",
+            "idempotency_key must be 1..=128 printable ASCII characters",
+        ));
+    }
+    Ok(())
+}
+
+fn anchor_create_fingerprint(
+    effective_issuer_did: &str,
+    anchor_type: &AnchorType,
+    payload_hash: &str,
+    valid_until: u64,
+    subject: Option<&AnchorSubject>,
+    public_payload: Option<&Value>,
+    service_id: Option<&str>,
+) -> Result<String, ApiError> {
+    let fields = json!({
+        "issuer_did": effective_issuer_did,
+        "anchor_type": anchor_type,
+        "payload_hash": payload_hash,
+        "valid_until": valid_until,
+        "subject": subject,
+        "public_payload": public_payload,
+        "service_id": service_id,
+    });
+    let canonical = chain_sdk::canonical_json(&fields)
+        .map_err(|error| ApiError::internal(format!("canonical create request: {error}")))?;
+    Ok(format!("sha256:{}", hex::encode(Sha256::digest(canonical))))
+}
+
 async fn commit<F, T>(
     state: &Arc<AppState>,
     actor: &Actor,
@@ -135,13 +257,36 @@ async fn commit<F, T>(
 where
     F: FnOnce(&mut ServiceState) -> Result<T, ApiError>,
 {
+    commit_outcome(state, actor, operation, params, move |state| {
+        mutate(state).map(|value| (value, true))
+    })
+    .await
+    .map(|(value, _)| value)
+}
+
+/// Commit a mutation and report whether it changed state.
+///
+/// An unchanged outcome (for example an idempotent create-anchor replay)
+/// deliberately skips persistence, audit, and event emission. A persistence
+/// failure rolls the in-memory state back to its pre-request value.
+async fn commit_outcome<F, T>(
+    state: &Arc<AppState>,
+    actor: &Actor,
+    operation: &str,
+    params: Value,
+    mutate: F,
+) -> Result<(T, bool), ApiError>
+where
+    F: FnOnce(&mut ServiceState) -> Result<(T, bool), ApiError>,
+{
     let mut guard = state.state.write().await;
     let before_state = guard.clone();
     let before_hash = guard.hash();
     let head = state.audit_head.read().await.clone();
     let id = state.db.next_audit_id()?;
     match mutate(&mut guard) {
-        Ok(value) => {
+        Ok((value, false)) => Ok((value, false)),
+        Ok((value, true)) => {
             let after_hash = guard.hash();
             let entry = AuditEntry::new(
                 id,
@@ -154,9 +299,12 @@ where
                 after_hash.clone(),
                 head,
             );
-            state.db.save(&guard, &after_hash, Some(&entry))?;
+            if let Err(error) = state.db.save(&guard, &after_hash, Some(&entry)) {
+                *guard = before_state;
+                return Err(error);
+            }
             *state.audit_head.write().await = entry.hash.clone();
-            Ok(value)
+            Ok((value, true))
         }
         Err(error) => {
             *guard = before_state;
@@ -175,8 +323,9 @@ where
                     before_hash.clone(),
                     head,
                 );
-                state.db.save(&guard, &before_hash, Some(&entry))?;
-                *state.audit_head.write().await = entry.hash;
+                if state.db.save(&guard, &before_hash, Some(&entry)).is_ok() {
+                    *state.audit_head.write().await = entry.hash;
+                }
             }
             Err(error)
         }
@@ -206,7 +355,7 @@ async fn health(State(state): ApiState) -> Result<Json<Value>, ApiError> {
     Ok(Json(json!({
         "healthy": true,
         "mode": "centralized",
-        "detail": "chain-owner v0.1",
+        "detail": format!("chain-owner {}", env!("CARGO_PKG_VERSION")),
         "block_number": state.db.next_audit_id()?.saturating_sub(1),
         "version": env!("CARGO_PKG_VERSION"),
         "next_participant_id": snapshot.next_participant_id(),
@@ -230,6 +379,8 @@ struct CreateAnchorBody {
     public_payload: Option<Value>,
     #[serde(default)]
     service_id: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -258,34 +409,14 @@ async fn get_anchor_attested(
     Path(anchor_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<AttestedAnchor>, ApiError> {
-    let nonce = query
-        .get("nonce")
-        .filter(|nonce| !nonce.is_empty())
-        .ok_or_else(|| ApiError::invalid("nonce is required"))?
-        .clone();
-    let signer = state.attestation.as_ref().ok_or_else(|| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "ATTESTATION_UNAVAILABLE",
-            "attestation signer is not configured",
-        )
-    })?;
+    let nonce = attestation_nonce(&query)?;
+    let signer = require_attestation(&state)?;
     let snapshot = state.snapshot().await;
     let anchor = snapshot.anchors.get(&anchor_id).ok_or_else(|| {
         ApiError::not_found("ANCHOR_NOT_FOUND", format!("anchor not found: {anchor_id}"))
     })?;
-    let anchor_json = serde_json::to_string(anchor)
-        .map_err(|error| ApiError::internal(format!("serialize anchor: {error}")))?;
-    let attested_at = now_unix();
-    let message = format!("AnchorAttestation-v1\n{nonce}\n{attested_at}\n{anchor_json}");
-    let signature = signer.sign(message.as_bytes()).await?;
-    let proof = AnchorProof {
-        version: 1,
-        nonce,
-        attested_at,
-        signer: signer.signer_did().to_string(),
-        signature: hex::encode(signature),
-    };
+    let (anchor_json, proof) =
+        attest_record(signer, ANCHOR_ATTESTATION_DOMAIN, &nonce, anchor).await?;
     Ok(Json(AttestedAnchor { anchor_json, proof }))
 }
 
@@ -357,7 +488,7 @@ fn subject_domain(subject: &AnchorSubject) -> Option<&str> {
 }
 
 fn validate_subject(
-    actor: &Actor,
+    participant: &ParticipantRecord,
     anchor_type: &AnchorType,
     subject: Option<&AnchorSubject>,
 ) -> Result<(), ApiError> {
@@ -387,8 +518,7 @@ fn validate_subject(
     };
     if domain.is_empty()
         || subject_email_domain(subject).is_some_and(str::is_empty)
-        || actor
-            .participant
+        || participant
             .authorized_domains
             .iter()
             .all(|authorized| !authorized.eq_ignore_ascii_case(domain))
@@ -400,7 +530,7 @@ fn validate_subject(
         )
         .with_details(json!({
             "domain": domain,
-            "authorized_domains": actor.participant.authorized_domains,
+            "authorized_domains": participant.authorized_domains,
         })));
     }
     Ok(())
@@ -424,62 +554,120 @@ async fn create_anchor(
     if request.payload_hash.trim().is_empty() {
         return Err(ApiError::invalid("payload_hash must not be empty"));
     }
-    validate_subject(&actor, &request.anchor_type, request.subject.as_ref())?;
+    if let Some(key) = request.idempotency_key.as_deref() {
+        validate_idempotency_key(key)?;
+    }
     let actor_clone = actor.clone();
+    let actor_id = actor.id();
+    let actor_did = actor.did().to_string();
     let anchor_type = request.anchor_type.clone();
+    let event_anchor_type = anchor_type.clone();
     let payload_hash = request.payload_hash.clone();
     let valid_until = request.valid_until;
     let subject = request.subject.clone();
     let public_payload = request.public_payload.clone();
     let service_id = request.service_id.clone();
     let event_service_id = service_id.clone();
-    if let Some(service_id) = service_id.as_deref() {
-        let snapshot = state.snapshot().await;
-        let identity = snapshot.service_identities.get(service_id).ok_or_else(|| {
-            ApiError::forbidden(format!("service {service_id} is not registered"))
-        })?;
-        if identity.state != ServiceIdentityState::Active {
-            return Err(ApiError::forbidden(format!(
-                "service {service_id} is not active"
-            )));
-        }
-        let issuer = identity.issuer_did.as_ref().ok_or_else(|| {
-            ApiError::forbidden(format!("service {service_id} has no issuer DID"))
-        })?;
-        if issuer.state != chain_sdk::ServiceDidState::Active || issuer.did != actor.did() {
-            return Err(ApiError::forbidden(format!(
-                "issuer DID {} is not the active issuer for service {service_id}",
-                actor.did()
-            )));
-        }
-    }
-    let anchor_id = commit(
+    let idempotency_key = request.idempotency_key.clone();
+    let fingerprint = anchor_create_fingerprint(
+        &actor_did,
+        &anchor_type,
+        &payload_hash,
+        valid_until,
+        subject.as_ref(),
+        public_payload.as_ref(),
+        service_id.as_deref(),
+    )?;
+    let audit_params = json!({
+        "anchor_type": &anchor_type,
+        "payload_hash": &payload_hash,
+        "valid_until": valid_until,
+        "subject": &subject,
+        "public_payload": &public_payload,
+        "service_id": &service_id,
+        "issuer_did": &actor_did,
+        "idempotency_key": &idempotency_key
+    });
+    let (anchor_id, created) = commit_outcome(
         &state,
         &actor,
         "create_anchor",
-        json!({
-            "anchor_type": anchor_type,
-            "payload_hash": payload_hash,
-            "valid_until": valid_until,
-            "subject": subject,
-            "public_payload": public_payload,
-            "service_id": service_id
-        }),
+        audit_params,
         move |state| {
+            let live_actor = state
+                .participants
+                .get(&actor_id)
+                .cloned()
+                .ok_or_else(|| ApiError::unauthorized("signer participant no longer exists"))?;
+            if !live_actor.active {
+                return Err(ApiError::conflict(
+                    "PARTICIPANT_INACTIVE",
+                    "participant is inactive",
+                ));
+            }
+            if !matches!(
+                live_actor.chain_role,
+                ChainRole::Issuer | ChainRole::ChainOwner
+            ) {
+                return Err(ApiError::forbidden("participant cannot create anchors"));
+            }
+            if live_actor.operator != actor_clone.operator()
+                || live_actor.controller_did != actor_clone.did()
+            {
+                return Err(ApiError::unauthorized(
+                    "participant identity changed; retry the signed request",
+                ));
+            }
+            if let Some(key) = idempotency_key.as_deref()
+                && let Some(record) = state
+                    .anchor_idempotency
+                    .get(&actor_id)
+                    .and_then(|records| records.get(key))
+            {
+                if record.request_fingerprint == fingerprint {
+                    return Ok((record.anchor_id.clone(), false));
+                }
+                return Err(ApiError::conflict(
+                    "IDEMPOTENCY_KEY_CONFLICT",
+                    "idempotency_key was already used for a different anchor request",
+                ));
+            }
+            validate_subject(&live_actor, &anchor_type, subject.as_ref())?;
+            if let Some(service_id) = service_id.as_deref() {
+                let identity = state.service_identities.get(service_id).ok_or_else(|| {
+                    ApiError::forbidden(format!("service {service_id} is not registered"))
+                })?;
+                if identity.state != ServiceIdentityState::Active {
+                    return Err(ApiError::forbidden(format!(
+                        "service {service_id} is not active"
+                    )));
+                }
+                let issuer = identity.issuer_did.as_ref().ok_or_else(|| {
+                    ApiError::forbidden(format!("service {service_id} has no issuer DID"))
+                })?;
+                if issuer.state != chain_sdk::ServiceDidState::Active
+                    || issuer.did != live_actor.controller_did
+                {
+                    return Err(ApiError::forbidden(format!(
+                        "issuer DID {} is not the active issuer for service {service_id}",
+                        live_actor.controller_did
+                    )));
+                }
+            }
             if !state.anchor_types.contains(&anchor_type) {
                 return Err(ApiError::conflict(
                     "ANCHOR_TYPE_NOT_REGISTERED",
                     format!("anchor type not registered: {anchor_type:?}"),
                 )
-                .with_details(json!({"anchor_type": anchor_type})));
+                .with_details(json!({"anchor_type": &anchor_type})));
             }
             state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
             let anchor_id = format!("0x{:064x}", state.next_anchor_seq);
             let record = AnchorRecord {
                 anchor_id: anchor_id.clone(),
                 anchor_type,
-                submitter_id: actor_clone.id(),
-                issuer_did: actor_clone.did().to_string(),
+                submitter_id: actor_id,
+                issuer_did: live_actor.controller_did.clone(),
                 delegated_by_did: None,
                 payload_hash,
                 revoked: false,
@@ -490,17 +678,37 @@ async fn create_anchor(
                 service_id: service_id.clone(),
             };
             state.anchors.insert(anchor_id.clone(), record);
-            Ok(anchor_id)
+            if let Some(key) = idempotency_key {
+                state
+                    .anchor_idempotency
+                    .entry(actor_id)
+                    .or_default()
+                    .insert(
+                        key,
+                        AnchorIdempotencyRecord {
+                            anchor_id: anchor_id.clone(),
+                            request_fingerprint: fingerprint,
+                        },
+                    );
+            }
+            Ok((anchor_id, true))
         },
     )
     .await?;
-    state.emit(event(
-        "AnchorCreated",
-        Some(anchor_id.clone()),
-        Some(actor.id()),
-        json!({"anchor_type": request.anchor_type, "service_id": event_service_id}),
-    ));
-    Ok((StatusCode::CREATED, Json(json!({ "anchor_id": anchor_id }))))
+    if created {
+        state.emit(event(
+            "AnchorCreated",
+            Some(anchor_id.clone()),
+            Some(actor.id()),
+            json!({"anchor_type": event_anchor_type, "service_id": event_service_id}),
+        ));
+    }
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(json!({ "anchor_id": anchor_id }))))
 }
 
 async fn revoke_anchor(
@@ -649,6 +857,53 @@ async fn get_participant_by_did(
         .cloned()
         .map(Json)
         .ok_or_else(|| ApiError::not_found("PARTICIPANT_NOT_FOUND", "participant missing"))
+}
+
+async fn get_participant_attested(
+    State(state): ApiState,
+    Path(participant_id): Path<u32>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<AttestedParticipant>, ApiError> {
+    let nonce = attestation_nonce(&query)?;
+    let signer = require_attestation(&state)?;
+    let snapshot = state.snapshot().await;
+    let participant = snapshot.participants.get(&participant_id).ok_or_else(|| {
+        ApiError::not_found(
+            "PARTICIPANT_NOT_FOUND",
+            format!("participant {participant_id} not found"),
+        )
+    })?;
+    let (participant_json, proof) =
+        attest_record(signer, PARTICIPANT_ATTESTATION_DOMAIN, &nonce, participant).await?;
+    Ok(Json(AttestedParticipant {
+        participant_json,
+        proof,
+    }))
+}
+
+async fn get_participant_by_did_attested(
+    State(state): ApiState,
+    Path(did): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<AttestedParticipant>, ApiError> {
+    let nonce = attestation_nonce(&query)?;
+    let signer = require_attestation(&state)?;
+    let snapshot = state.snapshot().await;
+    let participant_id = snapshot
+        .did_participant
+        .get(&did)
+        .copied()
+        .ok_or_else(|| ApiError::not_found("PARTICIPANT_NOT_FOUND", "DID not bound"))?;
+    let participant = snapshot
+        .participants
+        .get(&participant_id)
+        .ok_or_else(|| ApiError::not_found("PARTICIPANT_NOT_FOUND", "participant missing"))?;
+    let (participant_json, proof) =
+        attest_record(signer, PARTICIPANT_ATTESTATION_DOMAIN, &nonce, participant).await?;
+    Ok(Json(AttestedParticipant {
+        participant_json,
+        proof,
+    }))
 }
 
 async fn get_participant_by_operator(
@@ -951,12 +1206,23 @@ async fn update_operator(
     }
     let new_operator = request.new_operator.clone();
     let event_operator = new_operator.clone();
+    let root_controller = state.config.service.root_controller.clone();
     commit(
         &state,
         &actor,
         "update_operator",
         json!({"participant_id": participant_id, "new_operator": new_operator}),
-        move |state| update_operator_index(state, participant_id, &new_operator),
+        move |state| {
+            if let Some(record) = state.participants.get(&participant_id)
+                && record.operator == root_controller
+            {
+                return Err(ApiError::conflict(
+                    "ROOT_OPERATOR_ROTATION_FORBIDDEN",
+                    "rotating the configured root_controller requires an out-of-band identity/config change",
+                ));
+            }
+            update_operator_index(state, participant_id, &new_operator)
+        },
     )
     .await?;
     state.emit(event(
@@ -1407,7 +1673,7 @@ async fn snapshot(State(state): ApiState, headers: HeaderMap) -> Result<Json<Sna
     require_admin(&state, &headers)?;
     let snapshot_state = state.snapshot().await;
     let audit = if state.config.snapshot.include_audit {
-        state.db.list_audit(None, None, None, 10_000)?
+        state.db.list_all_audit()?
     } else {
         Vec::new()
     };
@@ -2011,6 +2277,31 @@ async fn get_service(
         .cloned()
         .map(Json)
         .ok_or_else(|| ApiError::not_found("SERVICE_NOT_FOUND", "service not found"))
+}
+
+async fn get_service_attested(
+    State(state): ApiState,
+    Path(service_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<AttestedService>, ApiError> {
+    let nonce = attestation_nonce(&query)?;
+    let signer = require_attestation(&state)?;
+    let snapshot = state.snapshot().await;
+    let service = snapshot
+        .service_identities
+        .get(&service_id)
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "SERVICE_NOT_FOUND",
+                format!("service {service_id} not found"),
+            )
+        })?;
+    let (service_json, proof) =
+        attest_record(signer, SERVICE_ATTESTATION_DOMAIN, &nonce, service).await?;
+    Ok(Json(AttestedService {
+        service_json,
+        proof,
+    }))
 }
 
 async fn get_service_history(

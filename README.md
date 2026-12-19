@@ -4,7 +4,7 @@
 
 | 子项目 | 路径 | 说明 |
 |---|---|---|
-| `chain-owner-sdk` | `crates/chain-owner-sdk` | 链主专用 SDK：治理接口 + 委托锚定 + 链主两类密钥；内嵌 `chain-sdk`，经其 re-export 使用 `did-sdk` / `keyvault-core` |
+| `chain-owner-sdk` | `crates/chain-owner-sdk` | 链主专用 SDK：治理接口 + 委托锚定 + 链主两类密钥；内嵌 `chain-sdk`，经其 re-export 使用 `did-sdk`（含 `keyvault-core` 模块） |
 | `centralized-chain-service` | `services/centralized-chain` | 中心化模拟链独立 HTTP 服务，二进制 `centralized-state-service`；与 `chain-sdk` 的 `Centralized` 线协议兼容 |
 
 ```text
@@ -12,17 +12,19 @@ centralized-chain-service
   └── chain-owner-sdk（治理与证明规则）
         └── chain-sdk
               └── did-sdk
-                    └── keyvault-core
+                    └── keyvault-core（模块）
 ```
 
-当前版本 **v0.3.0**，依赖 `chain-sdk` v0.3.0；`did-sdk` 0.4.0 与 `keyvault-core` 0.4.0 只通过
-`chain-sdk` 的 re-export 消费。仓库内不直接依赖 `did-sdk`。
+当前版本 **v0.4.0-rc.1**，依赖 `chain-sdk` v0.4.0-rc.4；`did-sdk` v0.5.0-rc.2（含
+`keyvault-core` 模块）只通过 `chain-sdk` 的 re-export 消费。仓库内不直接依赖 `did-sdk`。
 
 ## 当前状态
 
 `chain-owner-sdk` 提供 Mock / Centralized 治理后端、治理证明与委托锚定、服务注册表治理，
 以及可供宿主内嵌的 `EmbeddedChainOwner` / `GovernanceState` 规则引擎。中心化服务提供
-锚定、参与方、DID、治理、委托、服务注册表、审计、事件和快照 API，使用单实例 SQLite。
+锚定、参与方、DID、治理、委托、服务注册表、审计、事件和快照 API，使用单实例 SQLite；
+在配置 G8 signer 后提供 anchor / participant / service 记录 attestation，并对
+`POST /anchors` 提供持久化幂等语义。
 
 `Chain` 后端、真实链 extrinsic 与多实例 HA 未实现。
 
@@ -31,13 +33,17 @@ centralized-chain-service
 | `chain-owner-sdk` Mock | ✅ |
 | `chain-owner-sdk` Centralized | ✅ |
 | 中心化服务 | ✅ 单实例 SQLite |
+| participant/service attestation | ✅ 服务端；chain-sdk CS-2 待接入 |
+| create-anchor 幂等 | ✅ 服务端持久化 |
 | 选择性披露兼容 | ✅ `anchor_payload_hash` / `vc_hash` 与 did-sdk 对齐 |
 | 多实例 HA | ⏭️ 未实现 |
 
-- 接口契约（v0.3.0）：
+- 接口契约（v0.4.0-rc.1）：
   [`docs/ChainOwnerSdk-Interface-Contract.md`](docs/ChainOwnerSdk-Interface-Contract.md)、
   [`docs/CentralizedChain-Service-Contract.md`](docs/CentralizedChain-Service-Contract.md)
-- 当前限制：Chain 写链、真实链节点连接、多实例 HA 与 PostgreSQL 存储未实现。
+- 当前限制：Chain 写链、真实链节点连接、多实例 HA 与 PostgreSQL 存储未实现；R3 审计发现
+  的请求签名 target/重放、治理 proof 重放、authority signature、启动时状态/审计链校验等
+  尚未闭环项见服务契约 §10。
 
 ## 快速开始
 
