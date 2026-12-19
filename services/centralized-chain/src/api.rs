@@ -2132,12 +2132,17 @@ fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> 
     let header = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| ApiError::unauthorized("missing Authorization header"))?;
-    let token = header
-        .strip_prefix("Bearer ")
-        .ok_or_else(|| ApiError::unauthorized("Authorization must be Bearer <token>"))?;
+        .ok_or_else(|| {
+            ApiError::unauthorized("missing Authorization header")
+                .with_details(json!({"auth": "admin_bearer"}))
+        })?;
+    let token = header.strip_prefix("Bearer ").ok_or_else(|| {
+        ApiError::unauthorized("Authorization must be Bearer <token>")
+            .with_details(json!({"auth": "admin_bearer"}))
+    })?;
     if token != expected {
-        return Err(ApiError::unauthorized("invalid admin token"));
+        return Err(ApiError::unauthorized("invalid admin token")
+            .with_details(json!({"reason": "invalid_admin_token"})));
     }
     Ok(())
 }

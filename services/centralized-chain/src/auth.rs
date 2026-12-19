@@ -6,6 +6,7 @@ use chain_sdk::{ChainRole, ParticipantRecord};
 
 use crate::app::AppState;
 use crate::error::ApiError;
+use serde_json::json;
 
 /// Authenticated participant.
 #[derive(Debug, Clone)]
@@ -54,7 +55,12 @@ pub async fn authenticate(
             StatusCode::UNAUTHORIZED,
             "REQUEST_AUTH_VERSION_UNSUPPORTED",
             format!("unsupported request authentication version: {version}"),
-        ));
+        )
+        .with_details(json!({
+            "header": chain_sdk::request_auth::HEADER_VERSION,
+            "expected": chain_sdk::request_auth::REQUEST_AUTH_VERSION,
+            "received": version
+        })));
     }
     let signer = header(headers, "x-chain-signer")?;
     let signature = header(headers, "x-chain-signature")?;
@@ -62,17 +68,25 @@ pub async fn authenticate(
     if op_header != op {
         return Err(ApiError::unauthorized(format!(
             "x-chain-op mismatch: expected {op}, got {op_header}"
-        )));
+        ))
+        .with_details(json!({"expected_op": op, "actual_op": op_header})));
     }
     let timestamp = header(headers, chain_sdk::request_auth::HEADER_TIMESTAMP)?
         .parse::<u64>()
-        .map_err(|error| ApiError::unauthorized(format!("invalid request timestamp: {error}")))?;
+        .map_err(|error| {
+            ApiError::unauthorized(format!("invalid request timestamp: {error}"))
+                .with_details(json!({"header": chain_sdk::request_auth::HEADER_TIMESTAMP}))
+        })?;
     if now_unix().abs_diff(timestamp) > chain_sdk::request_auth::REQUEST_AUTH_MAX_SKEW_SECS {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "REQUEST_EXPIRED",
             "request timestamp is outside the allowed clock-skew window",
-        ));
+        )
+        .with_details(json!({
+            "timestamp": timestamp,
+            "max_skew_secs": chain_sdk::request_auth::REQUEST_AUTH_MAX_SKEW_SECS
+        })));
     }
     let nonce = header(headers, chain_sdk::request_auth::HEADER_NONCE)?;
     if !chain_sdk::request_auth::is_valid_request_nonce(nonce) {
@@ -80,10 +94,13 @@ pub async fn authenticate(
             StatusCode::UNAUTHORIZED,
             "INVALID_REQUEST_NONCE",
             "request nonce must be 32 ASCII hex characters",
-        ));
+        )
+        .with_details(json!({"header": chain_sdk::request_auth::HEADER_NONCE})));
     }
-    let signature = hex::decode(signature)
-        .map_err(|error| ApiError::unauthorized(format!("invalid signature hex: {error}")))?;
+    let signature = hex::decode(signature).map_err(|error| {
+        ApiError::unauthorized(format!("invalid signature hex: {error}"))
+            .with_details(json!({"header": "x-chain-signature"}))
+    })?;
     let canonical = chain_sdk::canonical_json(&body_value)
         .map_err(|error| ApiError::invalid(error.to_string()))?;
     let payload = chain_sdk::request_auth::request_signing_input(
@@ -95,13 +112,17 @@ pub async fn authenticate(
         &canonical,
     );
 
-    let ss58 = signer
-        .strip_prefix("chain-account/")
-        .ok_or_else(|| ApiError::unauthorized("x-chain-signer must be chain-account/<SS58>"))?;
-    let public = chain_sdk::keyvault_core::crypto::ss58_to_account_id(ss58)
-        .map_err(|error| ApiError::unauthorized(format!("invalid signer SS58: {error}")))?;
+    let ss58 = signer.strip_prefix("chain-account/").ok_or_else(|| {
+        ApiError::unauthorized("x-chain-signer must be chain-account/<SS58>")
+            .with_details(json!({"header": "x-chain-signer", "expected_prefix": "chain-account/"}))
+    })?;
+    let public = chain_sdk::keyvault_core::crypto::ss58_to_account_id(ss58).map_err(|error| {
+        ApiError::unauthorized(format!("invalid signer SS58: {error}"))
+            .with_details(json!({"header": "x-chain-signer"}))
+    })?;
     if !sr25519::verify(&public, &payload, &signature) {
-        return Err(ApiError::unauthorized("request signature mismatch"));
+        return Err(ApiError::unauthorized("request signature mismatch")
+            .with_details(json!({"reason": "signature_mismatch"})));
     }
     state.db.consume_request_nonce(signer, nonce, timestamp)?;
 
@@ -110,12 +131,18 @@ pub async fn authenticate(
         .account_participant
         .get(ss58)
         .copied()
-        .ok_or_else(|| ApiError::unauthorized("signer is not a registered participant"))?;
+        .ok_or_else(|| {
+            ApiError::unauthorized("signer is not a registered participant")
+                .with_details(json!({"signer": ss58}))
+        })?;
     let participant = snapshot
         .participants
         .get(&participant_id)
         .cloned()
-        .ok_or_else(|| ApiError::unauthorized("participant record missing"))?;
+        .ok_or_else(|| {
+            ApiError::unauthorized("participant record missing")
+                .with_details(json!({"participant_id": participant_id}))
+        })?;
     if !participant.active {
         return Err(ApiError::conflict(
             "PARTICIPANT_INACTIVE",
@@ -128,10 +155,12 @@ pub async fn authenticate(
 /// Require the configured root `ChainOwner`.
 pub fn ensure_root(state: &AppState, actor: &Actor) -> Result<(), ApiError> {
     if actor.role() != ChainRole::ChainOwner {
-        return Err(ApiError::forbidden("caller is not ChainOwner"));
+        return Err(ApiError::forbidden("caller is not ChainOwner")
+            .with_details(json!({"required_role": "chain_owner"})));
     }
     if actor.operator() != state.config.service.root_controller {
-        return Err(ApiError::forbidden("caller is not root_controller"));
+        return Err(ApiError::forbidden("caller is not root_controller")
+            .with_details(json!({"required_role": "root_controller"})));
     }
     Ok(())
 }
@@ -140,7 +169,8 @@ pub fn ensure_root(state: &AppState, actor: &Actor) -> Result<(), ApiError> {
 pub fn ensure_issuer(actor: &Actor) -> Result<(), ApiError> {
     match actor.role() {
         ChainRole::Issuer | ChainRole::ChainOwner => Ok(()),
-        ChainRole::Verifier => Err(ApiError::forbidden("Verifier cannot write anchors")),
+        ChainRole::Verifier => Err(ApiError::forbidden("Verifier cannot write anchors")
+            .with_details(json!({"required_roles": ["issuer", "chain_owner"]}))),
     }
 }
 
@@ -160,7 +190,10 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, ApiError> {
     headers
         .get(name)
         .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| ApiError::unauthorized(format!("missing header {name}")))
+        .ok_or_else(|| {
+            ApiError::unauthorized(format!("missing header {name}"))
+                .with_details(json!({"header": name}))
+        })
 }
 
 fn now_unix() -> u64 {

@@ -1,10 +1,10 @@
-# ChainOwnerSdk Interface Contract (v0.4.0-rc.14)
+# ChainOwnerSdk Interface Contract (v0.4.0-rc.15)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.4.0-rc.14 |
+| Package | `chain-owner-sdk` v0.4.0-rc.15 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
-| Dependencies | `chain-sdk` v0.4.0-rc.8; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.9; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
 
 ## 1. Position and Boundaries
@@ -346,11 +346,11 @@ pure rules and record builders; `wire` exposes the HTTP request body DTOs and
 pub struct OwnerKeys {
     pub vault: Arc<dyn KeyVault>,
     pub chain_account: KeyId,   // chain-account/<SS58>, sr25519
-    pub participant_did: KeyId, // participant-did/<...>, ed25519
+    pub participant_did: KeyId, // participant-did/<...> or issuer-did/<...>, ed25519
 }
 ```
 
-- `OwnerKeys::new` validates both KeyId namespaces without loading key material.
+- `OwnerKeys::new` validates both KeyId namespaces without loading key material: `chain-account/` for the operator, and `participant-did/` or `issuer-did/` for the participant DID key (matching chain-sdk).
 - `sign_extrinsic` signs governance HTTP/extrinsic payloads with the chain-account key.
 - `sign_owner_assertion` signs chain-owner `did:web` assertions with the
   participant-did key.
@@ -365,7 +365,7 @@ pub struct OwnerKeys {
 |---|---|
 | `mode` | `mock` or `centralized` |
 | `owner` | `OwnerIdentity` (participant id, controller DID, operator) |
-| `key_vault` | `chain-sdk` KeyVault configuration; `keys.operator` is `chain-account/<SS58>`, `keys.participant_did` is `participant-did/<...>` |
+| `key_vault` | `chain-sdk` KeyVault configuration; `keys.operator` is `chain-account/<SS58>`, `keys.participant_did` is `participant-did/<...>` or `issuer-did/<...>` |
 | `did_vc_storage_path` | VC storage path handed to `did-sdk` |
 | `mock_state_path` | Optional persisted Mock state path |
 | `centralized_endpoint` | Service base URL for Centralized mode |
@@ -541,10 +541,20 @@ consumes `binding_id` durably and globally across all services and restarts.
 
 A `SelfIdentityBinding` is the chain-sdk credential format. Its canonical signature,
 validity window, service/role/scope fields and authority are checked by the host
-service (and by the Mock's DID registration). `ServiceDidRole::Issuer` replaces the
-current issuer binding; `ServiceDidRole::Service` adds a service binding. A service
-identity is returned as the chain-sdk `ServiceIdentity`; `ServiceRegistryRecord` is the
+service (and by the Mock's DID registration). The credential `roles` must contain the
+requested role (`issuer` or `service`); `binding_id` is single-use. `ServiceDidRole::Issuer`
+replaces the current issuer binding; `ServiceDidRole::Service` adds a service binding.
+A service identity is returned as the chain-sdk `ServiceIdentity`; `ServiceRegistryRecord` is the
 summary returned by registration. History and revocation are host-service concerns.
+
+**Mock service registry is test-only.** It is process-local, is not persisted with
+the wrapped `chain-sdk` Mock state, and does not implement the centralized service's
+root/platform-authority permission checks. Production integrations must use the
+centralized backend.
+
+HTTP path segments built by the centralized backend for service IDs and DIDs are
+percent-encoded. `OwnerKeys` accepts `participant-did/` or `issuer-did/` for the
+participant signing key, matching chain-sdk's namespace rules.
 
 ### 4.5 Limits
 

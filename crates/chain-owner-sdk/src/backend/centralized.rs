@@ -132,6 +132,20 @@ impl CentralizedChainOwnerSdk {
         Url::parse(&format!("{}{}", self.endpoint, path))
             .map_err(|error| ChainOwnerError::ConfigError(format!("invalid endpoint: {error}")))
     }
+
+    fn path(&self, segments: &[&str]) -> Result<String, ChainOwnerError> {
+        let mut path = String::new();
+        for segment in segments {
+            if segment.is_empty() {
+                return Err(ChainOwnerError::InvalidArgument(
+                    "HTTP path segment must not be empty".into(),
+                ));
+            }
+            path.push('/');
+            path.push_str(&encode_path_segment(segment)?);
+        }
+        Ok(path)
+    }
 }
 
 async fn parse_json<T: DeserializeOwned>(
@@ -450,28 +464,28 @@ impl ServiceRegistryAdmin for CentralizedChainOwnerSdk {
             role,
             credential: credential.clone(),
         };
-        let path = format!("/services/{service_id}/dids");
+        let path = self.path(&["services", service_id, "dids"])?;
         self.signed_post("register_service_did", &path, &body)
             .await?;
         Ok(())
     }
 
     async fn revoke_service_did(&self, service_id: &str, did: &str) -> Result<(), ChainOwnerError> {
-        let path = format!("/services/{service_id}/dids/{did}/revoke");
+        let path = self.path(&["services", service_id, "dids", did, "revoke"])?;
         self.signed_post("revoke_service_did", &path, &serde_json::json!({}))
             .await?;
         Ok(())
     }
 
     async fn revoke_service(&self, service_id: &str) -> Result<(), ChainOwnerError> {
-        let path = format!("/services/{service_id}/revoke");
+        let path = self.path(&["services", service_id, "revoke"])?;
         self.signed_post("revoke_service", &path, &serde_json::json!({}))
             .await?;
         Ok(())
     }
 
     async fn service_identity(&self, service_id: &str) -> Result<ServiceIdentity, ChainOwnerError> {
-        let url = self.url(&format!("/services/{service_id}"))?;
+        let url = self.url(&self.path(&["services", service_id])?)?;
         let response = self.http.get(url).send().await.map_err(|error| {
             ChainOwnerError::ChainSdk(ChainSdkError::NetworkError(error.to_string()))
         })?;
@@ -479,5 +493,36 @@ impl ServiceRegistryAdmin for CentralizedChainOwnerSdk {
             return Err(map_error(response, None).await);
         }
         parse_json(response).await
+    }
+}
+
+fn encode_path_segment(value: &str) -> Result<String, ChainOwnerError> {
+    let mut url = Url::parse("http://placeholder")
+        .map_err(|error| ChainOwnerError::ConfigError(format!("URL encoder: {error}")))?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| ChainOwnerError::ConfigError("URL encoder has no path".into()))?;
+        segments.push(value);
+    }
+    Ok(url.path().trim_start_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::encode_path_segment;
+
+    #[test]
+    fn path_segment_encoding_protects_reserved_characters() {
+        assert_eq!(
+            encode_path_segment("svc/一?b#c").unwrap(),
+            "svc%2F%E4%B8%80%3Fb%23c"
+        );
+        assert_eq!(
+            encode_path_segment("did:web:issuer.example.com").unwrap(),
+            "did:web:issuer.example.com"
+        );
     }
 }

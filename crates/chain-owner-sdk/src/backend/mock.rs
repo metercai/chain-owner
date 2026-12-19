@@ -31,7 +31,10 @@ use crate::types::{
     ServiceAuthorityRecord, ServiceRegistryRecord, UpdateOperatorRequest,
 };
 
-/// Mock chain-owner SDK.
+/// Mock chain-owner SDK for tests and local development.
+///
+/// The embedded service registry is process-local and is not a production
+/// authority; use the centralized backend for durable registry state.
 pub struct MockChainOwnerSdk {
     owner: OwnerIdentity,
     keys: OwnerKeys,
@@ -44,6 +47,7 @@ pub struct MockChainOwnerSdk {
 }
 
 #[derive(Default)]
+/// Process-local service registry used only by the Mock backend.
 struct MockServiceRegistry {
     authorities: BTreeMap<String, ServiceAuthorityRecord>,
     identities: BTreeMap<String, ServiceIdentity>,

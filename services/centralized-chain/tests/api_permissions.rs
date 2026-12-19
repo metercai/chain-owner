@@ -551,6 +551,9 @@ async fn invalid_signature_is_rejected() {
         .await
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "UNAUTHORIZED");
+    assert_eq!(error["details"]["reason"], "signature_mismatch");
 }
 
 #[tokio::test]

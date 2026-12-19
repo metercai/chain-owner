@@ -1,7 +1,7 @@
 //! Chain-owner two-key management.
 //!
 //! - `chain-account/` (sr25519) signs governance HTTP / extrinsic payloads;
-//! - `participant-did/` (ed25519) signs chain-owner `did:web` assertions.
+//! - `participant-did/` or `issuer-did/` (ed25519) signs chain-owner `did:web` assertions.
 //!
 //! Both entry points delegate to `chain-sdk`'s namespace-checked primitives;
 //! this module only validates the configured `KeyId` prefixes.
@@ -24,7 +24,7 @@ pub struct OwnerKeys {
     pub vault: Arc<dyn KeyVault>,
     /// `chain-account/<SS58>`.
     pub chain_account: KeyId,
-    /// `participant-did/<...>`.
+    /// `participant-did/<...>` or `issuer-did/<...>`.
     pub participant_did: KeyId,
 }
 
@@ -46,7 +46,7 @@ impl OwnerKeys {
         participant_did_key_id: &str,
     ) -> Result<Self, ChainOwnerError> {
         let chain_account = validate_key(operator_key_id, KeyNamespace::ChainAccount)?;
-        let participant_did = validate_key(participant_did_key_id, KeyNamespace::ParticipantDid)?;
+        let participant_did = validate_participant_key(participant_did_key_id)?;
         Ok(Self {
             vault,
             chain_account,
@@ -79,6 +79,19 @@ impl OwnerKeys {
         .await
         .map_err(ChainOwnerError::from)
     }
+}
+
+fn validate_participant_key(value: &str) -> Result<KeyId, ChainOwnerError> {
+    let key = KeyId(value.to_string());
+    if !matches!(
+        key.namespace(),
+        Some(KeyNamespace::ParticipantDid | KeyNamespace::IssuerDid)
+    ) {
+        return Err(ChainOwnerError::KeyNamespaceViolation(format!(
+            "key {value} must start with participant-did/ or issuer-did/"
+        )));
+    }
+    Ok(key)
 }
 
 fn validate_key(value: &str, expected: KeyNamespace) -> Result<KeyId, ChainOwnerError> {
@@ -122,6 +135,12 @@ mod tests {
             OwnerKeys::new(vault, "chain-account/x", "chain-account/y"),
             Err(ChainOwnerError::KeyNamespaceViolation(_))
         ));
+    }
+
+    #[test]
+    fn accepts_issuer_did_participant_namespace() {
+        let vault: Arc<dyn KeyVault> = Arc::new(MemoryKeystore::new());
+        assert!(OwnerKeys::new(vault, "chain-account/x", "issuer-did/issuer-key").is_ok());
     }
 
     #[tokio::test]

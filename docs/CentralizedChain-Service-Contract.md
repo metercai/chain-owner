@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.4.0-rc.14)
+# Centralized Chain Service Contract (v0.4.0-rc.15)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.4.0-rc.14; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.15; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.4.0-rc.8; `chain-owner-sdk` v0.4.0-rc.14; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.9; `chain-owner-sdk` v0.4.0-rc.15; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -168,7 +168,10 @@ Error bodies contain:
 ```
 
 `details` is null or a structured object. The service does not emit a `request_id`
-field. Status/code handling:
+field. Authentication/authorization failures keep the stable top-level
+`UNAUTHORIZED` code and add structured details (`header`, `expected_op`, `reason`,
+`required_role`, `auth`, etc.) so clients can distinguish causes without a new
+top-level code. Status/code handling:
 
 | Status | Code or condition |
 |---|---|
@@ -426,6 +429,15 @@ DID records, business types or the service registry. `/metrics` exposes
 `/snapshot` and `/restore` require `Authorization: Bearer <token>`. The token comes
 from `[service].admin_token_env`; if it is not configured both routes return 503 and
 a missing/wrong token returns 401.
+
+Public-by-design routes are `/health`, `/metrics`, `/audit-log`, `/audit-log/head`,
+`/genesis`, `/events`, public anchor/DID/service reads, service history and attested
+reads. They are not protected by the service beyond the checks described for each
+route. A production deployment must place them behind its deployment/gateway policy
+(reverse proxy authentication, IP allowlist, private network, or rate limiting) when
+they are not intended for public consumption; `/audit-log`, `/genesis`, `/metrics`
+and `/events` in particular expose operational or registry data. Only `/snapshot`
+and `/restore` use the admin bearer token.
 
 ## 5. Permission Matrix
 
@@ -688,7 +700,13 @@ the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind`,
   rc.5 may send stable keys. There is no event replay and no server-side attestation
   nonce cache.
 - `GET /anchors` requires a subject query parameter and returns a projection; clients
-  that omit it receive 400.
+  that omit it receive 400. chain-sdk's unscoped legacy `list_anchors` method is
+  deprecated and cannot satisfy this service; chain-owner clients must use
+  `list_anchors_by_subject`. No unscoped enumeration is added.
+- Create-anchor responses return only `{anchor_id}`; there is no service-signed write
+  receipt in this release. A client that needs evidence should read the anchor and,
+  via chain-sdk/CS-2, its attested form; a signed create receipt remains a CS-2
+  follow-up.
 
 R3 audit limitations still open in this pre-release:
 
