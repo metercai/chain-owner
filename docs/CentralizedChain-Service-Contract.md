@@ -328,8 +328,9 @@ The attested participant reads return the current participant record in the form
 described in §7. A root operator rotation for the participant whose operator equals
 `[service].root_controller` is rejected with 409
 `ROOT_OPERATOR_ROTATION_FORBIDDEN`; changing the configured root requires an
-out-of-band config/identity change. The optional self controller-DID proof and the
-absence of governance-proof replay prevention remain R3 audit limitations (§10).
+out-of-band config/identity change. Controller changes require the new-controller
+proof, and governance proof replay is consumed persistently. Remaining deployment and
+lifecycle limits are listed in §10.
 
 ### 4.3 Types
 
@@ -710,7 +711,7 @@ the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind`,
   `get_anchor_attested`); the service itself does not add a separate signed create
   receipt.
 
-R3 audit limitations still open in this pre-release:
+Known limits and deferred follow-ups (outside R3 interface closure):
 
 - service-side governance proof/delegation replay is consumed persistently; the
   chain-owner-sdk Mock consumes proofs only process-locally, the Embedded engine
