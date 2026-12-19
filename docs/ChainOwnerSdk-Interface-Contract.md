@@ -1,8 +1,8 @@
-# ChainOwnerSdk Interface Contract (v0.4.0-rc.2)
+# ChainOwnerSdk Interface Contract (v0.4.0-rc.3)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.4.0-rc.2 |
+| Package | `chain-owner-sdk` v0.4.0-rc.3 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
 | Dependencies | `chain-sdk` v0.4.0-rc.4; `did-sdk` v0.5.0-rc.2 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
@@ -389,7 +389,7 @@ The default clock-skew constant is `DEFAULT_MAX_CLOCK_SKEW_SECS = 300`.
 | `ParticipantIdMismatch { expected, actual }` | Proof targets a different participant id |
 | `InvalidProof(String)` | Malformed or wrong-purpose proof envelope |
 | `ProofExpired` | Proof timestamp outside the accepted window |
-| `ProofReplay` | Service-reported replay code; the SDK has no replay cache |
+| `ProofReplay` | Service-reported replay code after a proof was consumed; the SDK itself has no replay cache |
 | `Unsupported(String)` | Operation unsupported by the current backend; also used by the embedded engine's `sign_owner_assertion` |
 | `ConfigError(String)` | Invalid configuration |
 | `SigningFailed(String)` | KeyVault/signing failure |
@@ -445,8 +445,10 @@ controllers still have no cryptographic key binding in this pre-release; their p
 signer is only required to be a valid `did:key`. That `did:web` policy remains an R3
 decision item.
 
-There is no persistent consumed-proof/replay cache; freshness is enforced only by the
-timestamp window. `ProofReplay` exists for mapping a service error code.
+The centralized service consumes successful governance proofs and delegation
+authorizations persistently; the SDK itself (including Mock/Embedded) still has no
+consumed-proof cache, so those local surfaces enforce only the timestamp window.
+`ProofReplay` remains the service-error mapping.
 
 ### 4.3 Delegated anchoring
 

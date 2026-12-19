@@ -348,6 +348,58 @@ async fn root_operator_rotation_is_rejected() {
 }
 
 #[tokio::test]
+async fn governance_proof_replay_is_rejected() {
+    let fixture = fixture().await;
+    let new_operator_key = fixture
+        .vault
+        .generate(KeyNamespace::ChainAccount, KeyAlgorithm::Sr25519)
+        .await
+        .unwrap();
+    let new_operator = new_operator_key
+        .0
+        .strip_prefix("chain-account/")
+        .unwrap()
+        .to_string();
+    let timestamp = now_unix();
+    let signature = fixture
+        .vault
+        .sign_checked(
+            &new_operator_key,
+            &operator_rotation_signing_input(1, &new_operator, timestamp),
+            KeyNamespace::ChainAccount,
+            KeyAlgorithm::Sr25519,
+        )
+        .await
+        .unwrap()
+        .0;
+    let proof = build_operator_rotation_proof(1, &new_operator, timestamp, signature).unwrap();
+    let body = json!({
+        "new_operator": new_operator,
+        "new_operator_signature": hex::encode(proof)
+    });
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "update_operator",
+        "/participants/1/operator",
+        body.clone(),
+    )
+    .await;
+    assert!(response.status().is_success());
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "update_operator",
+        "/participants/1/operator",
+        body,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "PROOF_REPLAY");
+}
+
+#[tokio::test]
 async fn invalid_signature_is_rejected() {
     let fixture = fixture().await;
     let body = json!({"anchor_type": {"kind": "EmailBinding"}, "payload_hash": "blake2b:aa", "valid_until": 0});

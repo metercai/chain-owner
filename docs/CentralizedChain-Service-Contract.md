@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.4.0-rc.2)
+# Centralized Chain Service Contract (v0.4.0-rc.3)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.4.0-rc.2; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.4.0-rc.3; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.4.0-rc.4; `chain-owner-sdk` v0.4.0-rc.2; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.4.0-rc.4; `chain-owner-sdk` v0.4.0-rc.3; `did-sdk` v0.5.0-rc.2 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
@@ -147,7 +147,7 @@ field. Status/code handling:
 | 403 | `UNAUTHORIZED`: authenticated signer lacks the required role or root permission; `DOMAIN_NOT_AUTHORIZED` for scoped anchor domains |
 | 404 | Resource-specific code: `ANCHOR_NOT_FOUND`, `PARTICIPANT_NOT_FOUND`, `DID_NOT_FOUND`, `SERVICE_NOT_FOUND`, `SERVICE_AUTHORITY_NOT_FOUND`, `SERVICE_BINDING_NOT_FOUND` |
 | 409 | State conflict: for example `ANCHOR_REVOKED`, `ANCHOR_PERMANENT`, `ANCHOR_TYPE_NOT_REGISTERED`, `DID_ALREADY_BOUND`, `DID_ALREADY_EXISTS`, `PARTICIPANT_ID_MISMATCH`, `PARTICIPANT_INACTIVE`, `SERVICE_ALREADY_EXISTS`, `SERVICE_NOT_ACTIVE` |
-| 422 | Proof or credential validation: `INVALID_DID_SIGNATURE`, `INVALID_OPERATOR_SIGNATURE`, `INVALID_DELEGATION_SIGNATURE`, `PROOF_EXPIRED`, `INVALID_PROOF`, `INVALID_SERVICE_BINDING` |
+| 422 | Proof or credential validation: `INVALID_DID_SIGNATURE`, `INVALID_OPERATOR_SIGNATURE`, `INVALID_DELEGATION_SIGNATURE`, `PROOF_EXPIRED`, `PROOF_REPLAY`, `INVALID_PROOF`, `INVALID_SERVICE_BINDING` |
 | 500 | `INTERNAL` or `CONFIG` |
 | 503 | `UNAVAILABLE` (admin token not configured) or `ATTESTATION_UNAVAILABLE` (no attestation signer) |
 
@@ -277,6 +277,14 @@ participants (409 `PARTICIPANT_INACTIVE`). Domain updates replace the stored
 `authorized_domains` list. The operator and controller-DID proofs use the
 `GovernanceProof` checks owned by `chain-owner-sdk`.
 
+A successful state change consumes the exact governance proof bytes in the same
+SQLite transaction as state and audit: the service stores a hash in
+`consumed_governance_proofs`. Reusing that proof returns 422 `PROOF_REPLAY` and does
+not mutate state. Failed authorization/policy checks do not consume the proof.
+Consumed identities are retained for at least 600 seconds (longer than the ±300 s
+proof time window), survive restart, and are not cleared by snapshot restore. The
+table is outside `state_hash` and snapshots.
+
 The attested participant reads return the current participant record in the form
 described in §7. A root operator rotation for the participant whose operator equals
 `[service].root_controller` is rejected with 409
@@ -336,7 +344,8 @@ payload_hash = "blake2b:" + hex(BLAKE2b-256(input))
 
 The delegated issuer must be a `did:key`, the subject and VC type must be non-empty,
 `vc_hash` must be `blake2b:<64 hex>`, and the VC type must be allowed by `[policy]`.
-A disallowed VC type is 403.
+A disallowed VC type is 403. The decoded delegation authorization is consumed like
+the governance proofs above; replay returns 422 `PROOF_REPLAY`.
 
 ### 4.6 Service Registry
 
@@ -525,6 +534,9 @@ audit entry (and head) in one SQLite transaction. `[storage].backend` must be
 verifies the stored state hash, the full audit chain/head and basic state invariants
 before serving (§2).
 
+A separate `consumed_governance_proofs` table stores proof hashes with their consume
+time; it is independent of `state_hash` and snapshots.
+
 Each audit entry is:
 
 ```text
@@ -614,7 +626,9 @@ R3 audit limitations still open in this pre-release:
 - the request signature covers `op + canonical body` only, not the HTTP method/path
   target and not a timestamp/nonce; route-target replay and request replay remain
   possible until the chain-sdk/chain-owner-sdk signing protocol v2 is adopted;
-- governance proofs have no persisted consumed-proof store; a did:web controller's
+- service-side governance proof/delegation replay is consumed persistently; the
+  chain-owner-sdk Mock/Embedded host surfaces do not share that table, and the
+  registration signing input still does not cover its timestamp; a did:web controller's
   proof signer has no cryptographic key binding (did:key targets are bound); a self
   controller-DID update may omit the new-DID proof;
 - `POST /service-authorities` accepts/ignores the authority signature without

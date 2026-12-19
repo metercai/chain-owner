@@ -14,6 +14,10 @@ use crate::audit::{AuditEntry, AuditResult};
 use crate::error::ApiError;
 use crate::state::State;
 
+/// Keep consumed proof identities longer than a proof can remain time-valid
+/// (the governance proofs use a ±300 s clock-skew window).
+const CONSUMED_PROOF_RETENTION_SECS: u64 = 600;
+
 /// SQLite-backed store.
 pub struct Db {
     conn: Mutex<Connection>,
@@ -96,8 +100,38 @@ impl Db {
         state_hash: &str,
         audit: Option<&AuditEntry>,
     ) -> Result<(), ApiError> {
+        self.save_with_consumed_proof(state, state_hash, audit, None)
+    }
+
+    /// Persist state, audit and an optional consumed governance-proof hash in
+    /// one transaction. A duplicate proof identity fails with `PROOF_REPLAY`.
+    pub fn save_with_consumed_proof(
+        &self,
+        state: &State,
+        state_hash: &str,
+        audit: Option<&AuditEntry>,
+        consumed_proof: Option<&str>,
+    ) -> Result<(), ApiError> {
         let mut conn = self.lock()?;
         let transaction = conn.transaction()?;
+        if let Some(proof_hash) = consumed_proof {
+            let now = now_unix();
+            transaction.execute(
+                "DELETE FROM consumed_governance_proofs WHERE consumed_at < ?1",
+                params![now.saturating_sub(CONSUMED_PROOF_RETENTION_SECS) as i64],
+            )?;
+            let inserted = transaction.execute(
+                "INSERT OR IGNORE INTO consumed_governance_proofs
+                 (proof_hash, consumed_at) VALUES (?1, ?2)",
+                params![proof_hash, now as i64],
+            )?;
+            if inserted == 0 {
+                return Err(ApiError::unprocessable(
+                    "PROOF_REPLAY",
+                    "governance proof was already consumed",
+                ));
+            }
+        }
         let json = serde_json::to_string(state)?;
         transaction.execute(
             "INSERT INTO state (id, json, state_hash, updated_at) VALUES (1, ?1, ?2, ?3)
@@ -247,6 +281,10 @@ fn migrate(conn: &Connection) -> Result<(), ApiError> {
          CREATE TABLE IF NOT EXISTS meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS consumed_governance_proofs (
+            proof_hash TEXT PRIMARY KEY,
+            consumed_at INTEGER NOT NULL
          );",
     )
     .map_err(|error| ApiError::config(format!("migrate: {error}")))

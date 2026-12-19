@@ -249,6 +249,10 @@ fn anchor_create_fingerprint(
     Ok(format!("sha256:{}", hex::encode(Sha256::digest(canonical))))
 }
 
+fn proof_fingerprint(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
+
 async fn commit<F, T>(
     state: &Arc<AppState>,
     actor: &Actor,
@@ -259,9 +263,28 @@ async fn commit<F, T>(
 where
     F: FnOnce(&mut ServiceState) -> Result<T, ApiError>,
 {
-    commit_outcome(state, actor, operation, params, move |state| {
-        mutate(state).map(|value| (value, true))
-    })
+    commit_with_optional_proof(state, actor, operation, params, None, mutate).await
+}
+
+async fn commit_with_optional_proof<F, T>(
+    state: &Arc<AppState>,
+    actor: &Actor,
+    operation: &str,
+    params: Value,
+    consumed_proof: Option<&str>,
+    mutate: F,
+) -> Result<T, ApiError>
+where
+    F: FnOnce(&mut ServiceState) -> Result<T, ApiError>,
+{
+    commit_inner(
+        state,
+        actor,
+        operation,
+        params,
+        consumed_proof,
+        move |state| mutate(state).map(|value| (value, true)),
+    )
     .await
     .map(|(value, _)| value)
 }
@@ -276,6 +299,20 @@ async fn commit_outcome<F, T>(
     actor: &Actor,
     operation: &str,
     params: Value,
+    mutate: F,
+) -> Result<(T, bool), ApiError>
+where
+    F: FnOnce(&mut ServiceState) -> Result<(T, bool), ApiError>,
+{
+    commit_inner(state, actor, operation, params, None, mutate).await
+}
+
+async fn commit_inner<F, T>(
+    state: &Arc<AppState>,
+    actor: &Actor,
+    operation: &str,
+    params: Value,
+    consumed_proof: Option<&str>,
     mutate: F,
 ) -> Result<(T, bool), ApiError>
 where
@@ -301,7 +338,11 @@ where
                 after_hash.clone(),
                 head,
             );
-            if let Err(error) = state.db.save(&guard, &after_hash, Some(&entry)) {
+            if let Err(error) =
+                state
+                    .db
+                    .save_with_consumed_proof(&guard, &after_hash, Some(&entry), consumed_proof)
+            {
                 *guard = before_state;
                 return Err(error);
             }
@@ -952,8 +993,9 @@ async fn register_participant(
         authorized_domains: request.authorized_domains.clone(),
     };
     verify_registration_proof(&signature, &fields, now_unix(), DEFAULT_MAX_CLOCK_SKEW_SECS)?;
+    let consumed_proof = proof_fingerprint(&signature);
     let record = build_participant_record(&fields)?;
-    let id = commit(
+    let id = commit_with_optional_proof(
         &state,
         &actor,
         "register_participant",
@@ -963,6 +1005,7 @@ async fn register_participant(
             "operator": fields.operator,
             "chain_role": fields.chain_role
         }),
+        Some(&consumed_proof),
         move |state| {
             if state.next_participant_id != expected {
                 return Err(ApiError::conflict(
@@ -1106,6 +1149,7 @@ async fn update_controller_did(
         .new_controller_did
         .or(request.controller_did)
         .ok_or_else(|| ApiError::invalid("controller_did or new_controller_did is required"))?;
+    let mut consumed_proof = None;
     if let Some(signature) = request.new_did_signature.as_deref() {
         let signature = decode_signature_hex(signature)?;
         let proof = verify_controller_did_proof(
@@ -1120,17 +1164,19 @@ async fn update_controller_did(
                 "proof DID mismatch",
             ));
         }
+        consumed_proof = Some(proof_fingerprint(&signature));
     } else if actor.id() != participant_id {
         return Err(ApiError::forbidden(
             "root must use /force-controller-did with a new DID signature",
         ));
     }
     let event_did = new_did.clone();
-    commit(
+    commit_with_optional_proof(
         &state,
         &actor,
         "update_controller_did",
         json!({"participant_id": participant_id, "new_controller_did": new_did}),
+        consumed_proof.as_deref(),
         move |state| update_did_index(state, participant_id, &new_did),
     )
     .await?;
@@ -1167,11 +1213,13 @@ async fn force_controller_did(
     }
     let new_did = request.new_controller_did.clone();
     let event_did = new_did.clone();
-    commit(
+    let consumed_proof = proof_fingerprint(&signature);
+    commit_with_optional_proof(
         &state,
         &actor,
         "force_update_controller_did",
         json!({"participant_id": participant_id, "new_controller_did": new_did}),
+        Some(&consumed_proof),
         move |state| update_did_index(state, participant_id, &new_did),
     )
     .await?;
@@ -1209,11 +1257,13 @@ async fn update_operator(
     let new_operator = request.new_operator.clone();
     let event_operator = new_operator.clone();
     let root_controller = state.config.service.root_controller.clone();
-    commit(
+    let consumed_proof = proof_fingerprint(&signature);
+    commit_with_optional_proof(
         &state,
         &actor,
         "update_operator",
         json!({"participant_id": participant_id, "new_operator": new_operator}),
+        Some(&consumed_proof),
         move |state| {
             if let Some(record) = state.participants.get(&participant_id)
                 && record.operator == root_controller
@@ -1427,7 +1477,8 @@ async fn submit_delegated_anchor(
     let issuer_did_for_event = issuer_did.clone();
     let actor_did_for_closure = actor_did.clone();
     let actor_did_for_event = actor_did.clone();
-    let anchor_id = commit(
+    let consumed_proof = proof_fingerprint(&authorization);
+    let anchor_id = commit_with_optional_proof(
         &state,
         &actor,
         "submit_delegated_anchor",
@@ -1438,6 +1489,7 @@ async fn submit_delegated_anchor(
             "vc_hash": vc_hash,
             "valid_until": valid_until
         }),
+        Some(&consumed_proof),
         move |state| {
             if !state.anchor_types.contains(&AnchorType::IssuedVc) {
                 return Err(ApiError::conflict(
