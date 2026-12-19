@@ -291,6 +291,16 @@ pub struct ServiceAuthorityRecord {
     pub service_kind: ServiceKind,
     pub scope_id: String,
     pub active: bool,
+    pub platform_authority_delegation: PlatformAuthorityDelegation,
+}
+
+pub struct PlatformAuthorityDelegation {
+    pub version: u8,
+    pub authority: String,
+    pub operator: String,
+    pub service_kind: ServiceKind,
+    pub scope_id: String,
+    pub signature: String,
 }
 
 pub struct ServiceRegistryRecord {
@@ -385,6 +395,7 @@ The default clock-skew constant is `DEFAULT_MAX_CLOCK_SKEW_SECS = 300`.
 | `InvalidDidSignature(String)` | DID proof/signature failure |
 | `InvalidOperatorSignature(String)` | Operator proof/signature failure |
 | `InvalidDelegationSignature(String)` | Delegation authorization failure |
+| `InvalidPlatformAuthorityDelegation(String)` | Root-signed platform authority delegation failure |
 | `IssuerNotAuthorizedForVcType(String)` | Delegated VC type rejected by `IssuerPolicy` |
 | `ParticipantAlreadyExists(String, String)` | DID or operator already bound |
 | `KeyNamespaceViolation(String)` | Key used through the wrong namespace |
@@ -535,6 +546,8 @@ In Centralized mode:
 
 - `did_signature`, `new_operator_signature`, `new_did_signature` and
   `authorization_signature` are lowercase hexadecimal strings of raw proof bytes;
+  `authority_signature` is the lowercase hex sr25519 signature over
+  `PlatformAuthorityDelegation-v1`;
 - `DelegatedAnchorRequest.authorization_signature` is the hex of
   `DelegationAuthorization::to_bytes()`;
 - raw signatures/envelopes remain bytes in the Rust API;
