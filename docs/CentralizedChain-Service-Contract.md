@@ -1,343 +1,541 @@
-# Centralized Chain Service Interface Contract (v0.1 current; M3 target v0.2 in §7)
+# Centralized Chain Service Contract (v0.3.0)
 
 | Item | Value |
 |---|---|
 | Package | `centralized-chain-service` v0.3.0; binary `centralized-state-service` |
-| Status | v0.1 historical baseline (M1/M2 not production); M3 target v0.2.0 draft in §7; M3 Self Identity supplement in §8 (2026-12-17) |
-| Design inputs | DID+VC trust-chain architecture, centralized simulation-chain specification |
-| Compatibility | M1/M2 not production; M3 target uses `chain-sdk` v0.3.0 / did-sdk 0.4.0; no old-state compatibility |
-| Endpoint | A single HTTP/WS endpoint (default `127.0.0.1:8080`) |
+| Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
+| Dependencies | `chain-sdk` v0.3.0; `chain-owner-sdk` v0.3.0; `did-sdk` 0.4.0 / `keyvault-core` 0.4.0 through `chain-sdk` re-exports |
+| Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
+| Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 
-## 1. Design Principles
+## 1. Position and Boundaries
 
-1. Semantics mirror `pallet-anchor`, `pallet-participant` and `pallet-did`.
-2. The wire protocol is byte-compatible with `chain-sdk`.
-3. Every write is signed, permission-checked and audited.
-4. A single endpoint; switching `Mock/Centralized/Chain` only changes configuration.
-5. State can be exported in chain-genesis form.
-6. The service embeds `chain-owner-sdk` governance logic in-process; there is no HTTP loopback.
+The centralized chain service is one HTTP/WS process that implements the chain
+service for `chain-sdk` Centralized clients and other wire clients. It:
 
-## 2. Wire Protocol
+- owns HTTP and WebSocket routing, request authentication, permissions, persistence,
+  audit, event delivery, snapshots/restores, the admin surface, metrics and process
+  shape;
+- embeds `chain-owner-sdk` governance and proof rules in-process; it does not call
+  governance over HTTP loopback;
+- owns the anchor-attestation (G8) signer, the attested-anchor response and trust-root
+  handling;
+- stores cumulative state in a single-instance SQLite database; see §8.
 
-### 2.1 Write-request signature (chain-sdk compatible)
+It does not implement `chain-sdk` APIs as a library. `chain-sdk` owns client-facing SDK
+behavior; this service exposes the wire routes consumed by its Centralized client and
+by other clients.
+
+Layer ownership:
+
+- `chain-owner-sdk` owns governance rules, proof validation and signing-input rules.
+- The service owns transport, request-signature authentication, root/platform
+  permissions, persistence, audit, events, snapshots and process shape.
+- `chain-sdk` owns client-facing SDK behavior and its client wire compatibility.
+
+Service state is in one running process. Multi-instance operation, leader election
+and HA are not implemented. The service does not implement participant or service
+attestation; only anchors have attestation (§7). Anchor creation is not idempotent.
+
+## 2. Identity, Startup and Configuration
+
+The binary loads configuration from `--config <path>`, or from `CENTRALIZED_CONFIG`, or
+`./centralized-chain.toml`. Relevant sections:
+
+| Section | Used fields |
+|---|---|
+| `[service]` | `listen`, `root_controller`, `admin_token_env` |
+| `[storage]` | `backend` (must be `sqlite`), `url` |
+| `[genesis]` | `root_controller`, `mode`, `participants`, `anchor_types` |
+| `[policy]` | `allow_all_issuers`, `allowed_vc_types` |
+| `[audit]` | `log_failures`, `max_query_limit` |
+| `[events]` | `buffer` |
+| `[snapshot]` | `include_audit` |
+| `[attestation]` | signer configuration (§7) |
+
+The root identity is the active `ChainOwner` participant whose operator equals
+`[service].root_controller`. It must be present as an active `ChainOwner` in the
+genesis configuration and in the effective state; startup fails otherwise.
+`[genesis].root_controller` must equal `[service].root_controller`.
+
+On startup the service loads persisted state. If none exists it initializes state from
+`[genesis].participants` and `[genesis].anchor_types`; `genesis.mode = "always"`
+reinitializes state from genesis. The genesis participant operator/DID indexes are
+built with the participants.
+
+The admin token is read from the environment variable named by
+`[service].admin_token_env` (default `CENTRALIZED_ADMIN_TOKEN`). If it is unset or
+empty, admin snapshot/restore calls return 503. A missing or wrong `Authorization:
+Bearer <token>` on those routes returns 401.
+
+`[policy]` controls which VC types delegated anchors may carry; if
+`allow_all_issuers` is true any VC type is allowed, otherwise only
+`allowed_vc_types`. The service does not check a delegated issuer against an issuer
+allowlist.
+
+## 3. Wire Protocol
+
+### 3.1 Write-request signature
+
+Every state-mutating write route is authenticated by an sr25519 signature made with
+the participant's chain-account key. The covered payload is:
 
 ```text
 payload = op || "\n" || chain_sdk::canonical_json(body)
-headers:
-  x-chain-signer:    chain-account/<SS58>
-  x-chain-signature: lowercase hex(sr25519 signature)
-  x-chain-op:        <op>
 ```
 
-- Parse `x-chain-signer` as SS58, then AccountId32, then look up `account_participant`.
-- Verify with `keyvault_core::crypto::sr25519::verify`.
-- `op` is the operation name (`create_anchor`, `renew_anchor`, etc.).
-- Body fallback: if no `x-chain-*` headers are present and the body contains `signature`,
-  verify `op || "\n" || canonical_json(body without signature)`. Headers take precedence.
+Headers:
 
-### 2.2 Error body
+```text
+x-chain-signer:    chain-account/<SS58>
+x-chain-signature: lowercase hex(sr25519 signature)
+x-chain-op:        <operation name>
+```
+
+Verification:
+
+1. Parse the body as JSON. A malformed body is 400.
+2. If `x-chain-signer` is present, require `x-chain-signature` and `x-chain-op`;
+   `x-chain-op` must equal the handler's operation name. Canonicalize the full JSON
+   body.
+3. Only when no `x-chain-signer` is present, accept a body fallback: a string
+   `signature` field and a string `signer` field. The signed body is the JSON body with
+   only the `signature` member removed; the operation name is still the handler's
+   operation. Headers take precedence over this fallback.
+4. `x-chain-signer`/body `signer` must be `chain-account/<SS58>`. Decode the SS58
+   account id and verify the sr25519 signature over `op`, a newline, and the canonical
+   body.
+5. Resolve the operator through `account_participant` to the participant record. The
+   participant must be active (inactive is 409 `PARTICIPANT_INACTIVE`).
+
+Missing headers, an operation mismatch, an invalid SS58/signature or an
+unregistered signer is 401 `UNAUTHORIZED`. Reads do not require these headers.
+
+Operation names are the names used by the clients: anchor operations
+`create_anchor`, `revoke_anchor`, `renew_anchor`; participant operations
+`register_participant`, `deactivate_participant`, `update_authorized_domains`,
+`update_controller_did`, `update_operator`, `force_update_controller_did`; type
+operations `register_anchor_type`, `register_business_type`; delegated anchoring
+`submit_delegated_anchor`; DID operations `create_did`, `update_did`, `delete_did`;
+service-registry operations `approve_platform_authority`, `register_service`,
+`register_service_did`, `revoke_service_did`, `revoke_service`. Snapshot and restore
+use the admin token, not this signature protocol.
+
+### 3.2 Errors
+
+Error bodies contain:
 
 ```json
-{"code":"ANCHOR_PERMANENT","message":"...","request_id":"...","details":{}}
+{"code":"ANCHOR_PERMANENT","message":"...","details":null}
 ```
 
-Status codes: 400 invalid argument/format, 401 unauthenticated, 403 role/root failure,
-404 not found, 409 state conflict, 422 invalid/expired proof, 500 internal, 503 unavailable.
-The error body read limit is 16 KiB.
+`details` is null or a structured object. The service does not emit a `request_id`
+field. Status/code handling:
 
-### 2.3 Events
+| Status | Code or condition |
+|---|---|
+| 400 | `INVALID_ARGUMENT`: malformed JSON/query/argument or missing required input |
+| 401 | `UNAUTHORIZED`: missing/invalid request signature or headers |
+| 403 | `UNAUTHORIZED`: authenticated signer lacks the required role or root permission; `DOMAIN_NOT_AUTHORIZED` for scoped anchor domains |
+| 404 | Resource-specific code: `ANCHOR_NOT_FOUND`, `PARTICIPANT_NOT_FOUND`, `DID_NOT_FOUND`, `SERVICE_NOT_FOUND`, `SERVICE_AUTHORITY_NOT_FOUND`, `SERVICE_BINDING_NOT_FOUND` |
+| 409 | State conflict: for example `ANCHOR_REVOKED`, `ANCHOR_PERMANENT`, `ANCHOR_TYPE_NOT_REGISTERED`, `DID_ALREADY_BOUND`, `DID_ALREADY_EXISTS`, `PARTICIPANT_ID_MISMATCH`, `PARTICIPANT_INACTIVE`, `SERVICE_ALREADY_EXISTS`, `SERVICE_NOT_ACTIVE` |
+| 422 | Proof or credential validation: `INVALID_DID_SIGNATURE`, `INVALID_OPERATOR_SIGNATURE`, `INVALID_DELEGATION_SIGNATURE`, `PROOF_EXPIRED`, `INVALID_PROOF`, `INVALID_SERVICE_BINDING` |
+| 500 | `INTERNAL` or `CONFIG` |
+| 503 | `UNAVAILABLE` (admin token not configured) or `ATTESTATION_UNAVAILABLE` (no attestation signer) |
 
-WebSocket `/events` sends one JSON object per frame. Frames are a **superset**:
+### 3.3 Events
+
+`GET /events` is a WebSocket upgrade. Delivery is best-effort broadcast with no
+replay or persistence. Each frame is a JSON object that is a superset of
+`chain-sdk::EventData`:
 
 ```json
 {
-  "event_name":"AnchorCreated",
-  "anchor_id":"0x...",
-  "participant_id":0,
-  "block_number":17,
-  "payload":{},
-  "event":"AnchorCreated",
-  "data":{},
-  "timestamp":1765144656
+  "event_name": "AnchorCreated",
+  "anchor_id": "0x...",
+  "participant_id": 0,
+  "block_number": 0,
+  "payload": {},
+  "event": "AnchorCreated",
+  "data": {},
+  "timestamp": 1765144656
 }
 ```
 
-`chain-sdk::EventData` can deserialize the frame; specification consumers can use
-`event`/`data`/`timestamp`. Delivery is best-effort and has no replay in v0.1.
+`event_name` and `event` are the event name, `payload` and `data` are the payload,
+and `timestamp` is the delivery time. Emitted names include `AnchorCreated`,
+`AnchorRevoked`, `AnchorRenewed`, `ParticipantRegistered`, `ParticipantDeactivated`,
+`ParticipantUpdated`, `ControllerDidUpdated`, `OperatorUpdated`,
+`AnchorTypeRegistered`, `BusinessTypeRegistered`, `DidUpdated`, `DidDeleted`,
+`ServiceAuthorityApproved`, `ServiceRegistered`, `ServiceDidRegistered`,
+`ServiceDidRevoked` and `ServiceRevoked`. Events are emitted after successful writes;
+reads, failed writes, snapshots/restores and DID creation do not emit events.
 
-## 3. API
+## 4. API
 
-### 3.1 Anchors
+`root` means an authenticated active participant whose chain role is `ChainOwner` and
+whose operator equals `[service].root_controller`. `ChainOwner` means any active
+participant with the `ChainOwner` role. `self` means the actor's participant id equals
+the target participant id. `DID self` means the actor's controller DID equals the
+target DID. Reads are public unless noted.
+
+### 4.1 Anchors
 
 | Method | Path | Permission | Request | Response |
 |---|---|---|---|---|
-| GET | `/anchors/{id}` | Public | — | `AnchorRecord`; 404 |
-| GET | `/anchors?anchor_type=&type=&submitter_id=&issuer_did=` | Public | — | `Vec<AnchorRecord>` |
-| POST | `/anchors` | Issuer/ChainOwner | `{anchor_type, payload_hash, valid_until, issuer_did?}` | `{anchor_id}` 201 |
-| POST | `/anchors/{id}/revoke` | Submitter or ChainOwner | `{}` | 200 |
-| POST | `/anchors/{id}/renew` | Submitter or ChainOwner | `{valid_until}` / `{new_valid_until}` | 200 |
+| GET | `/anchors` | Public | Query: `subject` (required); optional `anchor_type` or `type`, `submitter_id`, `issuer_did` | JSON array of live, subject-scoped anchor views |
+| GET | `/anchors/{anchor_id}` | Public | — | `AnchorRecord`; 404 |
+| POST | `/anchors` | Issuer or ChainOwner | `{anchor_type, payload_hash, valid_until, issuer_did?, subject?, public_payload?, service_id?}` | 201 `{anchor_id}` |
+| GET | `/anchors/{anchor_id}/attested?nonce=<...>` | Public | — | `AttestedAnchor`; 400 without nonce; 503 without signer |
+| POST | `/anchors/{anchor_id}/revoke` | Issuer/ChainOwner who is submitter or any ChainOwner | `{}` | 200 |
+| POST | `/anchors/{anchor_id}/renew` | Issuer/ChainOwner who is submitter or any ChainOwner | `{valid_until}` or `{new_valid_until}` | 200 |
 
-- `create_anchor`: `submitter_id = signer`, `issuer_did = signer.controller_did`,
-  `delegated_by_did = null`. A different body `issuer_did` returns 403; an unregistered
-  type returns 409 `ANCHOR_TYPE_NOT_REGISTERED`.
-- `renew`: revoked anchor → 409 `ANCHOR_REVOKED`; permanent anchor → 409
-  `ANCHOR_PERMANENT`; `new_valid_until == 0` → 400.
+`GET /anchors` requires the `subject` filter. `anchor_type` (or its alias `type`)
+matches the anchor type string, `submitter_id` is a participant id, and `issuer_did`
+is an exact DID string. The subject match is case-insensitive for Email and Domain
+subjects. The result excludes revoked anchors and anchors whose `valid_until` is
+non-zero and not in the future. Each view contains `anchor_id`, `anchor_type`,
+`issuer_did`, `payload_hash`, `revoked`, `created_at`, `valid_until`, `subject` and
+`public_payload`; it does not contain `submitter_id`, `delegated_by_did` or
+`service_id`.
 
-### 3.2 Participants
+`POST /anchors` creates one anchor per call. It requires a registered anchor type
+(409 `ANCHOR_TYPE_NOT_REGISTERED` otherwise) and a non-empty `payload_hash`. If the
+body supplies `issuer_did`, it must equal the signer's controller DID (403 otherwise).
+The anchor's submitter is the signer and its issuer/submitter DID is the signer's
+controller DID. `valid_until = 0` means permanent; creation does not check that a
+non-zero `valid_until` is in the future. Validation of `subject`, `public_payload` and
+`service_id` is described in §6.
 
-| Method | Path | Permission | Request |
-|---|---|---|---|
-| GET | `/participants/{id}` | Public | — |
-| GET | `/participants/by-did/{did}` | Public | — |
-| GET | `/participants/by-operator/{operator}` | Public | — |
-| GET | `/participants` | Public | — |
-| GET | `/participants/next-id` | Public | — |
-| POST | `/participants` | root | `{controller_did, operator, chain_role, business_types, authorized_domains, did_signature}` |
-| POST | `/participants/{id}/deactivate` | root | `{}` |
-| POST | `/participants/{id}/domains` | self or root | `{domains}` |
-| POST | `/participants/{id}/controller-did` | self or root | `{controller_did}` / `{new_controller_did}` + optional proof |
-| POST | `/participants/{id}/operator` | root | `{new_operator, new_operator_signature}` |
-| POST | `/participants/{id}/force-controller-did` | root | `{new_controller_did, new_did_signature}` |
+`revoke` fails with 404 for an unknown anchor and 409 `ANCHOR_REVOKED` if already
+revoked. `renew` fails with 404 for unknown, 409 `ANCHOR_REVOKED` if revoked, 409
+`ANCHOR_PERMANENT` if `valid_until` is 0, and 400 if the supplied new value is 0. Both
+require the signer's role to be Issuer or ChainOwner before the submitter/ChainOwner
+check.
 
-Misses return 404. Registration checks run in this order:
+### 4.2 Participants
+
+| Method | Path | Permission | Request | Response |
+|---|---|---|---|---|
+| GET | `/participants` | Public | — | `Vec<ParticipantRecord>` |
+| GET | `/participants/{participant_id}` | Public | — | `ParticipantRecord`; 404 |
+| GET | `/participants/by-did/{did}` | Public | — | `ParticipantRecord`; 404 |
+| GET | `/participants/by-operator/{operator}` | Public | — | `ParticipantRecord`; 404 |
+| GET | `/participants/next-id` | Public | — | `{participant_id}` |
+| POST | `/participants` | root | `{controller_did, operator, chain_role, business_types, authorized_domains, did_signature}` | 201 `{participant_id}` |
+| POST | `/participants/{participant_id}/deactivate` | root | `{}` | 200 |
+| POST | `/participants/{participant_id}/domains` | self or root | `{domains}` | 200 |
+| POST | `/participants/{participant_id}/controller-did` | self or root | `{controller_did?}`/`{new_controller_did?}`, optional `new_did_signature` | 200 |
+| POST | `/participants/{participant_id}/operator` | root | `{new_operator, new_operator_signature}` | 200 |
+| POST | `/participants/{participant_id}/force-controller-did` | root | `{new_controller_did, new_did_signature}` | 200 |
+
+`did_signature`, `new_operator_signature` and `new_did_signature` are lowercase hex
+proof bytes. Participant registration runs these checks:
+
+1. Authenticate the request and require root.
+2. Decode `did_signature` as a `GovernanceProof` and verify it against the expected
+   next participant id and the registration fields, including the participant DID
+   signature and proof timestamp.
+3. In the write transaction, require the participant id still to equal the next id,
+   and that the controller DID and operator are not already bound.
+4. Write the participant record, both indexes and the incremented next id, and append
+   the audit entry.
+
+`by-did` and `by-operator` require the corresponding index. Deactivation of the root
+signer returns 400. A controller-DID update requires a new DID signature when the
+caller is root; a non-root self update may omit the optional proof. With a proof, its
+`new_controller_did` must match. Controller-DID and operator updates reject an already
+bound value (409 `DID_ALREADY_BOUND`/`OPERATOR_ALREADY_BOUND`) and inactive
+participants (409 `PARTICIPANT_INACTIVE`). Domain updates replace the stored
+`authorized_domains` list. The operator and controller-DID proofs use the
+`GovernanceProof` checks owned by `chain-owner-sdk`.
+
+### 4.3 Types
+
+| Method | Path | Permission | Request | Response |
+|---|---|---|---|---|
+| POST | `/anchor-types` | root | `{anchor_type}` | 200 |
+| POST | `/business-types` | root | `{business_type}` | 200 |
+
+Both operations insert into their registered-type sets; repeating a registration does
+not change the set. Types are chain-sdk `AnchorType`/`BusinessType` values.
+`business_types` is stored but is never consulted for authorization. There is no
+public read route for either type set.
+
+### 4.4 DIDs
+
+| Method | Path | Permission | Request | Response |
+|---|---|---|---|---|
+| GET | `/dids/{did}` | Public | — | DID record with `method`; 404 |
+| POST | `/dids` | DID self or root | `{did, doc_hash?, owner?}` | 200 |
+| POST | `/dids/{did}/update` | DID self or root | `{doc_hash?}` or `{new_hash?}` | 200; 404 |
+| POST | `/dids/{did}/delete` | DID self or root | `{}` | 200; 404 |
+
+The GET response is `{did, method, doc_hash, owner, block_number}`, where `method` is
+derived from the DID prefix (`key` for `did:key:`, `peer` for `did:peer:`, otherwise
+`web`). The DID-write permission compares the signer's controller DID with the target
+DID: a write for a different DID requires root. For creation, `owner` defaults to the
+signer's controller DID. Creating an existing DID returns 409 `DID_ALREADY_EXISTS`.
+The stored `owner` field is not consulted for this permission check. Update requires
+`doc_hash` or `new_hash`. Deletion removes the stored DID record.
+
+### 4.5 Delegated Anchors
+
+| Method | Path | Permission | Request | Response |
+|---|---|---|---|---|
+| POST | `/delegated-anchors` | root | `{issuer_did, subject_did, vc_type, vc_hash, authorization_signature, valid_until}` | 201 `{anchor_id}` |
+
+`authorization_signature` is the lowercase hex of
+`DelegationAuthorization::to_bytes()`. The service decodes it and independently
+verifies it with the signer's DID, requiring the signer DID to equal `issuer_did`,
+`vc_hash` to match, the delegate DID/operator to equal the root actor's DID/operator,
+and the timestamp to be within the ±300-second window. It then validates the anchor
+fields and policy, requires the `IssuedVc` anchor type to be registered, and writes
+the anchor with `submitter_id` = root, `issuer_did` = the delegated issuer (a
+`did:key`), `delegated_by_did` = the root signer's controller DID, and the
+delegated-anchor payload hash. The payload hash is:
 
 ```text
-1. Verify the request signature and root (operator == root_controller and ChainOwner).
-2. Decode did_signature hex into GovernanceProof; participant_id == next_participant_id.
-3. Verify ParticipantRegistration-v1 with the did:key.
-4. Check controller_did / operator are not already bound.
-5. Write ParticipantRecord + both indexes + next id + audit in one transaction.
+input = IssuedVc-v1(issuer_did, subject_did, vc_type, vc_hash)
+payload_hash = "blake2b:" + hex(BLAKE2b-256(input))
 ```
 
-Genesis participants do not require `did_signature`.
+The delegated issuer must be a `did:key`, the subject and VC type must be non-empty,
+`vc_hash` must be `blake2b:<64 hex>`, and the VC type must be allowed by `[policy]`.
+A disallowed VC type is 403.
 
-### 3.3 Types
+### 4.6 Service Registry
 
-| Method | Path | Permission | Request |
+| Method | Path | Permission | Request | Response |
+|---|---|---|---|---|
+| POST | `/service-authorities` | root | `{operator, service_kind, scope_id, authority_signature}` | 201 `ServiceAuthorityRecord` |
+| GET | `/service-authorities/{operator}` | Public | — | `ServiceAuthorityRecord`; 404 |
+| POST | `/services` | root, or approved platform authority for that kind/service | `{service_id, service_kind}` | 201 `ServiceRegistryRecord`; 409 if it exists |
+| GET | `/services/{service_id}` | Public | — | chain-sdk `ServiceIdentity`; 404 |
+| POST | `/services/{service_id}/dids` | root, or approved platform authority for that service | `{did, role, credential}` | 201 `{"registered":true}` |
+| POST | `/services/{service_id}/dids/{did}/revoke` | root, or approved platform authority for that service | `{}` | 200 |
+| POST | `/services/{service_id}/revoke` | root | `{}` | 200 |
+| GET | `/services/{service_id}/history` | Public | — | `Vec<ServiceDidBinding>` (empty if no history) |
+
+`credential` is the JSON form of the chain-sdk `SelfIdentityBinding`; the service
+verifies its signature and validity window. Service-registry semantics are in §9.
+
+### 4.7 Administration and Observability
+
+| Method | Path | Permission | Response |
 |---|---|---|---|
-| POST | `/anchor-types` | root | `{anchor_type}` |
-| POST | `/business-types` | root | `{business_type}` |
+| GET | `/health` | Public | `{healthy, mode, detail, block_number, version, next_participant_id, audit_head, state_hash, attestation_signer}` |
+| GET | `/events` | Public | WebSocket event stream (§3.3) |
+| GET | `/audit-log?from=&to=&limit=&after_id=` | Public | `{entries, head, next_after_id}` |
+| GET | `/audit-log/head` | Public | `{head}` |
+| GET | `/genesis` | Public | `{participants, account_participant, did_participant, next_participant_id, anchors, anchor_types}` |
+| POST | `/snapshot` | Admin bearer token | Snapshot document (§8) |
+| POST | `/restore` | Admin bearer token | 200 |
+| GET | `/metrics` | Public | Prometheus text |
 
-Registering an already-known type is idempotent and returns 200.
+`/audit-log` returns entries with `id` greater than `after_id` (when supplied), with
+Unix-second `from`/`to` bounds. It defaults to 100 entries and clamps the limit to
+`[1, audit.max_query_limit]`. `next_after_id` is the id of the last returned entry.
+`/health` reports `block_number` as the audit count minus one,
+`version` from the package, `attestation_signer` as the signer DID or null, and the
+state/audit hashes. `/genesis` is the chain-genesis projection; it does not include
+DID records, business types or the service registry. `/metrics` exposes
+`chain_owner_anchors_total`, `chain_owner_participants_total` and
+`chain_owner_audit_head_info{head="..."}`.
 
-### 3.4 DIDs
+`/snapshot` and `/restore` require `Authorization: Bearer <token>`. The token comes
+from `[service].admin_token_env`; if it is not configured both routes return 503 and
+a missing/wrong token returns 401.
 
-| Method | Path | Permission | Request |
-|---|---|---|---|
-| GET | `/dids/{did}` | Public | — → `DidRecord` superset including `method` |
-| POST | `/dids` | owner or root | `{did, doc_hash}` |
-| POST | `/dids/{did}/update` | owner or root | `{doc_hash}` / `{new_hash}` |
-| POST | `/dids/{did}/delete` | owner or root | — |
-
-Example response:
-
-```json
-{"did":"did:web:mail.example.com:issuer","method":"web","doc_hash":"blake2b:...","owner":"...","block_number":42}
-```
-
-`chain-sdk` ignores `method`; `did-sdk` requires it.
-
-### 3.5 Delegated Anchors
-
-| Method | Path | Permission | Request |
-|---|---|---|---|
-| POST | `/delegated-anchors` | root | `{issuer_did, subject_did, vc_type, vc_hash, authorization_signature, valid_until}` |
-
-Server behavior:
-
-1. Verify the request signature and root.
-2. Decode `authorization_signature` (hex) with
-   `did_sdk::DelegationAuthorization::from_bytes`.
-3. Independently verify with the `signer_did` did:key.
-4. Validate signer, `vc_hash`, delegate DID/operator and timestamp.
-5. Compute the D4 `payload_hash`.
-6. Write `AnchorRecord`: `IssuedVc`, `submitter_id = root`, `issuer_did = A_did`,
-   `delegated_by_did = root_did`.
-7. Return `anchor_id`.
-
-### 3.6 Administration
-
-| Method | Path | Description |
-|---|---|---|
-| GET | `/health` | `{healthy, block_number, detail?, version, next_participant_id, audit_head, state_hash}` |
-| WS | `/events` | Event stream |
-| GET | `/audit-log?from=&to=&limit=&after_id=` | Public audit query |
-| GET | `/audit-log/head` | Hash-chain head |
-| POST | `/snapshot` | Export a snapshot (admin) |
-| POST | `/restore` | Restore a snapshot (admin) |
-| GET | `/metrics` | Prometheus text |
-| GET | `/genesis` | Chain-genesis format export |
-
-Admin endpoints use `Authorization: Bearer $CENTRALIZED_ADMIN_TOKEN`; if the token is not
-configured they return 503.
-
-## 4. Permission Matrix
+## 5. Permission Matrix
 
 | Operation | Requirement |
 |---|---|
-| Reads | Public |
-| Anchor writes | Active; Issuer/ChainOwner |
-| revoke/renew | Submitter or ChainOwner |
-| domains/controller-did | Self or root |
-| register/deactivate/operator/force-DID | root |
-| anchor-types/business-types | root |
-| delegated-anchors | root |
-| snapshot/restore | Admin token |
+| Anchor read and list, participants, DID read, service read/history, health, audit queries, genesis, metrics, events | Public |
+| Create anchor | Active `Issuer` or `ChainOwner`; subject/domain and optional service checks also apply |
+| Revoke/renew anchor | Active `Issuer` or `ChainOwner`, and submitter or any `ChainOwner` |
+| Register/deactivate participant, rotate operator, force controller DID | `root` |
+| Update participant domains or controller DID | Self or `root` |
+| Register anchor types or business types | `root` |
+| Create/update/delete DID | DID self or `root` |
+| Submit delegated anchor | `root` |
+| Approve service authority | `root` |
+| Register service | `root`, or an active platform authority matching the service kind and service id |
+| Register/revoke service DID | `root`, or an active platform authority matching the service kind and service id; DID registration also checks credential authority |
+| Revoke service | `root` |
+| Snapshot/restore | Admin bearer token |
 
-`root_controller` must be an active `ChainOwner` participant at startup; otherwise the
-service fails to start. `business_types` is not consulted.
+`root` requires both the `ChainOwner` role and the configured `root_controller`
+operator. The service rejects a signer that is not an active participant (409 after a
+valid signature), and role failures are 403.
 
-## 5. State and Audit
+## 6. Anchor Field Rules
 
-- State: `participants`, `anchors`, `account_participant`, `did_participant`, `dids`,
-  `anchor_types`, `business_types`, `next_participant_id`, `next_anchor_seq`.
-- Storage: SQLite (WAL). v0.1 stores one canonical state document plus `audit` and `meta`
-  tables; each write updates them in one transaction. Normalized tables are v0.2 work.
-- `anchor_id = "0x" + 64 hex` (monotonic sequence).
-- Audit entry:
-  `{id,timestamp,operation,operator,operator_did,params,result,state_hash_before,
-  state_hash_after,prev_hash,hash}`.
-- `hash = sha256(canonical_json(entry without hash))`. The chain is verified when a
-  snapshot is restored; a full startup re-verification is v0.2 work.
-- Snapshot: `{version, exported_at, state, state_hash, audit_head, audit}`.
-  Restore verifies `state_hash`, the audit chain (when included), indexes and ids, then
-  replaces state in one transaction and appends a `restore` audit entry.
-- Genesis export:
-  `{participants, account_participant, did_participant, next_participant_id, anchors,
-  anchor_types}` via `GET /genesis`.
+`subject` is a typed object, `{"kind":"Email","value":"..."}` or
+`{"kind":"Domain","value":"..."}`. For `EmailBinding` and `KeyEncryption` anchors the
+subject is required and must be an Email; for `DomainControl` it is required and must
+be a Domain. The subject's domain (the part after `@` for Email, or the Domain value)
+must case-insensitively match one of the signer's `authorized_domains`; an empty list
+authorizes no scoped anchors. A missing/wrong subject is 400; an unauthorized domain is
+403 `DOMAIN_NOT_AUTHORIZED`. Other anchor types may omit `subject`; if supplied, it is
+stored without the scoped-type checks. The subject is issuer-declared and is not
+validated against VC content.
 
-## 6. Acceptance
+`public_payload` is optional opaque JSON stored on the anchor and returned by reads;
+the service does not parse or validate its contents.
 
-| ID | Status | Notes |
-|---|---|---|
-| C1 Anchor API | ✅ | Read/write/revoke/renew |
-| C2 Participant API | ✅ | Complete |
-| C3 DID API | ✅ | Superset `method` |
-| C4 Delegated anchors | ✅ | Root only; three fields |
-| C5 Error codes | ✅ | Structured error body |
-| C6 Events | ✅ | Superset frames; WebSocket e2e |
-| C7 Permissions | ✅ | See §4 |
-| C8 Bidirectional indexes | ✅ | Registration/rotation/restore |
-| C9 `business_types` | ✅ | Not used for authorization |
-| C10 Genesis | ✅ | `participant_id=0` ChainOwner |
-| C11 Audit | ✅ | Hash chain + restore verification |
-| C12 Snapshot | ✅ | Includes indexes + `state_hash` |
-| C13 Restore | ✅ | Verifies state/audit + appends restore entry |
-| C14 Single endpoint | ✅ | SDKs use one endpoint |
-| C15 Consistency | ✅ | Mock/service e2e; cross-backend semantics |
-| C16 HA | ⏭️ v1.1 | PostgreSQL/multi-instance deferred |
-| C17 Chain migration | ✅ | `GET /genesis` format; chain not started |
+`service_id` is optional for every anchor type. When supplied, the service requires an
+existing, active service and an active issuer binding whose DID equals the signer's
+controller DID; otherwise it returns 403. The request signature still authenticates
+the signer. There is no current requirement that a scoped anchor carry a
+`service_id`, and no `service_id`-based check is applied when it is absent. The
+`issuer_did` body field is optional and, when present, must equal the signer's
+controller DID.
 
----
+`GET /anchors` requires the subject filter and returns only the live subject-scoped
+projection described in §4.1; it is not a full-state enumeration. An anchor with no
+subject is not returned by that list and can be fetched by id.
 
-## 7. M3 Target (v0.2.0 — implemented in working tree)
+## 7. Anchor Attestation (G8)
 
-The service remains the **centralized** backend in M3; real chain/HA/decentralized governance is M4.
-Target dependency line: `chain-sdk` v0.2.0 / `did-sdk` 0.3.0 / `keyvault-core` 0.3.0.
+The service can sign anchor read proofs with a dedicated Ed25519 signer:
 
-Planned changes:
+- `[attestation].key_vault_path` selects a FileKeystore; the service uses the first
+  sorted `attestation/` key (Ed25519), or generates one if none exists.
+- Otherwise `[attestation].seed_env` (an environment variable) or
+  `[attestation].seed_hex` supplies a 32-byte Ed25519 seed.
+- If no signer is configured, attestation is disabled.
 
-1. **Nesting/dependencies**: consume `did-sdk`/`keyvault-core` types through `chain-sdk` re-exports;
-   remove direct dependencies from the service (current service directly depends on
-   `keyvault-core`; chain-owner-sdk directly depends on did-sdk/keyvault). See ChainOwnerSdk §10
-   O-G1.
-2. **Anchor payload**: accept/return optional `public_payload` on anchors; support
-   `KeyEncryption` as a registered first-class chain-sdk type.
-3. **Read proof (G8, decision = A)**: return an `AttestedAnchor` (nonce-bound). Add a dedicated
-   Ed25519 service attestation key and a read endpoint for `anchor_json` + proof; the gateway
-   forwards the SDK nonce; unsigned GET remains internal/admin. See ChainOwnerSdk §10 O-G3.
-   `[attestation]` supports `key_vault_path` plus password env/file; when set, the service
-   loads/generates an Ed25519 participant key and signs through `KeyVault::sign_checked`.
-   Seed fields remain for local/test configuration.
-4. **Domain scope (G9, decision = A)**: accept typed `AnchorSubject` for EmailBinding/KeyEncryption
-   (email) and DomainControl (domain); persist it; reject outside issuer `authorized_domains`
-   with `DOMAIN_NOT_AUTHORIZED`. See ChainOwnerSdk §10 O-G4.
-5. **Onboarding**: participant/anchor-type bootstrap scripts and test genesis; current service
-   has config examples but no onboarding automation.
-6. **Version**: v0.2.0, still single-instance SQLite; HA remains deferred.
+`GET /anchors/{anchor_id}/attested` requires a non-empty `nonce` query parameter. With
+a configured signer the response is:
 
-M1/M2 have no production users; v0.2.0 is a fresh M3 schema/service. No M1/M2 anchor import/alias,
-legacy ID compatibility or v0.1 API freeze is required. M3 target endpoints/types are added to the
-API table when implemented.
+```json
+{
+  "anchor_json": "<exact anchor JSON string>",
+  "proof": {
+    "version": 1,
+    "nonce": "<request nonce>",
+    "attested_at": 1765144656,
+    "signer": "did:key:...",
+    "signature": "<lowercase hex Ed25519 signature>"
+  }
+}
+```
 
-### 7.1 Target endpoints (v0.2.0 draft)
+The signed message is:
 
-| Method | Path | Permission | Request/response |
-|---|---|---|---|
-| GET | `/anchors/{id}/attested?nonce=<base64url>` | Public | → `AttestedAnchor {anchor_json, proof}`; nonce mandatory for SDK-safe reads |
-| POST | `/anchors` | Issuer/ChainOwner | `{anchor_type, payload_hash, valid_until, public_payload?, subject?}` (subject = `{"kind":"Email","value":"..."}` / `{"kind":"Domain","value":"..."}`) |
+```text
+AnchorAttestation-v1
+{nonce}
+{attested_at}
+{anchor_json}
+```
 
-## 8. M3 Self Identity supplement (normative)
+The signer DID is the dedicated signer's `did:key`; it is also returned by `/health`
+as `attestation_signer`. The trust root is that signer DID: clients must pin it and
+update their pin explicitly when the service's signer changes. The service does not
+provide a trust-root configuration or key-rotation endpoint. The endpoint returns 400
+for a missing nonce, 404 for an unknown anchor, and 503 `ATTESTATION_UNAVAILABLE` when
+no signer is configured. The nonce is caller-supplied and echoed in the proof; there
+is no server-side nonce replay store. This is anchor attestation only; the service
+does not attest participants or services.
 
-This supplement is part of the M3 target v0.2.0. It freezes the service-registry API and the
-did:key/service_id integration required by the Self Identity M3 supplement. It does not add HA.
+## 8. State, Persistence, Audit and Snapshots
 
-### 8.1 Service registry model
+The in-memory state is the request-path source of truth. It contains:
 
-The service is the authoritative service registry (D7); chain-owner-sdk wraps it and
-chain-sdk reads/verifies through its registry adapter.
+- participants, anchors, `account_participant`, `did_participant`, DIDs;
+- `anchor_types`, `business_types`;
+- `next_participant_id`, `next_anchor_seq`;
+- service authorities, service identities and service binding history.
 
-- Authority: root/governance approves platform authorities by SS58 chain account (D3).
-- Platform authority: may register/revoke service identities and bindings within an approved
-  `service_kind`/`scope_id`.
-- ServiceID: existing system_id/platform_id/service_id mapping (D13).
-- Binding credential: the single `SelfIdentityBinding-v1` format defined in
-  ChainSdk §15.4; no second credential format.
-- ServiceDID and IssuerDID are distinct roles/keys; an IssuerDID cannot be used as a
-  ServiceDID and vice versa.
-- Registry writes and revocations are audited; history is retained for old anchors.
+`state_hash` is `sha256:<hex>` over the canonical JSON projection of the full state
+(including the service registry and history). Anchor ids are `0x` followed by 64
+lowercase hex digits from `next_anchor_seq`. Participant ids are monotonic and never
+reused.
 
-### 8.2 Target endpoints
+SQLite stores one canonical state document, the audit table and a metadata table with
+the current audit head. Successful writes update the state document and append the
+audit entry (and head) in one SQLite transaction. `[storage].backend` must be
+`sqlite`; there is no multi-instance or HA storage. Startup loads persisted state; it
+does not re-verify the stored state hash or the full audit chain.
 
-| Method | Path | Permission | Request / response |
-|---|---|---|---|
-| POST | `/service-authorities` | root | `{operator, service_kind, scope_id, authority_signature}` → `ServiceAuthorityRecord` |
-| GET | `/service-authorities/{operator}` | public/SDK | → `ServiceAuthorityRecord` |
-| POST | `/services` | root or platform authority | `{service_id, service_kind}` → `ServiceRegistryRecord` |
-| GET | `/services/{service_id}` | public/SDK | → `ServiceIdentity` (active + historical bindings as applicable) |
-| POST | `/services/{service_id}/dids` | root or platform authority | `{did, role, credential}` → new binding |
-| POST | `/services/{service_id}/dids/{did}/revoke` | root or platform authority | `{}` → binding state revoked |
-| POST | `/services/{service_id}/revoke` | root | `{}` → service state revoked |
-| GET | `/services/{service_id}/history` | public/SDK | → ordered service/binding history |
+Each audit entry is:
 
-`authority_signature` and `credential` are lowercase-hex SS58 signatures; `credential` is the
-JSON form of `SelfIdentityBinding-v1` (chain-sdk §15.4). The service validates authority,
-service, role, scope, epoch, validity and revocation before writing. Unauthorized scope returns
-403; unregistered authority/service returns 404/403 per the existing error model; conflicts
-return 409.
+```text
+{id, timestamp, operation, operator, operator_did, params, result,
+ state_hash_before, state_hash_after, prev_hash, hash}
+```
 
-### 8.3 Anchor integration
+`result` is `{status:"success"}` or `{status:"error", code, message}`.
+`hash = sha256(canonical_json(entry without hash))`; `prev_hash` starts at
+`sha256:000...` for the empty chain. Successful writes always append an audit entry.
+When `[audit].log_failures` is true (the default), failures inside the write
+transaction append an error entry. Authentication, permission and request-validation
+failures occur before the write transaction and are not recorded in the audit. The
+audit chain is verified when a restore includes audit entries; the current startup
+path does not verify the chain.
 
-- `POST /anchors` accepts optional `service_id`; it is required for AIMail M3
-  `EmailBinding`/`KeyEncryption`/`DomainControl` anchors.
-- `GET /anchors` and anchor JSON responses include `service_id`.
-- `service_id` is validated against the issuer/authority service registry; unregistered or
-  revoked service bindings are rejected.
-- `service_id` is metadata in the anchor JSON and is covered by G8 attestation; it does not
-  change payload preimage/hash semantics in this version (D11).
-- `AnchorRecord` and `AnchorCreateOptions` in chain-sdk §15.5 are the canonical SDK view.
+`POST /snapshot` returns:
 
-### 8.4 Participant and G8 rules
+```json
+{"version":"chain-owner-snapshot/1","exported_at":123,"state":{},"state_hash":"sha256:...","audit_head":"...","audit":[]}
+```
 
-- Participant `controller_did` may be `did:web` or `did:key`; AIMail service participants use
-  did:key/IssuerDID. There is no AIMail old did:web compatibility path (D10); generic
-  non-AIMail did:web participant support may remain.
-- G8 attestation signer is an independent did:key in the `Attestation` namespace, separate from
-  root/chain-account/IssuerDID/ServiceDID/participant controller DID (D6).
-- G8 attestation uses the existing AttestedAnchor endpoint/proof; its trust root is the
-  dedicated signer DID and must be pinned/rotated explicitly.
+Audit entries are included when `[snapshot].include_audit` is true. `POST /restore`
+requires that version string, recomputes and compares `state_hash`, verifies the audit
+chain when entries are included, and validates that the restored state has the
+configured root as an active `ChainOwner`. It replaces the state and appends a
+`restore` audit entry authored by `admin`/`service:admin`. `/genesis` exports
+participants, both participant indexes, `next_participant_id`, anchors and anchor-type
+strings.
 
-### 8.5 Scope
+## 9. Service Registry Governance
 
-HA/multiple active ServiceDID execution and client-service binding migration are **not
-implemented** in this supplement (D8/D16). The data structures/interfaces are frozen in
-chain-sdk §15.7 only.
+The service is the authoritative registry for service identities. The registry uses
+the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind`,
+`ServiceDidRole` and `SelfIdentityBinding`.
 
-### 8.6 Acceptance
+- `POST /service-authorities` approves a platform authority keyed by operator SS58.
+  The operator must already resolve to an active participant. The request accepts an
+  `authority_signature` string; the current implementation validates only that a
+  non-empty value is hex and does not cryptographically verify it.
+- An active authority is scoped by its `service_kind` and `scope_id`. Root may perform
+  all service-registry operations. A platform authority may register a service only
+  for its matching kind and service id, and may register/revoke service DIDs only for
+  that service.
+- A service is registered with `service_id` and `service_kind`; registering an existing
+  id is 409. Revoking a service marks the service and all its bindings revoked; there
+  is no delete or restore-service operation.
+- Service DID registration verifies the `SelfIdentityBinding` signature and validity
+  window, requires the service to be active, and requires the credential authority to
+  be the acting operator (or, for root, the acting operator or an approved authority
+  for that service). The credential's `service_id`, `subject_did`, `subject_kind`,
+  `scope_kind` and `scope_id` must match the path/body service, DID, role and service
+  kind. `ServiceDidRole::Issuer` replaces the current issuer binding (the previous one
+  is recorded revoked); `ServiceDidRole::Service` adds a service binding.
+- An active duplicate DID binding is 409 `DID_ALREADY_BOUND`. Revoking a service DID
+  revokes one active binding and records it in history; if none is active the route
+  returns 404 `SERVICE_BINDING_NOT_FOUND`. Service revocation marks the service and
+  current bindings revoked without adding new history entries.
+- `GET /services/{service_id}/history` returns the ordered binding history for the
+  service, or an empty array when no history is stored. Registrations, revocations and
+  issuer replacements are appended as binding snapshots. The route does not return a
+  404 for an unknown service.
 
-- root/platform-authority permission and SS58 credential tests for service registry endpoints;
-- service registry register/revoke/history/audit tests;
-- `AnchorRecord.service_id` create/read/G8 tests;
-- did:key participant tests with no AIMail did:web compatibility;
-- independent G8 did:key/trust-root tests;
-- no HA/client-binding execution endpoints delivered.
+## 10. Boundaries and Current Limits
+
+- `chain-owner-sdk` owns governance proof validation and rules; the service applies
+  those rules in-process and does not route governance through HTTP.
+- The service owns transport, request authentication, root/platform permissions,
+  persistence, audit, events, snapshots and the process shape.
+- `chain-sdk` owns client-facing SDK behavior and the client under
+  `chain-sdk::ChainSdk`. This service exposes wire routes rather than implementing
+  chain-sdk as a library.
+- Single-instance SQLite; no HA, multi-instance coordination or external chain process.
+- No participant or service attestation; anchor attestation is optional and requires a
+  configured signer.
+- No create-anchor idempotency, no event replay, and no server-side anchor-attestation
+  nonce replay store.
+- `GET /anchors` requires a subject query parameter and returns a projection; clients
+  that omit it receive 400.
