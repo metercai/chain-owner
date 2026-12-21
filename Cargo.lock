@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "centralized-chain-service"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "chain-owner-sdk"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "async-trait",
  "chain-sdk",
@@ -355,8 +355,8 @@ dependencies = [
 
 [[package]]
 name = "chain-sdk"
-version = "0.5.0"
-source = "git+https://github.com/metercai/chain-sdk?tag=v0.5.0#98f7f34f844a60b0d31abb0fe3fbdc82bbae9267"
+version = "0.5.1"
+source = "git+https://github.com/metercai/chain-sdk?tag=v0.5.1#ab72759311cc52b308af49cd64f4cad0f3eb1f16"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -524,7 +524,7 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 [[package]]
 name = "did-sdk"
 version = "0.6.0"
-source = "git+https://github.com/metercai/did-sdk?tag=v0.6.0#fa6ce4b75f3eddd5b75240bf608f18c34ebb4cbc"
+source = "git+https://github.com/metercai/did-sdk?tag=v0.6.0#06bb6e14b4dd12bfda33e35749317bd3d12a292a"
 dependencies = [
  "argon2",
  "async-lock",

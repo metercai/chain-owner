@@ -4,7 +4,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 适用版本 | did-sdk `v0.6.0`、chain-sdk `v0.5.0`、chain-owner / chain-owner-sdk `v0.5.0`（final tag） |
+| 适用版本 | did-sdk `v0.6.0`、chain-sdk `v0.5.1`、chain-owner / chain-owner-sdk `v0.5.1`（final tag） |
 | 记录日期 | 2026-12-21（文中“当前实现”说明以此为准） |
 | 文档性质 | 架构与使用经验指南，不是新的接口契约；接口、字段、错误、权限和边界以 §7 列出的契约为准 |
 | 读者 | 服务架构师、Gateway/AIMail 集成者、链主治理与运维人员、安全审计人员 |
@@ -195,7 +195,7 @@ anchor/registry 不在这条主干内，而是**外部证据源**：由 chain-ow
 |---|---|---|
 | 这个 DID/VC/VP 的密码学 proof 是否有效？ | did-sdk | 公钥/DID 解析、proof、challenge、expiration、SD 规则 |
 | 这条 anchor 记录是否真实且新？ | did-sdk 的 anchor evidence verifier（验证宿主提供的 AttestedAnchor）+ 宿主 pin 的链主 G8 根；chain-sdk 负责取得证据 | G8 proof、nonce、精确 JSON、pin 住 trust root |
-| 这条 participant/service 记录是否真实且新？ | chain-sdk v0.5 的 CS-2 verifier（attested participant/service）+ 宿主 pin 的链主 G8 根；AIMail 的 anchor 校验使用其自身 protocol/transport 层的验证实现，密码学原语与 did-sdk 共享 | participant/service attestation、±300s `attested_at`、精确 JSON、pin 住 trust root |
+| 这条 participant/service 记录是否真实且新？ | chain-sdk v0.5.1 的 CS-2 verifier（attested participant/service）+ 宿主 pin 的链主 G8 根；AIMail 的 anchor 校验使用其自身 protocol/transport 层的验证实现，密码学原语与 did-sdk 共享 | participant/service attestation、±300s `attested_at`、精确 JSON、pin 住 trust root |
 | 该 issuer 在链上/链主注册表中是否是活跃且被授权的角色？ | chain-owner service + chain-sdk `*_for_verification` | participant record、chain role、域名、服务注册表 |
 | issuer 现在是否被撤销、过期、服务是否被撤销？ | host resolver / chain-sdk credentialStatus / anchor 生命周期检查 | 当前 anchor/status 证据或 host 策略 |
 | 这个凭证是否满足本次业务语义？ | 应用/宿主 | service_id、subject、email、domain、VC type、issuer 白名单、用户/策略 |
@@ -262,7 +262,7 @@ AIMail
 - issuer 权限判定、credentialStatus 查询、业务 token 政策；
 - 第二套 chain/client 身份栈或 Host 证书格式。
 
-**接口归属提示：** did-sdk v0.6 的 anchor evidence 层验证的是 `AttestedAnchor`；participant/service attestation 的验证由 chain-sdk v0.5 的 CS-2 路径提供。AIMail 当前的 EmailBinding anchor 证据校验由其 protocol/transport 层实现（密码学原语共享 did-sdk），不要到 did-sdk 里找 participant/service verifier。
+**接口归属提示：** did-sdk v0.6 的 anchor evidence 层验证的是 `AttestedAnchor`；participant/service attestation 的验证由 chain-sdk v0.5.1 的 CS-2 路径提供。AIMail 当前的 EmailBinding anchor 证据校验由其 protocol/transport 层实现（密码学原语共享 did-sdk），不要到 did-sdk 里找 participant/service verifier。
 
 **正确使用：**
 
@@ -680,7 +680,7 @@ AIMail (did-sdk)                      Gateway (chain-sdk + did-sdk)             
 - chain-owner：SQLite 单实例 + 启动时 state/audit 校验；快照/恢复需 G8 signer 和 admin token，带单调 floor；不要把旧快照回滚到 floor 之下，也不要假设 floor 有外部锚定。`POST /restore` 要求快照 signer 等于当前 signer，**G8 signer 轮换后旧 signer 的快照不可恢复**，需在新 signer 下重新制作快照。
 - Gateway：ServiceDID/state/DB 是一组运行时状态；ServiceDID 丢失/换新会导致 DB/seal/code/admin/system 派生 key 改变，不能随意重建；备份后恢复需同组进行；state 与 key 不一致时 fail closed。
 - did-sdk Self Identity：state store 与 KeyVault 必须成组；state 丢失但 key 存在时应显式 recovery/import，而不是自动替换；不自动导入旧 key。
-- SDK/协议版本升级：当前 did-sdk 0.6 / chain-sdk 0.5 是直接升级，不保留旧 state/旧签名兼容；chain-owner 0.5 只升级依赖并适配 `KeyNamespace::HostDid`，anchor/state 格式不变；did-sdk 0.6 的 ServiceDID/IssuerDID `SelfIdentity.self_id` 为稳定 ServiceID，旧 ID=DID 本地 state 不兼容；上线前核对版本矩阵、锁定依赖、验证旧数据是否需要显式迁移或重置。
+- SDK/协议版本升级：当前 did-sdk 0.6 / chain-sdk 0.5.1 是直接升级，不保留旧 state/旧签名兼容；chain-owner 0.5.x 的依赖升级（含 `KeyNamespace::HostDid` 适配）与 CI fixture 修复不改变 anchor/state 格式；did-sdk 0.6 的 ServiceDID/IssuerDID `SelfIdentity.self_id` 为稳定 ServiceID，旧 ID=DID 本地 state 不兼容；上线前核对版本矩阵、锁定依赖、验证旧数据是否需要显式迁移或重置。
 - 迁移/重置应有维护窗口和审计记录；不要通过删除 state 来“解决”打不开的问题。
 
 ### 5.4 网络与端点安全
@@ -738,7 +738,7 @@ AIMail (did-sdk)                      Gateway (chain-sdk + did-sdk)             
 
 ### 5.8 依赖与版本卫生
 
-- 锁定 did-sdk/chain-sdk/chain-owner-sdk 版本；当前为 did-sdk 0.6.0、chain-sdk 0.5.0、chain-owner/chain-owner-sdk 0.5.0；
+- 锁定 did-sdk/chain-sdk/chain-owner-sdk 版本；当前为 did-sdk 0.6.0、chain-sdk 0.5.1、chain-owner/chain-owner-sdk 0.5.1；
 - 检查依赖图只有一个 did-sdk/keyvault-core；使用 `cargo tree`/lockfile 校验；
 - 不要手工复制/重写 VC body、SD 哈希、anchor proof、signing input 或 key namespace 校验；这些是契约实现；
 - 不要长期停留在旧版本或混用旧 request signature/旧 proof 格式；当前版本不承诺旧格式兼容；
@@ -794,7 +794,7 @@ AIMail (did-sdk)                      Gateway (chain-sdk + did-sdk)             
 
 - 本仓：[`ChainOwnerSdk Interface Contract`](../ChainOwnerSdk-Interface-Contract.md)
 - 本仓：[`Centralized Chain Service Contract`](../CentralizedChain-Service-Contract.md)
-- [chain-sdk Interface Contract](https://github.com/metercai/chain-sdk/blob/v0.5.0/docs/ChainSdk-Interface-Contract.md)（v0.5.0）
+- [chain-sdk Interface Contract](https://github.com/metercai/chain-sdk/blob/v0.5.1/docs/ChainSdk-Interface-Contract.md)（v0.5.1）
 - [did-sdk Interface Contract](https://github.com/metercai/did-sdk/blob/v0.6.0/docs/DidSdk-Interface-Contract.md)（v0.6.0）
 - [KeyVaultCore Interface Contract](https://github.com/metercai/did-sdk/blob/v0.6.0/docs/KeyVaultCore-Interface-Contract.md)（v0.6.0）
 
