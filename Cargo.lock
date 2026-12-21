@@ -355,8 +355,8 @@ dependencies = [
 
 [[package]]
 name = "chain-sdk"
-version = "0.4.0"
-source = "git+https://github.com/metercai/chain-sdk?tag=v0.4.0#5667d97837cb9c0d974347de9ea89bc66c69ecd2"
+version = "0.5.0"
+source = "git+https://github.com/metercai/chain-sdk?tag=v0.5.0#98f7f34f844a60b0d31abb0fe3fbdc82bbae9267"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -523,8 +523,8 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 
 [[package]]
 name = "did-sdk"
-version = "0.5.0"
-source = "git+https://github.com/metercai/did-sdk?tag=v0.5.0#6ee84612d869e47dc4c0dad70e1ced055f106f52"
+version = "0.6.0"
+source = "git+https://github.com/metercai/did-sdk?tag=v0.6.0#fa6ce4b75f3eddd5b75240bf608f18c34ebb4cbc"
 dependencies = [
  "argon2",
  "async-lock",
@@ -2052,7 +2052,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
