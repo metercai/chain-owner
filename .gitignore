@@ -8,6 +8,7 @@
 /.cargo-home/
 /.cargo/config.toml
 /.dsh-tmp/
+/.ci/
 
 # Local configuration and keys (never commit)
 .env

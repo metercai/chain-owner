@@ -18,6 +18,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve pinned chain-sdk tag
+        id: chain_sdk
+        run: |
+          set -euo pipefail
+          tag="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["dependencies"]["chain-sdk"]["tag"])')"
+          test -n "$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Check out shared chain-sdk fixtures
+        uses: actions/checkout@v4
+        with:
+          repository: metercai/chain-sdk
+          ref: ${{ steps.chain_sdk.outputs.tag }}
+          path: .ci/chain-sdk
+          persist-credentials: false
+
       - uses: dtolnay/rust-toolchain@1.88.0
         with:
           components: rustfmt, clippy
@@ -30,6 +47,8 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Test
+        env:
+          CHAIN_OWNER_CHAIN_SDK_DIR: ${{ github.workspace }}/.ci/chain-sdk
         run: cargo test --locked --workspace --all-features
 
       - name: Contracts
