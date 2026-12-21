@@ -15,15 +15,15 @@ centralized-chain-service
                     └── keyvault-core（模块）
 ```
 
-当前版本 **v0.4.0**（final tag），依赖 `chain-sdk` **v0.4.0**（final tag）与 `did-sdk`
-**v0.5.0**（final tag）；`did-sdk`（含 `keyvault-core` 模块）只通过 `chain-sdk` 的
+当前版本 **v0.5.0**（final tag），依赖 `chain-sdk` **v0.5.0**（final tag）与 `did-sdk`
+**v0.6.0**（final tag）；`did-sdk`（含 `keyvault-core` 模块）只通过 `chain-sdk` 的
 re-export 消费。仓库内不直接依赖 `did-sdk`。
 
-> **0.4.0 breaking changes:** 写请求使用 v2 签名；controller 变更要求 new-controller proof；
-> `authorized_domains` 仅 root 可更新；scope 锚强制 `service_id`；governance proof/delegation
-> authorization 持久化一次性消费；service binding credential roles/`binding_id` 一次性校验；
-> production 强制显式 G8 signer 并拒绝公开 dev root；snapshot restore 校验签名与单调 floor。
-> 不保留旧写请求签名/旧 state 兼容。
+> **0.5.0 breaking changes:** 依赖升级到 `chain-sdk` v0.5.0 / `did-sdk` v0.6.0。
+> did-sdk 的 `SelfIdentity.self_id` 改为稳定 ServiceID（旧 ID=DID 本地 state 不兼容），
+> `KeyNamespace` 新增 `HostDid`，对 `KeyNamespace` 的穷举匹配需补齐；chain-owner-sdk 的
+> `OwnerKeys` 仍只接受 `chain-account/`、`participant-did/` 与 `issuer-did/`。本仓支持的
+> anchor 类型/结构、治理证明与持久化格式不变；不提供旧依赖版本兼容。
 
 ## 当前状态
 
@@ -47,7 +47,7 @@ SQLite 获取单实例锁。中心化服务提供
 | 选择性披露兼容 | ✅ `anchor_payload_hash` / `vc_hash` 与 did-sdk 对齐 |
 | 多实例 HA | ⏭️ 未实现 |
 
-- 接口契约（v0.4.0）：
+- 接口契约（v0.5.0）：
   [`docs/ChainOwnerSdk-Interface-Contract.md`](docs/ChainOwnerSdk-Interface-Contract.md)、
   [`docs/CentralizedChain-Service-Contract.md`](docs/CentralizedChain-Service-Contract.md)
 - 跨 SDK / 服务的可信环境使用指南：

@@ -1,10 +1,10 @@
-# ChainOwnerSdk Interface Contract (v0.4.0)
+# ChainOwnerSdk Interface Contract (v0.5.0)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.4.0 |
+| Package | `chain-owner-sdk` v0.5.0 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
-| Dependencies | `chain-sdk` v0.4.0; `did-sdk` v0.5.0 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.5.0; `did-sdk` v0.6.0 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
 
 ## 1. Position and Boundaries
@@ -40,6 +40,12 @@ chain-owner-sdk -> chain-sdk -> did-sdk (including the keyvault-core module)
 crate or of the centralized service's architecture. Types are consumed through
 `chain_sdk::did_sdk` / `chain_sdk::keyvault_core` and re-exported by this crate.
 The only governance backends are Mock and Centralized; there is no Chain backend.
+
+chain-owner-sdk v0.5.0 upgrades to chain-sdk v0.5.0 / did-sdk v0.6.0. The chain-owner
+anchor types (`AnchorRecord`, `AnchorType`, `BusinessType`), governance proof formats
+and `SelfIdentityBinding` formats are unchanged. did-sdk v0.6.0 models ServiceDID /
+IssuerDID self identities with a stable ServiceID; this crate does not manage local
+self-identity state.
 
 The SDK defines governance operations and rules. The host service defines transport,
 HTTP request authentication, persistence, audit, events, snapshots, permissions and
@@ -368,7 +374,7 @@ pub struct OwnerKeys {
 }
 ```
 
-- `OwnerKeys::new` validates both KeyId namespaces without loading key material: `chain-account/` for the operator, and `participant-did/` or `issuer-did/` for the participant DID key (matching chain-sdk).
+- `OwnerKeys::new` validates both KeyId namespaces without loading key material: `chain-account/` for the operator, and `participant-did/` or `issuer-did/` for the participant DID key (matching chain-sdk). did-sdk v0.6.0 adds `KeyNamespace::HostDid` (`host-did/`); it is not a chain-owner key namespace and `OwnerKeys` does not accept it.
 - `sign_extrinsic` signs governance HTTP/extrinsic payloads with the chain-account key.
 - `sign_owner_assertion` signs chain-owner `did:web` assertions with the
   participant-did key.
@@ -403,7 +409,7 @@ attestation_trust_root` or `CHAIN_OWNER_ATTESTATION_TRUST_ROOT`). If set, it mus
 an Ed25519 `did:key`; it is passed to the wrapped `chain-sdk` and makes its verified
 anchor reads fail closed on signer mismatch. The service `/health` value is
 discovery data and must never be trusted as a root automatically. The same G8 signer
-root is used by chain-sdk `v0.4.0` for participant and service attestation
+root is used by chain-sdk `v0.5.0` for participant and service attestation
 verification (CS-2).
 
 `IssuerPolicy { allow_all_issuers, allowed_vc_types }`: when `allow_all_issuers` is
@@ -583,7 +589,7 @@ participant signing key, matching chain-sdk's namespace rules.
   process lifecycle.
 - No anchor-attestation signing or trust-root handling. The G8 signer is service-owned.
 - This crate does not add participant/service attestation verification; the centralized
-  service signs such records and chain-sdk `v0.4.0` consumes them in its verification
+  service signs such records and chain-sdk `v0.5.0` consumes them in its verification
   paths. `ServiceRegistryAdmin::service_identity` remains an unsigned discovery read.
 - No Chain backend in the current crate.
 - Mock service-registry state is process-local and is not part of the wrapped
