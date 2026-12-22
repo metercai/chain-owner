@@ -576,7 +576,7 @@ Gateway 的 chain-sdk 会通过 HTTP/WS 访问 chain-owner；AIMail 信任 chain
 **它在部署上是独立产品/宿主进程；在信任模型里是“本地身份与凭证持有者、AIMail 地址/客户端证明者和邮件发送端”，不是 chain-owner 参与者。**
 
 - 直接使用 did-sdk：
-  - 本地 KeyVault、client/address DIDs、Self Identity 状态；
+  - 本地 KeyVault、Host/地址的 Key 表达、Self Identity 状态；
   - VC 钱包/内容哈希存储（EmailBindingVC 等）；
   - VC proof/expiration/disclosure 验证；
   - host 提供的 anchor 证据校验与 trust root；
