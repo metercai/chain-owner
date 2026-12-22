@@ -105,7 +105,7 @@ chain-owner-sdk  ──依赖──▶  chain-sdk  ──依赖──▶  did-sd
 
 1. **root、participant、G8 签名者不是同一层**：root 是治理角色，participant 是治理主体，G8 签名者是链主服务的 attestation key/角色。
 2. **ServiceID 是主体标识；ServiceDID/IssuerDID 是 Key 表达**：ServiceDID 是运行时根，IssuerDID/controller DID 是发行/控制角色的当前密钥。
-3. **Principal ≠ Key**：DID、SS58 或 `agent_system_id` 这类字段可能携带的是当前密钥，不是稳定 Principal ID；稳定 ID 与可轮换 Key 必须区分。
+3. **Principal ≠ Key**：DID、SS58 或 `host_did` 这类字段可能携带的是当前密钥，不是稳定 Principal ID；稳定 ID 与可轮换 Key 必须区分。
 4. **Anchor 与 VC 都是 Credential，但形态不同**：Anchor 公开、最小披露、带公开生命周期；VC 由持有者保存、可丰富、可选择性披露。
 5. **事实锚与凭证锚都是 Anchor Credential**：前者对应事实类声明（EmailBinding、KeyEncryption、DomainControl），后者对应 `IssuedVc`（“某张 VC 被承诺”）；两者不是 VC 本体。
 6. **Anchor ≠ Proof**：G8 attestation 是对记录/Anchor 的 Proof；VC 中的 issuer proof 是 VC 的 Proof，不是另一张凭据。
@@ -185,7 +185,7 @@ Proof：对精确字节的密码学证据；不等于 Credential
 - **归属必须由证据建立**：密钥签名只证明持有该密钥并能对精确字节签名。它属于哪个 Principal、用于哪个 Role，必须由 SelfIdentity/host 本地状态、chain-owner 注册表、Gateway 成员/绑定、EmailBinding 锚或 HostLicense 等归属证据确定。
 - **用途与命名空间隔离**：内容签名、请求签名、VC issuer proof、链写 operator、服务运行时根、G8 attestation、宿主身份密钥等不能混用；具体 namespace 由支撑契约和实现规则约束。
 - **轮换的后果不同**：HostDID 轮换不改变 HostID 或 AddressWorkspaceBinding 摘要，但需要更新 host 成员关系；ServiceDID/IssuerDID/controller 轮换涉及服务注册表和 issuer binding；participant operator/controller 轮换涉及治理记录。任何轮换都不是自动化地修复既有凭证/anchor 的授权或状态。
-- **字段名不等于主体类别**：协议字段携带 DID/SS58 时，通常是在携带当前 Key 表达。当前 AIMail 客户端协议中，`agent_system_id` 承载当前 **HostDID**（key expression），稳定的 `host_id` 是 Host Principal ID；把 AgentSystemId 当作独立稳定主体，或按字段名推断 Principal，都是错误的。
+- **字段名不等于主体类别**：协议字段携带 DID/SS58 时，通常是在携带当前 Key 表达。当前 AIMail 客户端协议中，`host_did` 承载当前 **HostDID**（key expression），稳定的 `host_id` 是 Host Principal ID；把 `host_did` 当作稳定主体，或按字段名推断 Principal，都是错误的。旧的 `agent_system_id` 字段已废弃，不再作为当前协议字段。
 
 #### 1.2.3 Role（角色）
 
@@ -591,8 +591,8 @@ Gateway 的 chain-sdk 会通过 HTTP/WS 访问 chain-owner；AIMail 信任 chain
 - **Address** 的稳定标识是 `email`；地址的 mail-signing、api-access、key-encryption key 是 Key 表达，通常由承载体执行动作的 **Host** 保管。没有独立的 Agent/人类 Principal；人/代理通过 Address/Host/Service 的主体关系行动。
 - **Host** 的稳定标识是 `HostID`（did-sdk `SelfIdentity.self_id`），当前签名 key 是 **HostDID**（`active_did`）。Profile-host 适配器以 profile home 为 host home；Hermes/DeerFlow 以 gateway 实例为一个 Host，multiplex 的 profile/thread 是 workspace，不产生新的 HostID。HostID 不等于 ServiceID，也不是链上参与者身份。
 - **Service** 是逻辑服务。Gateway 的链上治理与发行身份通过 ServiceID/ServiceDID/IssuerDID 及 chain-owner 服务绑定建立；Gateway Host 的 HostID 是另一个属性，当前只在 Host 身份和 Advanced standalone 的 HostLicense 中使用。base Gateway 的业务身份仍是 ServiceID，而不是 HostID。
-- **`system_id`（GatewaySystemId）** 是 Gateway 中地址的系统/域作用域/命名空间，用于分组和域策略；不是 Principal。**`agent_system_id`** 在当前 AIMail Host 协议中承载当前 **HostDID**（Key 表达），稳定的主体字段是 `host_id`；旧文档若把 AgentSystemId 定义成独立派生的身份，必须按本模型修正。
-- **当前 HostDID 是唯一可写入的值**：宿主适配器必须从当前 Host `SelfIdentity` 取得 HostDID 作为该协议字段值；绑定/配置中保存的旧 `agent_system_id` 只能被校验并拒绝，不得被用作 group/pull 身份、也不能回填到新绑定。HostDID 轮换后，宿主使用新的 active DID；旧绑定需 Client Rebind/重新激活。
+- **`system_id`（GatewaySystemId）** 是 Gateway 中地址的系统/域作用域/命名空间，用于分组和域策略；不是 Principal。**`host_did`** 在当前 AIMail Host 协议中承载当前 **HostDID**（Key 表达），稳定的主体字段是 `host_id`；两者必须同时出现。旧文档若把 `AgentSystemId`/`asid_…` 派生身份定义成稳定主体，必须按本模型修正。
+- **当前 HostDID 是唯一可写入的值**：宿主适配器必须从当前 Host `SelfIdentity` 取得 HostDID 作为 `host_did` 的值；绑定/配置中保存的 `host_did` 只能等于当前 HostDID，陈旧值会被校验并拒绝，不得被用作 group/pull 身份、也不能回填到新绑定。旧的 `agent_system_id` 字段不再读取，也不做兼容接受。HostDID 轮换后，宿主使用新的 active DID；旧绑定需 Client Rebind/重新激活。
 - **Host 身份归属**：HostID/HostDID 的绑定由本地 SelfIdentity state、Gateway 的 host 成员/绑定证据以及可选的 HostLicense 共同表达；SelfIdentity state 是本地身份元数据，不是 Anchor/VC。Address key 的签名在 Host 的密钥边界内产生，但由 Address 的 EmailBinding/VC 与地址作用域授权约束。
 
 #### 3.3.2 AddressKeyBinding、EmailBindingVC 与 AddressWorkspaceBinding
@@ -971,7 +971,7 @@ AIMail (did-sdk)                      Gateway (chain-sdk + did-sdk)             
 任何新服务、新凭证或新治理流程，评审时至少回答：
 
 1. **信任根是什么？** 谁固定？在哪配置？如何轮换？不能被什么输入改变？发布/部署时实际加载的根（包括 AIMail 的构建常量/环境变量）是否已经核对？
-2. **Principal、稳定 ID、Key 与 Role 分别是什么？** 哪一级是 Address/Host/Service/Participant Principal，哪一级只是当前 Key 表达（DID/SS58），哪一级是治理或运行 Role（operator/controller/issuer/root）？有没有把 `agent_system_id`、ServiceDID 或 manager 角色误当成新的 Principal？
+2. **Principal、稳定 ID、Key 与 Role 分别是什么？** 哪一级是 Address/Host/Service/Participant Principal，哪一级只是当前 Key 表达（DID/SS58），哪一级是治理或运行 Role（operator/controller/issuer/root）？有没有把 `host_did`、ServiceDID 或 manager 角色误当成新的 Principal？
 3. **用了哪些密钥/namespace？** 是否共用了不该共用的 key？谁持有？备份/恢复边界？
 4. **哪个链主记录授权这个动作？** participant role、authorized_domains、service issuer binding 是否满足？
 5. **读取是否 attested？** 是否有不安全的 unsigned discovery 被用于授权/验收？
