@@ -1,6 +1,6 @@
 //! HTTP handlers for anchors, participants, governance and administration.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -647,6 +647,72 @@ fn requires_service_id(anchor_type: &AnchorType) -> bool {
     )
 }
 
+/// Active address fact anchors (EmailBinding/KeyEncryption) for one canonical
+/// email must all be owned by the same logical service.
+///
+/// The check is performed inside the state commit lock so two services cannot
+/// race an address onto the chain. Revoked and expired anchors never block a
+/// new owner; `renew_anchor` runs the same check so an expired old anchor cannot
+/// be revived under a different service after a new owner has been established.
+fn ensure_unique_address_owner(
+    anchors: &BTreeMap<String, AnchorRecord>,
+    anchor_type: &AnchorType,
+    subject: Option<&AnchorSubject>,
+    requested_service_id: Option<&str>,
+    exclude_anchor_id: Option<&str>,
+    now: u64,
+) -> Result<(), ApiError> {
+    if !matches!(
+        anchor_type,
+        AnchorType::EmailBinding | AnchorType::KeyEncryption
+    ) {
+        return Ok(());
+    }
+    let Some(AnchorSubject::Email(email)) = subject else {
+        return Ok(());
+    };
+    let email = email.trim().to_ascii_lowercase();
+    if email.is_empty() {
+        return Ok(());
+    }
+    for existing in anchors.values() {
+        if exclude_anchor_id == Some(existing.anchor_id.as_str()) {
+            continue;
+        }
+        if !matches!(
+            existing.anchor_type,
+            AnchorType::EmailBinding | AnchorType::KeyEncryption
+        ) {
+            continue;
+        }
+        if existing.revoked || (existing.valid_until != 0 && existing.valid_until <= now) {
+            continue;
+        }
+        let Some(AnchorSubject::Email(existing_email)) = existing.subject.as_ref() else {
+            continue;
+        };
+        if existing_email.trim().to_ascii_lowercase() != email {
+            continue;
+        }
+        if existing.service_id.as_deref() != requested_service_id {
+            return Err(ApiError::conflict(
+                "ADDRESS_ISSUER_CONFLICT",
+                format!(
+                    "address {email} already has an active fact anchor owned by another service"
+                ),
+            )
+            .with_details(json!({
+                "anchor_type": anchor_type,
+                "subject": {"kind": "Email", "value": email},
+                "existing_anchor_id": &existing.anchor_id,
+                "existing_service_id": &existing.service_id,
+                "requested_service_id": requested_service_id,
+            })));
+        }
+    }
+    Ok(())
+}
+
 async fn create_anchor(
     State(state): ApiState,
     headers: HeaderMap,
@@ -792,6 +858,15 @@ async fn create_anchor(
                 )
                 .with_details(json!({"anchor_type": &anchor_type})));
             }
+            let now = now_unix();
+            ensure_unique_address_owner(
+                &state.anchors,
+                &anchor_type,
+                subject.as_ref(),
+                service_id.as_deref(),
+                None,
+                now,
+            )?;
             state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
             let anchor_id = format!("0x{:064x}", state.next_anchor_seq);
             let record = AnchorRecord {
@@ -802,7 +877,7 @@ async fn create_anchor(
                 delegated_by_did: None,
                 payload_hash,
                 revoked: false,
-                created_at: now_unix(),
+                created_at: now,
                 valid_until,
                 subject: subject.clone(),
                 public_payload: public_payload.clone(),
@@ -930,7 +1005,7 @@ async fn renew_anchor(
         {
             let anchor_id = anchor_id.clone();
             move |state| {
-                let anchor = state.anchors.get_mut(&anchor_id).ok_or_else(|| {
+                let anchor = state.anchors.get(&anchor_id).ok_or_else(|| {
                     ApiError::not_found("ANCHOR_NOT_FOUND", format!("anchor {anchor_id} not found"))
                 })?;
                 if anchor.revoked {
@@ -950,6 +1025,20 @@ async fn renew_anchor(
                 if valid_until == 0 {
                     return Err(ApiError::invalid("new valid_until must be > 0"));
                 }
+                ensure_unique_address_owner(
+                    &state.anchors,
+                    &anchor.anchor_type,
+                    anchor.subject.as_ref(),
+                    anchor.service_id.as_deref(),
+                    Some(&anchor_id),
+                    now_unix(),
+                )?;
+                let Some(anchor) = state.anchors.get_mut(&anchor_id) else {
+                    return Err(ApiError::not_found(
+                        "ANCHOR_NOT_FOUND",
+                        format!("anchor {anchor_id} not found"),
+                    ));
+                };
                 anchor.valid_until = valid_until;
                 Ok(())
             }

@@ -610,7 +610,7 @@ AddressWorkspaceBinding 的语义规则：
 - Gateway 对发送与拉取要求存在 active AddressWorkspaceBinding；owner session 发起的 unbind 由 Gateway 权威 release 后转为 unbound；unbind 不自动撤销 Address key/EmailBindingVC，重新绑定需要安全员发放激活码并由 owner session 执行。
 - manager/安全员是 Gateway 控制面的 **Role**，负责申请激活码并发起安全员变更；不是新的 Principal，也不需要 ChainOwner 安全员签名或 GuardianCredential。
 
-**全局唯一性（chain-owner 责任）**：ChainOwner 只看 EmailBinding/KeyEncryption/DomainControl 等确认的 key 事实锚和 service issuer binding；AddressWorkspaceBinding 不写入链主。同一个 Address 的活跃地址事实锚只能由一个逻辑 Gateway Service/issuer 归属，这个全局唯一性必须由 chain-owner 侧保障；AIMail 不要求宿主维护 issuer allowlist。逻辑服务的身份/issuer 轮换在同一个 ServiceID 下进行；跨 Service 的归属变更需要旧归属失效/撤销后再建立新归属。具体唯一键、轮换和迁移规则由 chain-owner 侧约束定义并检查（当前实现缺口见 §3.3.5）。
+**全局唯一性（chain-owner 责任）**：ChainOwner 只看 EmailBinding/KeyEncryption/DomainControl 等确认的 key 事实锚和 service issuer binding；AddressWorkspaceBinding 不写入链主。同一个 Address 的活跃地址事实锚只能由一个逻辑 Gateway Service/issuer 归属，这个全局唯一性由 chain-owner 在锚状态事务内保障；AIMail 不要求宿主维护 issuer allowlist。逻辑服务的身份/issuer 轮换在同一个 ServiceID 下进行；跨 Service 的归属变更需要旧归属失效/撤销后再建立新归属。具体唯一键、轮换和迁移规则见 §3.3.5。
 
 #### 3.3.3 Host 身份与 HostLicense
 
@@ -641,16 +641,19 @@ AddressWorkspaceBinding 的语义规则：
   - 邮件内容签名（包括 sealed-failure receipt）要求匹配且当前 `Valid` 的 EmailBindingVC；`Missing`、`Expired`、`Revoked`、`Invalid`、`Unknown` 均 fail-closed，缺 resolver 时也是 `Unknown`；
   - `activation`、`key-encryption-publish`、`did-binding` 等取得 VC 前完成入网/key 证明的签名可以使用 `Missing`，但不得被当作邮件签名或凭证有效性的替代。
 
-- **chain-owner 地址归属全局唯一性（当前实现缺口）**：目标要求同一 Address 的 active
-  EmailBinding/KeyEncryption 事实锚只归属一个 ServiceID/issuer，且 host 不再以 issuer allowlist
-  补足。当前 chain-owner 的 `create_anchor` 只检查域授权、服务 active 和 issuer binding，
-  尚未按 email 拒绝第二个 Service 的 active 事实锚；该唯一性约束及冲突/迁移规则需在
-  chain-owner 服务侧补齐（方案见本次审计交付的设计建议）。
+- **chain-owner 地址归属全局唯一性（已实现）**：`create_anchor` 与 `renew_anchor` 都在
+  状态提交锁内扫描同一 canonical email 的 active EmailBinding/KeyEncryption 事实锚；
+  若存在不同 ServiceID 的 active 锚，返回 `409 ADDRESS_ISSUER_CONFLICT`，不写入锚、
+  不推进序号、不写审计。同一 ServiceID 的多个 active 锚/issuer 轮换允许；
+  revoked 或已过期锚不阻塞新归属；已过期旧锚不能在其他 Service 取得归属后通过 renew
+  复活。跨 Service 转移必须先撤销或等旧归属过期。该规则按 Address 而非 Domain 归属；
+  Domain 级唯一归属（Option B）与 ServiceDID/IssuerDID 跨 Service 全局唯一（Option C）
+  仍是独立待决项。
 
 **AIMail 的安全重点（当前实现边界）：**
 
 - **实际使用的 G8 root 必须确认。** AIMail transport 的根解析顺序是显式值 > `AIMAIL_ATTESTATION_TRUST_ROOT` > 编译期 production 常量 > development fixture（`PRODUCTION_ATTESTATION_TRUST_ROOT` 为空时回退到公开开发根）。当前 AIMail main 源码中 production 常量为空；当前尚未到生产发布阶段，测试环境用测试根是可接受的过渡状态。正式生产前必须由 release 构建注入 production root（或每个 host 显式设置环境覆盖）并核对实际验证根；开发 fixture 是公开测试 key，绝不能作为生产信任根或用于生产宣传。
-- **不设宿主 issuer allowlist。** R2 检查 VC issuer == anchor issuer，并通过固定的 G8 root 验证 anchor proof；issuer/Gateway Service 的全局唯一归属由 chain-owner 侧保障（见 §3.3.2）。当前 chain-owner 实现尚未补齐该唯一性约束，这是待实现的链主侧缺口。
+- **不设宿主 issuer allowlist。** R2 检查 VC issuer == anchor issuer，并通过固定的 G8 root 验证 anchor proof；issuer/Gateway Service 的全局唯一归属由 chain-owner 的地址事实锚唯一性约束保障（见 §3.3.2）。
 - **did:web issuer 需要宿主 DID resolver**；当前 AIMail 版本没有，使用 did:key issuer。
 
 ### 3.4 三个循环

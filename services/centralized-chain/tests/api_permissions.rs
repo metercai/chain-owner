@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 const DEFAULT_SERVICE_ID: &str = "service:fixture";
+const SECOND_SERVICE_ID: &str = "service:second";
 
 struct Fixture {
     base: String,
@@ -313,6 +314,394 @@ async fn issuer_can_create_anchor_after_registration() {
         .unwrap();
     assert_eq!(anchor["submitter_id"], 1);
     assert_eq!(anchor["issuer_did"], "did:web:issuer.example.com");
+}
+
+#[tokio::test]
+async fn address_fact_anchors_have_one_service_owner() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    register_anchor_type(&fixture, "KeyEncryption").await;
+    ensure_issuer_service(&fixture, SECOND_SERVICE_ID, 2).await;
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        address_anchor_body(
+            "EmailBinding",
+            DEFAULT_SERVICE_ID,
+            "Alice@issuer.example.com",
+            0,
+            "blake2b:first",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        address_anchor_body(
+            "KeyEncryption",
+            DEFAULT_SERVICE_ID,
+            "alice@issuer.example.com",
+            0,
+            "blake2b:second",
+        ),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::CREATED,
+        "another active fact anchor under the same service is allowed"
+    );
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        address_anchor_body(
+            "EmailBinding",
+            SECOND_SERVICE_ID,
+            "ALICE@issuer.example.com",
+            0,
+            "blake2b:conflict",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "ADDRESS_ISSUER_CONFLICT");
+    assert_eq!(error["details"]["requested_service_id"], SECOND_SERVICE_ID);
+    assert_eq!(error["details"]["existing_service_id"], DEFAULT_SERVICE_ID);
+    assert_eq!(
+        error["details"]["subject"]["value"],
+        "alice@issuer.example.com"
+    );
+    assert!(error["details"]["existing_anchor_id"].is_string());
+
+    let listed: Value = reqwest::get(format!(
+        "{}/anchors?subject=alice%40issuer.example.com",
+        fixture.base
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        listed.as_array().unwrap().len(),
+        2,
+        "a refused create must not add an anchor"
+    );
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        address_anchor_body(
+            "EmailBinding",
+            SECOND_SERVICE_ID,
+            "bob@issuer.example.com",
+            0,
+            "blake2b:bob",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn revoked_address_anchor_releases_service_ownership() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    ensure_issuer_service(&fixture, SECOND_SERVICE_ID, 2).await;
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        address_anchor_body(
+            "EmailBinding",
+            DEFAULT_SERVICE_ID,
+            "alice@issuer.example.com",
+            0,
+            "blake2b:first",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let first_id = response.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        address_anchor_body(
+            "EmailBinding",
+            SECOND_SERVICE_ID,
+            "alice@issuer.example.com",
+            0,
+            "blake2b:conflict",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "revoke_anchor",
+        &format!("/anchors/{first_id}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert!(response.status().is_success());
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        address_anchor_body(
+            "EmailBinding",
+            SECOND_SERVICE_ID,
+            "alice@issuer.example.com",
+            0,
+            "blake2b:new-owner",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn expired_anchor_does_not_own_address_but_cannot_be_renewed_after_a_new_owner() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    ensure_issuer_service(&fixture, SECOND_SERVICE_ID, 2).await;
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        address_anchor_body(
+            "EmailBinding",
+            DEFAULT_SERVICE_ID,
+            "alice@issuer.example.com",
+            1,
+            "blake2b:expired",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let expired_id = response.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        address_anchor_body(
+            "EmailBinding",
+            SECOND_SERVICE_ID,
+            "alice@issuer.example.com",
+            now_unix() + 3_600,
+            "blake2b:new-owner",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let new_id = response.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "renew_anchor",
+        &format!("/anchors/{expired_id}/renew"),
+        json!({"valid_until": now_unix() + 7_200}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "ADDRESS_ISSUER_CONFLICT");
+    assert_eq!(error["details"]["existing_anchor_id"], new_id);
+
+    let old: Value = reqwest::get(format!("{}/anchors/{expired_id}", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(old["valid_until"], 1, "a refused renew must not mutate");
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "renew_anchor",
+        &format!("/anchors/{new_id}/renew"),
+        json!({"valid_until": now_unix() + 7_200}),
+    )
+    .await;
+    assert!(
+        response.status().is_success(),
+        "the current owner can still renew its own anchor"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_services_cannot_both_claim_one_address() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    ensure_issuer_service(&fixture, SECOND_SERVICE_ID, 2).await;
+
+    let first = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        address_anchor_body(
+            "EmailBinding",
+            DEFAULT_SERVICE_ID,
+            "alice@issuer.example.com",
+            0,
+            "blake2b:first",
+        ),
+    );
+    let second = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        address_anchor_body(
+            "EmailBinding",
+            SECOND_SERVICE_ID,
+            "alice@issuer.example.com",
+            0,
+            "blake2b:second",
+        ),
+    );
+    let (first, second) = tokio::join!(first, second);
+    let statuses = [first.status(), second.status()];
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == reqwest::StatusCode::CREATED)
+            .count(),
+        1
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == reqwest::StatusCode::CONFLICT)
+            .count(),
+        1
+    );
+
+    let listed: Value = reqwest::get(format!(
+        "{}/anchors?subject=alice%40issuer.example.com",
+        fixture.base
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn issuer_rotation_within_one_service_keeps_address_ownership() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        address_anchor_body(
+            "EmailBinding",
+            DEFAULT_SERVICE_ID,
+            "alice@issuer.example.com",
+            0,
+            "blake2b:old-issuer",
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "update_authorized_domains",
+        "/participants/0/domains",
+        json!({"domains": ["issuer.example.com"]}),
+    )
+    .await;
+    assert!(response.status().is_success());
+
+    let credential = root_service_credential(
+        &fixture,
+        DEFAULT_SERVICE_ID,
+        "did:web:identity.example.com:chain-owner",
+        "issuer_did",
+        "issuer",
+        3,
+    );
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_service_did",
+        &format!("/services/{DEFAULT_SERVICE_ID}/dids"),
+        json!({
+            "did": "did:web:identity.example.com:chain-owner",
+            "role": "issuer",
+            "credential": credential
+        }),
+    )
+    .await;
+    assert!(
+        response.status().is_success(),
+        "rotating the service issuer must succeed"
+    );
+
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "create_anchor",
+        "/anchors",
+        address_anchor_body(
+            "EmailBinding",
+            DEFAULT_SERVICE_ID,
+            "alice@issuer.example.com",
+            0,
+            "blake2b:new-issuer",
+        ),
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::CREATED,
+        "a new issuer under the same ServiceID keeps the address"
+    );
 }
 
 #[tokio::test]
@@ -795,6 +1184,58 @@ fn email_anchor_body(idempotency_key: Option<&str>) -> Value {
         body["idempotency_key"] = json!(key);
     }
     body
+}
+
+fn address_anchor_body(
+    anchor_type: &str,
+    service_id: &str,
+    email: &str,
+    valid_until: u64,
+    payload_hash: &str,
+) -> Value {
+    json!({
+        "anchor_type": {"kind": anchor_type},
+        "payload_hash": payload_hash,
+        "valid_until": valid_until,
+        "subject": {"kind": "Email", "value": email},
+        "service_id": service_id
+    })
+}
+
+async fn ensure_issuer_service(fixture: &Fixture, service_id: &str, epoch: u64) {
+    let response = post(
+        fixture,
+        &fixture.owner,
+        "register_service",
+        "/services",
+        json!({"service_id": service_id, "service_kind": "base_gateway"}),
+    )
+    .await;
+    let status = response.status();
+    assert!(status.is_success(), "register_service failed: {status}");
+
+    let credential = root_service_credential(
+        fixture,
+        service_id,
+        "did:web:issuer.example.com",
+        "issuer_did",
+        "issuer",
+        epoch,
+    );
+    let response = post(
+        fixture,
+        &fixture.owner,
+        "register_service_did",
+        &format!("/services/{service_id}/dids"),
+        json!({
+            "did": "did:web:issuer.example.com",
+            "role": "issuer",
+            "credential": credential
+        }),
+    )
+    .await;
+    let status = response.status();
+    assert!(status.is_success(), "register_service_did failed: {status}");
 }
 
 async fn health(base: &str) -> Value {

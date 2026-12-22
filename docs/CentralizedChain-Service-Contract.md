@@ -262,6 +262,18 @@ signer and its issuer/submitter DID is the signer's controller DID. `valid_until
 means permanent; creation does not check that a non-zero `valid_until` is in the
 future. Validation of `subject`, `public_payload` and `service_id` is described in §6.
 
+For `EmailBinding` and `KeyEncryption` anchors, the service enforces address ownership
+across services. All live anchors (not revoked and not expired) for the same
+case-insensitive, trimmed Email subject must carry the same `service_id`. Creation and
+renewal run this check inside the state commit lock; a different `service_id` returns
+409 `ADDRESS_ISSUER_CONFLICT` without writing an anchor, advancing the anchor sequence,
+or appending audit state. Multiple live anchors under the same `service_id` (including
+issuer rotation within that service) are allowed. Revoked and expired anchors do not
+block a new owner, but an expired anchor cannot be renewed after another service has
+taken ownership. The error `details` contain `anchor_type`, the normalized Email
+`subject`, `existing_anchor_id`, `existing_service_id` and `requested_service_id`.
+Domain-level ownership (`DomainControl`) is not part of this rule.
+
 Create-anchor idempotency:
 
 - `idempotency_key` is optional for compatibility and, when present, must be 1..=128
@@ -284,7 +296,8 @@ Create-anchor idempotency:
 revoked. `renew` fails with 404 for unknown, 409 `ANCHOR_REVOKED` if revoked, 409
 `ANCHOR_PERMANENT` if `valid_until` is 0, and 400 if the supplied new value is 0. Both
 require the signer's role to be Issuer or ChainOwner before the submitter/ChainOwner
-check.
+check. For address fact anchors, `renew` also enforces the same service-ownership
+check as creation.
 
 ### 4.2 Participants
 
@@ -499,6 +512,12 @@ types. When supplied, the service requires an existing, active service and an ac
 issuer binding whose DID equals the signer's controller DID; otherwise it returns
 403. The request signature still authenticates the signer. The `issuer_did` body field
 is optional and, when present, must equal the signer's controller DID.
+
+The shared `service_id` across live EmailBinding/KeyEncryption anchors is the
+chain-owner-enforced address ownership rule described in §4.1. This is intentionally
+not a host-side issuer allowlist: `authorized_domains` remains a creation-time
+authorization prerequisite, while the service-ownership check prevents two services
+from holding live address anchors for the same Email.
 
 `GET /anchors` requires the subject filter and returns only the live subject-scoped
 projection described in §4.1; it is not a full-state enumeration. An anchor with no
