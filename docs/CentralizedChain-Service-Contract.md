@@ -7,6 +7,14 @@
 | Dependencies | `chain-sdk` v0.5.1; `chain-owner-sdk` v0.5.1; `did-sdk` v0.6.0 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
+| Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) is authoritative for the cross-contract concepts of Principal, Key, Role, Credential, Anchor, VC and Proof. This contract remains authoritative for the centralized service interface. |
+
+**Trust-model position.** The service is the chain-owner authority/proof source: it stores
+authority state (participants, services, anchor records, types, DIDs), signs G8 Proofs and
+enforces governance Roles. A `root_controller` is an operator key of an active ChainOwner
+Participant; root is that Participant's Role. The G8 signer is an attestation key of this
+service, not a Participant. Anchor records are Anchor Credentials; G8 attestations are Proofs;
+the service does not store VC bodies.
 
 ## 1. Position and Boundaries
 
@@ -59,9 +67,10 @@ The binary loads configuration from `--config <path>`, or from `CENTRALIZED_CONF
 | `[snapshot]` | `include_audit` |
 | `[attestation]` | signer configuration (`seed_hex`, `seed_env`, `key_vault_path`, `key_id`, password fields) (§7) |
 
-The root identity is the active `ChainOwner` participant whose operator equals
+The root **authority** is the role of the active `ChainOwner` participant whose operator equals
 `[service].root_controller`. It must be present as an active `ChainOwner` in the
-genesis configuration and in the effective state; startup fails otherwise.
+genesis configuration and in the effective state; startup fails otherwise. Root is not a
+separate Principal type, and the operator is a key used by that Participant.
 `[genesis].root_controller` must equal `[service].root_controller`.
 
 `[service].profile` is `development` (default) or `production`. The example
@@ -498,7 +507,9 @@ subject is not returned by that list and can be fetched by id.
 ## 7. Record Attestation (G8)
 
 The service signs anchor, participant and service-registry records with one dedicated
-Ed25519 signer:
+Ed25519 signer. These G8 attestations are Proofs over the exact record JSON: anchor records are
+Anchor Credentials, while participant and service records are authoritative registry state.
+None of these records is a VC body stored by this service:
 
 - `[attestation].key_vault_path` selects a FileKeystore. In development an empty
   `key_id` selects the first sorted `attestation/` Ed25519 key, or generates one if

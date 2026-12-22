@@ -54,7 +54,7 @@ SQLite 获取单实例锁。中心化服务提供
 - 接口契约（v0.5.1）：
   [`docs/ChainOwnerSdk-Interface-Contract.md`](docs/ChainOwnerSdk-Interface-Contract.md)、
   [`docs/CentralizedChain-Service-Contract.md`](docs/CentralizedChain-Service-Contract.md)
-- 跨 SDK / 服务的可信环境使用指南：
+- 跨 SDK / 服务的总体可信模型与规约：
   [`docs/guides/Trusted-Service-Environment.md`](docs/guides/Trusted-Service-Environment.md)
 - 当前限制：Chain 写链、真实链节点连接、多实例 HA 与 PostgreSQL 存储未实现；
   D7 C（registration signing input v2，含 timestamp/nonce）延后；Mock/Embedded 的 proof

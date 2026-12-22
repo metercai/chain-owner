@@ -6,6 +6,14 @@
 | Position | Governance library above `chain-sdk`; embedded by host services |
 | Dependencies | `chain-sdk` v0.5.1; `did-sdk` v0.6.0 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
+| Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) is authoritative for the cross-contract concepts of Principal, Key, Role, Credential, Anchor, VC and Proof. This contract remains authoritative for the chain-owner-sdk interface. |
+
+**Trust-model position.** A participant is a Principal identified by `participant_id`; its
+`controller_did` and `operator` (SS58) are current key expressions used in different Roles.
+`root` and `platform authority` are Roles, not additional Principal types. Governance proof
+envelopes, operator/controller signatures and platform-authority delegation signatures are
+Proofs carried by credentials/requests; they are not themselves Credentials. The independent G8
+signer belongs to the centralized service and is not an `OwnerKeys` key.
 
 ## 1. Position and Boundaries
 
@@ -454,6 +462,9 @@ codes become `Service`.
 
 ### 4.1 Owner identity
 
+“Owner” here is a governance Role held by an active `ChainOwner` Participant whose operator
+matches the service's configured root; it is not a distinct Principal class.
+
 Construction reads the owner participant record (Mock: auto-seeds it when the mock
 participant map is empty; Centralized: `get_participant`) and requires the configured
 participant id, controller DID and operator to match, the role to be `ChainOwner`, and
@@ -573,6 +584,11 @@ requested role (`issuer` or `service`); `binding_id` is single-use. `ServiceDidR
 replaces the current issuer binding; `ServiceDidRole::Service` adds a service binding.
 A service identity is returned as the chain-sdk `ServiceIdentity`; `ServiceRegistryRecord` is the
 summary returned by registration. History and revocation are host-service concerns.
+
+Here `service_id` is the stable Service identifier; ServiceDID/IssuerDID values are key
+expressions bound to it, while service-registry records are authority state and
+`SelfIdentityBinding` is a non-W3C Credential. G8 attestations over those records are
+Proofs, not credentials stored by this SDK.
 
 **Mock service registry is test-only.** It is process-local, is not persisted with
 the wrapped `chain-sdk` Mock state, and does not implement the centralized service's
