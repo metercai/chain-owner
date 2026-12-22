@@ -255,6 +255,7 @@ Proof：对精确字节的密码学证据；不等于 Credential
 - **带 IssuedVc 锚的 VC**：如服务/SD VC 由 chain-sdk 的 issuing 编排通过 did-sdk 构造，顶层 `anchor_id` 指向 `IssuedVc` anchor；签发流程与选择性披露规则由 chain-sdk 契约规定。不要为 EmailBindingVC 误用该流程重复创建凭证锚。
 - **VC 不是公开 Credential**：持有者按需选择性披露；Anchor 是公开最小披露。两者可以互相引用，但不得互相冒充。
 - **principal 归属规则**：W3C `credentialSubject.id` 若为 DID，它是 Key 表达；使用该凭证的业务语义若声称“关于某 Principal”，必须通过稳定 Principal 字段（如 email、service_id、host_id）、anchor/registry 绑定或等效的可核证据明确该 Principal。仅有一个 DID 不能自动证明 Accountable Principal；验证方必须检查归属，不能把“密钥签名有效”当作“主体归属已证明”。
+- **profile 级责任**：每一种具体 `credential_type` 必须有自己的 profile 约定，声明 subject Principal 的稳定字段、issuer Principal/Role 及其权限证据、anchor/status 与验证责任。host-profile、服务/SD、self-asserted 都是通用机制，不等于具体 profile；没有 profile 的通用 VC 不得仅凭 VC type、issuer proof 或 `credentialSubject.id` 当作 Principal 归属证据。当前落地的具体 profile 只有 EmailBindingVC，其余具体 type 需要逐项补充规范。
 - **验证边界**：did-sdk 的基础 `verify_vc` 只做格式、issuer proof、有效期等检查，不查询 issuer 注册表或 credentialStatus；授权、服务状态、anchor/status 和业务策略由相应服务/宿主显式检查。
 - **非 W3C 凭证**：`SelfIdentityBinding-v1` 用于服务注册表的 ServiceDID/IssuerDID 绑定；`PlatformAuthorityDelegation-v1` 用于链主 root 对平台 authority 的委托；它们是 Credential，但由 provider/服务验证，不进入 W3C VC 钱包。HostLicense 是 Host 的 Credential，属于 Advanced standalone 范围，见 §3.3。
 
@@ -318,7 +319,7 @@ Proof 的成立取决于精确字节、密钥解析、nonce/时间/域分离、�
 | 这条 participant/service 记录是否真实且新？ | chain-sdk v0.5.1 的 CS-2 verifier（attested participant/service）+ 宿主 pin 的链主 G8 根；AIMail 的 anchor 校验使用其自身 protocol/transport 层的验证实现，密码学原语与 did-sdk 共享 | participant/service attestation、±300s `attested_at`、精确 JSON、pin 住 trust root |
 | 该 issuer 在链上/链主注册表中是否是活跃且被授权的角色？ | chain-owner service + chain-sdk `*_for_verification` | participant record、chain role、域名、服务注册表 |
 | issuer 现在是否被撤销、过期、服务是否被撤销？ | host resolver / chain-sdk credentialStatus / anchor 生命周期检查 | 当前 anchor/status 证据或 host 策略 |
-| 这个凭证是否满足本次业务语义？ | 应用/宿主 | service_id、subject、email、domain、VC type、issuer 白名单、用户/策略 |
+| 这个凭证是否满足本次业务语义？ | 应用/宿主 | service_id、subject、email、domain、VC type、issuer/service binding、链主保障的地址归属唯一性、用户/策略 |
 
 **密钥归属和 Role 归因不能由 Proof 自行证明。**一个有效签名只能证明“某个密钥签了这些字节”；要判断它是否代表预期的 Principal/Issuer/Role，必须另查绑定、注册表或控制面状态。VC 的 `credentialSubject` 若只包含 DID/Key 表达，业务语义还必须能指明或绑定到可问责的 Principal。
 
@@ -591,6 +592,7 @@ Gateway 的 chain-sdk 会通过 HTTP/WS 访问 chain-owner；AIMail 信任 chain
 - **Host** 的稳定标识是 `HostID`（did-sdk `SelfIdentity.self_id`），当前签名 key 是 **HostDID**（`active_did`）。Profile-host 适配器以 profile home 为 host home；Hermes/DeerFlow 以 gateway 实例为一个 Host，multiplex 的 profile/thread 是 workspace，不产生新的 HostID。HostID 不等于 ServiceID，也不是链上参与者身份。
 - **Service** 是逻辑服务。Gateway 的链上治理与发行身份通过 ServiceID/ServiceDID/IssuerDID 及 chain-owner 服务绑定建立；Gateway Host 的 HostID 是另一个属性，当前只在 Host 身份和 Advanced standalone 的 HostLicense 中使用。base Gateway 的业务身份仍是 ServiceID，而不是 HostID。
 - **`system_id`（GatewaySystemId）** 是 Gateway 中地址的系统/域作用域/命名空间，用于分组和域策略；不是 Principal。**`agent_system_id`** 在当前 AIMail Host 协议中承载当前 **HostDID**（Key 表达），稳定的主体字段是 `host_id`；旧文档若把 AgentSystemId 定义成独立派生的身份，必须按本模型修正。
+- **当前 HostDID 是唯一可写入的值**：宿主适配器必须从当前 Host `SelfIdentity` 取得 HostDID 作为该协议字段值；绑定/配置中保存的旧 `agent_system_id` 只能被校验并拒绝，不得被用作 group/pull 身份、也不能回填到新绑定。HostDID 轮换后，宿主使用新的 active DID；旧绑定需 Client Rebind/重新激活。
 - **Host 身份归属**：HostID/HostDID 的绑定由本地 SelfIdentity state、Gateway 的 host 成员/绑定证据以及可选的 HostLicense 共同表达；SelfIdentity state 是本地身份元数据，不是 Anchor/VC。Address key 的签名在 Host 的密钥边界内产生，但由 Address 的 EmailBinding/VC 与地址作用域授权约束。
 
 #### 3.3.2 AddressKeyBinding、EmailBindingVC 与 AddressWorkspaceBinding
@@ -608,7 +610,7 @@ AddressWorkspaceBinding 的语义规则：
 - Gateway 对发送与拉取要求存在 active AddressWorkspaceBinding；owner session 发起的 unbind 由 Gateway 权威 release 后转为 unbound；unbind 不自动撤销 Address key/EmailBindingVC，重新绑定需要安全员发放激活码并由 owner session 执行。
 - manager/安全员是 Gateway 控制面的 **Role**，负责申请激活码并发起安全员变更；不是新的 Principal，也不需要 ChainOwner 安全员签名或 GuardianCredential。
 
-**当前约束**：ChainOwner 只看 EmailBinding/KeyEncryption/DomainControl 等确认的 key 事实锚和 service issuer binding；AddressWorkspaceBinding 不写入链主。chain-owner 不按 email 强制全局唯一 issuer；一个 Address 属于一个逻辑 Gateway Service 目前是服务/部署约束，客户端/验证方必须通过 issuer allowlist、service_id、domain 等策略补足。
+**全局唯一性（chain-owner 责任）**：ChainOwner 只看 EmailBinding/KeyEncryption/DomainControl 等确认的 key 事实锚和 service issuer binding；AddressWorkspaceBinding 不写入链主。同一个 Address 的活跃地址事实锚只能由一个逻辑 Gateway Service/issuer 归属，这个全局唯一性必须由 chain-owner 侧保障；AIMail 不要求宿主维护 issuer allowlist。逻辑服务的身份/issuer 轮换在同一个 ServiceID 下进行；跨 Service 的归属变更需要旧归属失效/撤销后再建立新归属。具体唯一键、轮换和迁移规则由 chain-owner 侧约束定义并检查（当前实现缺口见 §3.3.5）。
 
 #### 3.3.3 Host 身份与 HostLicense
 
@@ -627,6 +629,7 @@ AddressWorkspaceBinding 的语义规则：
   - 客户端/Agent **不再调用** `role_calibrator()` 或请求独立的 welcome API；激活流程改为等待 Gateway 自动 welcome。welcome 到达后，prompt chain 注入 RoleCalibrator role prompt，manager 通过控制面批准，产生 `[AIMail] Persona applied` 信号。
   - manager 为空或无效时，不能把自动校准当作完成；welcome 未投递/未批准不应被当作已校准。welcome 是 Gateway 控制面发起的 control message，不是 Anchor、VC 或 Proof。
   - 上述门槛要求 Gateway 与 Host 都不把“工具可见”当成“入站可用”；Host 侧 platform/pull 的启用和 Gateway 的 welcome_ready/pull 记录必须分别验证。
+  - 宿主是否启用 platform、是否需要以及重启什么，属于各宿主的适配器/夹具与用户动作；SDK 和通用激活 prompt 只能在工具仍不可用时提示重启（由宿主/用户执行），不能代替逐宿主适配或在 SDK 层自动重启宿主。
 
 #### 3.3.5 现行实现边界（参考，非规范）
 
@@ -635,12 +638,19 @@ AddressWorkspaceBinding 的语义规则：
   - 通过 Gateway 的 attested anchor 端点取链主证明，固定链主 G8 根校验；
   - `credentialStatus.anchorId`、anchor issuer、anchor payload hash、撤销/过期等；
   - 本地有匹配 VC 时，只允许 `Valid`；`Expired/Revoked/Invalid/Unknown` 阻止签名，缺 resolver 时 `Unknown` 同样 fail-closed；
-  - 没有匹配 VC 时走 `Missing` 路径；当前 `AimailDid::sign` 接受 `Missing | Valid`。如果产品要求“必须持有效 EmailBindingVC 才能签名”，必须由 host/产品策略额外拒绝 `Missing`；当前 R2 默认不是强制 VC 模式。
+  - 邮件内容签名（包括 sealed-failure receipt）要求匹配且当前 `Valid` 的 EmailBindingVC；`Missing`、`Expired`、`Revoked`、`Invalid`、`Unknown` 均 fail-closed，缺 resolver 时也是 `Unknown`；
+  - `activation`、`key-encryption-publish`、`did-binding` 等取得 VC 前完成入网/key 证明的签名可以使用 `Missing`，但不得被当作邮件签名或凭证有效性的替代。
+
+- **chain-owner 地址归属全局唯一性（当前实现缺口）**：目标要求同一 Address 的 active
+  EmailBinding/KeyEncryption 事实锚只归属一个 ServiceID/issuer，且 host 不再以 issuer allowlist
+  补足。当前 chain-owner 的 `create_anchor` 只检查域授权、服务 active 和 issuer binding，
+  尚未按 email 拒绝第二个 Service 的 active 事实锚；该唯一性约束及冲突/迁移规则需在
+  chain-owner 服务侧补齐（方案见本次审计交付的设计建议）。
 
 **AIMail 的安全重点（当前实现边界）：**
 
-- **实际使用的 G8 root 必须确认。** AIMail transport 的根解析顺序是显式值 > `AIMAIL_ATTESTATION_TRUST_ROOT` > 编译期 production 常量 > development fixture（`PRODUCTION_ATTESTATION_TRUST_ROOT` 为空时回退到公开开发根）。当前 AIMail main 源码中 production 常量为空，因此生产必须由 release 构建注入或每个 host 设置环境覆盖，并核对实际验证根；开发 fixture 是公开测试 key，绝不能作为生产信任根。
-- **当前 R2 没有独立可配置的 issuer allowlist。** 它检查 VC issuer == anchor issuer，并通过固定的 G8 root 验证 anchor proof；如果产品只接受特定 Gateway/issuer DID、特定 service_id 或特定 service kind，需在 host/产品层追加策略。
+- **实际使用的 G8 root 必须确认。** AIMail transport 的根解析顺序是显式值 > `AIMAIL_ATTESTATION_TRUST_ROOT` > 编译期 production 常量 > development fixture（`PRODUCTION_ATTESTATION_TRUST_ROOT` 为空时回退到公开开发根）。当前 AIMail main 源码中 production 常量为空；当前尚未到生产发布阶段，测试环境用测试根是可接受的过渡状态。正式生产前必须由 release 构建注入 production root（或每个 host 显式设置环境覆盖）并核对实际验证根；开发 fixture 是公开测试 key，绝不能作为生产信任根或用于生产宣传。
+- **不设宿主 issuer allowlist。** R2 检查 VC issuer == anchor issuer，并通过固定的 G8 root 验证 anchor proof；issuer/Gateway Service 的全局唯一归属由 chain-owner 侧保障（见 §3.3.2）。当前 chain-owner 实现尚未补齐该唯一性约束，这是待实现的链主侧缺口。
 - **did:web issuer 需要宿主 DID resolver**；当前 AIMail 版本没有，使用 did:key issuer。
 
 ### 3.4 三个循环
@@ -735,7 +745,7 @@ AIMail (did-sdk)                      Gateway (chain-sdk + did-sdk)             
 - **EmailBindingVC** 的 issuer 是 Gateway 的 controller/participant DID；issuer proof 由 chain-sdk 的 participant assertion signer 提供；`credentialStatus.anchorId` 指向刚创建的事实锚；
 - EmailBindingVC 没有顶层 `anchor_id`，不会触发第二个 IssuedVc 凭证锚；
 - AIMail 收到 VC 后做结构/绑定检查（subject DID、email、issuer、anchorId 等），通过 did-sdk `store_vc` 保存为 `<vc_hash>.json`；VC body 不发回 chain-owner；
-- AIMail 的 R2 需要 host `CredentialStatusResolver`。当前实现中，**只要存在匹配的 EmailBindingVC**，缺少 resolver 或 anchor 状态 Unknown 时是 fail-closed，不能把“有文件”当作“可签名”；同时当前 `Missing`（没有匹配 VC）仍被允许签名，是否收紧为强制 VC 由 host/产品策略决定；
+- AIMail 的 R2 需要 host `CredentialStatusResolver`。邮件内容/失败回执签名要求匹配且 `Valid` 的 EmailBindingVC；缺少 resolver、anchor 状态 Unknown、无匹配 VC（`Missing`）、过期/撤销/无效均不签名。入网/key 证明在取得 VC 前产生的非邮件签名不在此强制范围内；
 - 当前 AIMail 的 issuer 验证要求 did:key；如果 Gateway controller 是 did:web，AIMail 需要 host DID resolver 才能验证，当前版本没有。
 
 **为什么这条链可信：**
@@ -744,13 +754,13 @@ AIMail (did-sdk)                      Gateway (chain-sdk + did-sdk)             
 2. chain-owner 对记录签 G8 attestation，AIMail 用**生产确认过的**固定 G8 root 验证（见 §3.3 的当前实现注意事项）；
 3. VC proof 证明 issuer 签过这个 subject/status；VC 的 issuer 必须等于事实锚的 issuer；
 4. AIMail 检查 `credentialStatus.anchorId` 等于实际事实锚，status resolver 再检查撤销/有效期；
-5. 上述 VC/anchor 校验失败时 fail-closed；没有匹配 VC 的地址仍按 `Missing` 策略处理（除非 host/产品另行收紧）。
+5. 上述 VC/anchor 校验失败时 fail-closed；没有匹配 VC 的地址仍可完成入网/key 证明，但不能签邮件内容或失败回执。
 
 ### 4.3 场景三：邮件发送与接收方查 anchor
 
 邮件发送时：
 
-- 若地址已有匹配 EmailBindingVC，签名需通过 G8/状态检查；没有匹配 VC 的地址当前走 `Missing` 策略；AIMail 用 mail-signing key 签邮件（did-sdk）；
+- 邮件内容/失败回执签名要求匹配且 `Valid` 的 EmailBindingVC 并通过 G8/状态检查；没有匹配 VC 的地址不能签名邮件；AIMail 用 mail-signing key 签邮件（did-sdk）；
 - 邮件头中的 `vc=chain:<anchor_id>` 是**事实锚引用**，不是 VC 本体；
 - Gateway/接收方查对应 EmailBinding 锚（更好的做法是经 attested 读取并用 pin 根验证）；接受结论取决于 anchor 状态、issuer/domain/service 策略和邮件协议校验；
 - 接收方不需要（也不应该）从邮件头解析一个 VC 并把它当作权威凭证。VC 是持有者本地凭证；事实由 anchor 表达。
@@ -946,7 +956,7 @@ AIMail (did-sdk)                      Gateway (chain-sdk + did-sdk)             
 | 多副本共享 FileKeystore/state/DB | 文件锁/CAS 不是多副本一致性 | 单实例或注入支持 HA 的 host store；做迁移设计 |
 | 换 G8 signer 后不更新 pin | 所有 attestation fail closed | 协调 pin 更新；必要时多 root 过渡；演练/告警；轮换后重新 snapshot |
 | AIMail 的生产 G8 root 仍是公开 development fixture | 开发 key 可被用来伪造证明；生产验证形同虚设 | release 构建注入 production root 或每个 host 设置 `AIMAIL_ATTESTATION_TRUST_ROOT`，并在就绪检查中核对 |
-| 把 `Missing` 当作“已强制 VC” | 当前 R2 允许无匹配 VC 的地址签名；不等于有效凭证要求 | 若业务要求强制 EmailBindingVC，host/产品策略显式拒绝 `Missing` |
+| 把 `Missing` 当作“已强制 VC” | 无匹配 VC 不允许邮件签名；只有 `Valid` EmailBindingVC 才授权邮件内容/失败回执 | 检查 `email_binding_vc_state` 必须为 `Valid`；不要把入网/key 证明的 `Missing` 例外当作邮件签名许可 |
 | 只改 issuer key 或 service issuer binding，不更新 participant controller | scoped anchor 要求 signer controller 与 active issuer binding 一致 | 先完成 new-controller proof 与 participant 更新，再替换 issuer binding 和配置 |
 | 认为平台 authority 可随时撤销 | 当前 centralized service 没有公开 deactivate/inactive 路由 | 审批最小化、定期复审，并准备受控运维/代码升级流程 |
 | participant 停用后只等旧 VC 自动失效 | 注册表变更不等于锚撤销 | 撤销锚/缩短有效期/重签/宿主检查；演练撤销传播 |
@@ -965,7 +975,7 @@ AIMail (did-sdk)                      Gateway (chain-sdk + did-sdk)             
 6. **Credential 的形态是什么：Anchor（事实锚/IssuedVc 凭证锚）还是 VC？** 是否把它与 Proof、registry/binding state 或 VC 本体混淆？顶层 `anchor_id`、`credentialStatus` 和 issuer/principal 归属是否正确？
 7. **VC 由哪个 API 签发？** EmailBindingVC 是否误用了 `issue_sd_credential`？IssuedVc 锚是否重复/缺失？
 8. **确认策略是什么？** RequestHandler 做了哪些检查？生产是否移除 AutoConfirm？
-9. **状态检查在哪里？** resolver/service status/anchor lifecycle 由谁检查？Unknown/Revoked/Expired 如何处理？没有匹配 VC 时是否允许 `Missing` 签名，还是存在更强 host 策略？
+9. **状态检查在哪里？** resolver/service status/anchor lifecycle 由谁检查？Unknown/Revoked/Expired/Missing 如何处理？邮件签名是否严格只接受 `Valid` EmailBindingVC（入网/key 证明的例外不得被误用）？
 10. **撤销如何传播？** 参与者停用、service 撤销、平台 authority 失效、VC 撤销、anchor 撤销、AIMail R2 的路径是否闭合？
 11. **持久化和恢复如何做？** state/key/DB/VC 是否成组？是否接受单实例限制？
 12. **did:web 是否必要？** 宿主 resolver 是否实现、加固、受控？否则是否用 did:key？
