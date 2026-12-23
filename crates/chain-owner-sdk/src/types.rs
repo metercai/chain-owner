@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 pub use crate::authority::AuthorityDelegation;
+pub use chain_sdk::did_sdk::ServiceIdentityBinding;
 pub use chain_sdk::{
     AnchorRecord, AnchorType, BusinessType, ChainRole, ParticipantRecord, ServiceDidBinding,
     ServiceDidRole, ServiceIdentity, ServiceKind,

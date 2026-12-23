@@ -18,10 +18,11 @@ use chain_sdk::config::ChainSdkMode;
 use chain_sdk::did_sdk::host::{HostFingerprintProvider, MemoryHostSeedStore};
 use chain_sdk::did_sdk::{
     AuthorityDelegationAuthoritySigner, AuthorityDelegationClaims, AuthorityDelegationMode,
-    DidSdkError, issue_authority_delegation,
+    DidSdkError, ServiceIdentityBindingAuthoritySigner, ServiceIdentityBindingClaims,
+    issue_authority_delegation, issue_service_identity_binding,
 };
 use chain_sdk::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore};
-use chain_sdk::{HostRuntime, MockState, SelfIdentityBinding, ServiceDidRole, ServiceKind};
+use chain_sdk::{HostRuntime, MockState, ServiceDidRole, ServiceKind};
 
 fn temp_vc_path() -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
@@ -59,6 +60,24 @@ impl AuthorityDelegationAuthoritySigner for RootSigner {
     }
 
     async fn sign_authority_delegation_claims(
+        &self,
+        signing_input: &[u8],
+    ) -> Result<Vec<u8>, DidSdkError> {
+        self.vault
+            .sign(&self.key, signing_input)
+            .await
+            .map(|signature| signature.0)
+            .map_err(|error| DidSdkError::SigningFailed(error.to_string()))
+    }
+}
+
+#[async_trait]
+impl ServiceIdentityBindingAuthoritySigner for RootSigner {
+    fn authority(&self) -> &str {
+        &self.issuer
+    }
+
+    async fn sign_service_identity_binding_claims(
         &self,
         signing_input: &[u8],
     ) -> Result<Vec<u8>, DidSdkError> {
@@ -158,33 +177,28 @@ async fn mock_service_registry_admin_flow() {
         .unwrap();
     assert_eq!(service.service_id, "service:base");
 
-    let mut credential = SelfIdentityBinding {
-        version: 1,
-        binding_id: "binding-1".into(),
-        service_id: "service:base".into(),
-        subject_did: "did:web:identity.example.com:chain-owner".into(),
-        subject_kind: "issuer_did".into(),
-        roles: vec!["issuer".into()],
-        scope_kind: "system".into(),
-        scope_id: "service:base".into(),
-        authority_kind: "chain_account".into(),
-        authority: operator,
-        issued_at: 1,
-        valid_from: 0,
-        valid_until: None,
-        epoch: 1,
-        signature: String::new(),
-    };
-    let signature = vault
-        .sign_checked(
-            &chain,
-            credential.canonical_preimage().as_bytes(),
-            KeyNamespace::ChainAccount,
-            KeyAlgorithm::Sr25519,
-        )
-        .await
-        .unwrap();
-    credential.signature = hex::encode(signature.0);
+    let credential = issue_service_identity_binding(
+        &host_context,
+        &root_signer,
+        ServiceIdentityBindingClaims {
+            binding_id: "binding-1".into(),
+            service_id: "service:base".into(),
+            subject_did: "did:web:identity.example.com:chain-owner".into(),
+            binding_target: "issuer_did".into(),
+            roles: vec!["issuer".into()],
+            scope_kind: "system".into(),
+            scope_id: "service:base".into(),
+            authority_kind: "chain_account".into(),
+            authority: operator,
+            issued_at: 1,
+            valid_from: 1,
+            valid_until: None,
+            epoch: 1,
+            issuer_host: host_context.host_ref(),
+        },
+    )
+    .await
+    .unwrap();
 
     sdk.register_service_did(
         "service:base",

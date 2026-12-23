@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use chain_sdk::did_sdk::{AuthorityDelegation, AuthorityDelegationMode};
+use chain_sdk::did_sdk::{AuthorityDelegation, AuthorityDelegationMode, ServiceIdentityBinding};
 use chain_sdk::keyvault_core::KeyVault;
 use chain_sdk::{
     AnchorType, AssertionPurpose, BusinessType, ChainRole, ChainSdk, ChainSdkError,
     Ed25519Signature, MockChainSdk, MockState, MockStateHandle, ParticipantRecord,
-    SelfIdentityBinding, ServiceDidBinding, ServiceDidRole, ServiceDidState, ServiceIdentity,
-    ServiceIdentityState, ServiceKind,
+    ServiceDidBinding, ServiceDidRole, ServiceDidState, ServiceIdentity, ServiceIdentityState,
+    ServiceKind,
 };
 
 use crate::config::{ChainOwnerConfig, IssuerPolicy};
@@ -632,16 +632,25 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
         service_id: &str,
         did: &str,
         role: ServiceDidRole,
-        credential: &SelfIdentityBinding,
+        credential: &ServiceIdentityBinding,
     ) -> Result<(), ChainOwnerError> {
-        credential.verify_signature().map_err(|error| {
+        credential.verify_proofs().map_err(|error| {
             ChainOwnerError::InvalidArgument(format!("service credential: {error}"))
         })?;
-        if !credential.is_valid_at(now_unix()) {
+        if !credential.is_active_at(now_unix()) {
             return Err(ChainOwnerError::InvalidArgument(
                 "service credential expired".into(),
             ));
         }
+        let expected_target = match role {
+            ServiceDidRole::Service => "service_did",
+            ServiceDidRole::Issuer => "issuer_did",
+        };
+        let required_role = match role {
+            ServiceDidRole::Service => "service",
+            ServiceDidRole::Issuer => "issuer",
+        };
+        let claims = &credential.claims;
         let mut registry = self
             .service_registry
             .lock()
@@ -654,23 +663,23 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
                 "service not active".into(),
             ));
         }
-        let required_role = match role {
-            ServiceDidRole::Service => "service",
-            ServiceDidRole::Issuer => "issuer",
-        };
-        if credential.binding_id.trim().is_empty()
-            || credential.roles.iter().all(|value| value != required_role)
+        if claims.binding_id.trim().is_empty()
+            || claims.service_id != service_id
+            || claims.subject_did != did
+            || claims.binding_target != expected_target
+            || claims.authority_kind != "chain_account"
+            || claims.scope_kind != identity.service_kind.scope_kind()
+            || claims.scope_id != service_id
+            || claims.roles.iter().all(|value| value != required_role)
         {
             return Err(ChainOwnerError::InvalidArgument(
-                "service binding credential roles do not include the requested role".into(),
+                "service binding credential does not match service/did/role/scope".into(),
             ));
         }
-        if registry.used_binding_ids.contains(&credential.binding_id) {
+        if registry.used_binding_ids.contains(&claims.binding_id) {
             return Err(ChainOwnerError::BindingIdReplay);
         }
-        registry
-            .used_binding_ids
-            .insert(credential.binding_id.clone());
+        registry.used_binding_ids.insert(claims.binding_id.clone());
         let identity = registry.identities.get_mut(service_id).ok_or_else(|| {
             ChainOwnerError::InvalidArgument(format!("service {service_id} not found"))
         })?;
@@ -679,10 +688,10 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
             did: did.to_string(),
             role,
             state: ServiceDidState::Active,
-            authority: credential.authority.clone(),
-            epoch: credential.epoch,
-            valid_from: credential.valid_from,
-            valid_until: credential.valid_until,
+            authority: claims.authority.clone(),
+            epoch: claims.epoch,
+            valid_from: claims.valid_from,
+            valid_until: claims.valid_until,
         };
         match role {
             ServiceDidRole::Issuer => {

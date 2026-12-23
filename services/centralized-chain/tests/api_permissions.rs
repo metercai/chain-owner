@@ -37,6 +37,11 @@ use chain_sdk::did_sdk::{
     AuthorityDelegationAuthoritySigner, AuthorityDelegationClaims, AuthorityDelegationMode,
     DidSdkError, issue_authority_delegation,
 };
+use chain_sdk::did_sdk::{
+    ProviderAuthorityProof, SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME,
+    SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE, SERVICE_IDENTITY_BINDING_PROFILE,
+    ServiceIdentityBinding, ServiceIdentityBindingClaims,
+};
 use chain_sdk::keyvault_core::crypto::{
     decode_did_key_pubkey, ed25519::sign_with_seed, ed25519::verify, ed25519_dalek::SigningKey,
     encode_did_key,
@@ -44,7 +49,7 @@ use chain_sdk::keyvault_core::crypto::{
 use chain_sdk::keyvault_core::{
     KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
 };
-use chain_sdk::{AttestedAnchor, BusinessType, ChainRole, SelfIdentityBinding};
+use chain_sdk::{AttestedAnchor, BusinessType, ChainRole};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -2153,38 +2158,17 @@ fn service_credential_with(
         .strip_prefix("chain-account/")
         .unwrap()
         .to_string();
-    let mut binding = SelfIdentityBinding {
-        version: 1,
-        binding_id: binding_id.to_string(),
-        service_id: service_id.to_string(),
-        subject_did: did.to_string(),
-        subject_kind: subject_kind.to_string(),
+    service_binding_credential(
+        fixture,
+        &fixture.issuer,
+        &authority,
+        service_id,
+        did,
+        subject_kind,
         roles,
-        scope_kind: "system".into(),
-        scope_id: service_id.to_string(),
-        authority_kind: "chain_account".into(),
-        authority,
-        issued_at: 1,
-        valid_from: 0,
-        valid_until: None,
+        binding_id,
         epoch,
-        signature: String::new(),
-    };
-    let preimage = binding.canonical_preimage();
-    let signature = futures_executor::block_on(async {
-        fixture
-            .vault
-            .sign_checked(
-                &fixture.issuer,
-                preimage.as_bytes(),
-                KeyNamespace::ChainAccount,
-                KeyAlgorithm::Sr25519,
-            )
-            .await
-            .unwrap()
-    });
-    binding.signature = hex::encode(signature.0);
-    serde_json::to_value(binding).unwrap()
+    )
 }
 
 fn root_service_credential(
@@ -2201,37 +2185,91 @@ fn root_service_credential(
         .strip_prefix("chain-account/")
         .unwrap()
         .to_string();
-    let mut binding = SelfIdentityBinding {
-        version: 1,
-        binding_id: format!("fixture-{role}-{epoch}"),
+    service_binding_credential(
+        fixture,
+        &fixture.owner,
+        &authority,
+        service_id,
+        did,
+        subject_kind,
+        vec![role.to_string()],
+        &format!("fixture-{role}-{epoch}"),
+        epoch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn service_binding_credential(
+    fixture: &Fixture,
+    authority_key: &KeyId,
+    authority: &str,
+    service_id: &str,
+    did: &str,
+    binding_target: &str,
+    mut roles: Vec<String>,
+    binding_id: &str,
+    epoch: u64,
+) -> Value {
+    roles.sort();
+    roles.dedup();
+    let now = now_unix();
+    let issuer_host_seed = [0x61; 32];
+    let issuer_host_hkb = test_host_key_binding(
+        &issuer_host_seed,
+        [0x62; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let claims = ServiceIdentityBindingClaims {
+        binding_id: binding_id.to_string(),
         service_id: service_id.to_string(),
         subject_did: did.to_string(),
-        subject_kind: subject_kind.to_string(),
-        roles: vec![role.to_string()],
+        binding_target: binding_target.to_string(),
+        roles,
         scope_kind: "system".into(),
         scope_id: service_id.to_string(),
         authority_kind: "chain_account".into(),
-        authority,
+        authority: authority.to_string(),
         issued_at: 1,
-        valid_from: 0,
+        valid_from: 1,
         valid_until: None,
         epoch,
-        signature: String::new(),
+        issuer_host: HostRef::from_binding(&issuer_host_hkb),
     };
-    let preimage = binding.canonical_preimage();
-    let signature = futures_executor::block_on(async {
+    let claims_input = claims.signing_input().unwrap();
+    let authority_signature = futures_executor::block_on(async {
         fixture
             .vault
             .sign_checked(
-                &fixture.owner,
-                preimage.as_bytes(),
+                authority_key,
+                &claims_input,
                 KeyNamespace::ChainAccount,
                 KeyAlgorithm::Sr25519,
             )
             .await
             .unwrap()
     });
-    binding.signature = hex::encode(signature.0);
+    let issuer_host_proof = test_host_execution_proof(
+        &issuer_host_hkb,
+        &issuer_host_seed,
+        SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE,
+        &claims_input,
+        0x63,
+    );
+    let binding = ServiceIdentityBinding {
+        profile: SERVICE_IDENTITY_BINDING_PROFILE.into(),
+        claims,
+        authority_proof: ProviderAuthorityProof {
+            scheme: SERVICE_IDENTITY_BINDING_AUTHORITY_SCHEME.into(),
+            data: json!({
+                "signer": authority,
+                "signature": hex::encode(authority_signature.0),
+            }),
+        },
+        issuer_host_proof,
+    };
     serde_json::to_value(binding).unwrap()
 }
 

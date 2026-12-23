@@ -1,10 +1,8 @@
 //! HTTP wire DTOs shared by the client and the centralized service.
 
-use chain_sdk::did_sdk::AuthorityDelegation;
 use chain_sdk::did_sdk::host::{HostBindingClaims, HostExecutionProof};
-use chain_sdk::{
-    AnchorType, BusinessType, ChainRole, SelfIdentityBinding, ServiceDidRole, ServiceKind,
-};
+use chain_sdk::did_sdk::{AuthorityDelegation, ServiceIdentityBinding};
+use chain_sdk::{AnchorType, BusinessType, ChainRole, ServiceDidRole, ServiceKind};
 use serde::{Deserialize, Serialize};
 
 /// `POST /participants` body.
@@ -137,8 +135,8 @@ pub struct RegisterServiceDidBody {
     pub did: String,
     /// Binding role.
     pub role: ServiceDidRole,
-    /// Unified `SelfIdentityBinding-v1` credential.
-    pub credential: SelfIdentityBinding,
+    /// Host-grounded `ServiceIdentityBinding` v1 credential.
+    pub credential: ServiceIdentityBinding,
 }
 
 /// `POST /service-host-bindings/offer` body.

@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chain_sdk::did_sdk::AuthorityDelegation;
 use chain_sdk::did_sdk::host::{HostBindingClaims, HostExecutionProof, PrincipalHostBinding};
+use chain_sdk::did_sdk::{AuthorityDelegation, ServiceIdentityBinding};
 use chain_sdk::{
     AnchorType, AssertionPurpose, BusinessType, ChainRole, ChainSdk, Ed25519Signature,
 };
@@ -41,7 +41,7 @@ pub trait ServiceRegistryAdmin: Send + Sync {
         service_id: &str,
         did: &str,
         role: chain_sdk::ServiceDidRole,
-        credential: &chain_sdk::SelfIdentityBinding,
+        credential: &ServiceIdentityBinding,
     ) -> Result<(), ChainOwnerError>;
 
     /// Revoke one service/issuer DID binding.

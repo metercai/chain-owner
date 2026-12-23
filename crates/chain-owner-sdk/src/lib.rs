@@ -52,8 +52,8 @@ pub use types::{
     AnchorRecord, AnchorType, AuthorityDelegation, BusinessType, ChainRole, DelegatedAnchorRequest,
     ForceUpdateControllerDidRequest, GovernanceProof, HostBindingStatus, OwnerIdentity,
     ParticipantRecord, ProofPurpose, RegisterParticipantRequest, RegistrationChallenge,
-    RegistrationFields, ServiceAuthorityRecord, ServiceHostBindingStatus, ServiceRegistryRecord,
-    UpdateOperatorRequest,
+    RegistrationFields, ServiceAuthorityRecord, ServiceHostBindingStatus, ServiceIdentityBinding,
+    ServiceRegistryRecord, UpdateOperatorRequest,
 };
 
 // Re-export the exact dependency surface so downstream crates can use a single

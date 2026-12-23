@@ -3782,10 +3782,10 @@ async fn register_service_did(
     let request: RegisterServiceDidBody = parse_body(&body)?;
     let credential = request.credential.clone();
     credential
-        .verify_signature()
+        .verify_proofs()
         .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
     let now = now_unix();
-    if !credential.is_valid_at(now) {
+    if !credential.is_active_at(now) {
         return Err(ApiError::unprocessable(
             "INVALID_SERVICE_BINDING",
             "credential is expired or not yet valid",
@@ -3809,12 +3809,12 @@ async fn register_service_did(
         ));
     }
     let root = is_root_actor(&state, &actor);
-    let now = now_unix();
+    let claims = &credential.claims;
     let credential_authority_allowed = if root {
-        credential.authority == actor.operator()
+        claims.authority == actor.operator()
             || snapshot
                 .service_authorities
-                .get(&credential.authority)
+                .get(&claims.authority)
                 .is_some_and(|authority| {
                     platform_authority_record_allowed(
                         &snapshot,
@@ -3825,7 +3825,7 @@ async fn register_service_did(
                     )
                 })
     } else {
-        credential.authority == actor.operator()
+        claims.authority == actor.operator()
             && platform_authority_allowed(&snapshot, &actor, identity.service_kind, &service_id)
     };
     if !credential_authority_allowed {
@@ -3833,7 +3833,7 @@ async fn register_service_did(
             "credential authority is not root or an approved platform authority for this service",
         ));
     }
-    let expected_subject_kind = match request.role {
+    let expected_binding_target = match request.role {
         ServiceDidRole::Service => "service_did",
         ServiceDidRole::Issuer => "issuer_did",
     };
@@ -3841,23 +3841,29 @@ async fn register_service_did(
         ServiceDidRole::Service => "service",
         ServiceDidRole::Issuer => "issuer",
     };
-    if credential.binding_id.trim().is_empty() {
+    if claims.binding_id.trim().is_empty() {
         return Err(ApiError::unprocessable(
             "INVALID_SERVICE_BINDING",
             "credential binding_id must not be empty",
         ));
     }
-    if !credential.roles.iter().any(|role| role == required_role) {
+    if claims.authority_kind != "chain_account" {
+        return Err(ApiError::unprocessable(
+            "INVALID_SERVICE_BINDING",
+            "credential authority_kind must be chain_account",
+        ));
+    }
+    if !claims.roles.iter().any(|role| role == required_role) {
         return Err(ApiError::unprocessable(
             "INVALID_SERVICE_BINDING",
             format!("credential roles must include {required_role}"),
         ));
     }
-    if credential.service_id != service_id
-        || credential.subject_did != request.did
-        || credential.subject_kind != expected_subject_kind
-        || credential.scope_kind != service_scope_kind(identity.service_kind)
-        || credential.scope_id != service_id
+    if claims.service_id != service_id
+        || claims.subject_did != request.did
+        || claims.binding_target != expected_binding_target
+        || claims.scope_kind != service_scope_kind(identity.service_kind)
+        || claims.scope_id != service_id
     {
         return Err(ApiError::unprocessable(
             "INVALID_SERVICE_BINDING",
@@ -3868,10 +3874,10 @@ async fn register_service_did(
     let event_service_id = service_id.clone();
     let event_did = did.clone();
     let role = request.role;
-    let authority = credential.authority.clone();
-    let epoch = credential.epoch;
-    let valid_from = credential.valid_from;
-    let valid_until = credential.valid_until;
+    let authority = claims.authority.clone();
+    let epoch = claims.epoch;
+    let valid_from = claims.valid_from;
+    let valid_until = claims.valid_until;
     let binding = ServiceDidBinding {
         service_id: service_id.clone(),
         did: did.clone(),
@@ -3882,7 +3888,7 @@ async fn register_service_did(
         valid_from,
         valid_until,
     };
-    let binding_id = credential.binding_id.clone();
+    let binding_id = claims.binding_id.clone();
     commit_with_binding_id(
         &state,
         &actor,

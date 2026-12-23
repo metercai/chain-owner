@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use chain_sdk::did_sdk::AuthorityDelegation;
 use chain_sdk::did_sdk::host::{HostBindingClaims, HostExecutionProof, PrincipalHostBinding};
+use chain_sdk::did_sdk::{AuthorityDelegation, ServiceIdentityBinding};
 use chain_sdk::keyvault_core::KeyVault;
 use chain_sdk::{
     AnchorType, AssertionPurpose, BusinessType, ChainRole, ChainSdk, ChainSdkError,
@@ -452,7 +452,7 @@ impl ServiceRegistryAdmin for CentralizedChainOwnerSdk {
         service_id: &str,
         did: &str,
         role: ServiceDidRole,
-        credential: &chain_sdk::SelfIdentityBinding,
+        credential: &ServiceIdentityBinding,
     ) -> Result<(), ChainOwnerError> {
         let body = RegisterServiceDidBody {
             did: did.to_string(),

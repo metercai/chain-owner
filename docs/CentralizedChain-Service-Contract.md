@@ -477,8 +477,9 @@ the governance proofs above; replay returns 422 `PROOF_REPLAY`.
 | POST | `/services/{service_id}/revoke` | root | `{}` | 200 |
 | GET | `/services/{service_id}/history` | Public | — | `Vec<ServiceDidBinding>` (empty if no history) |
 
-`credential` is the JSON form of the chain-sdk `SelfIdentityBinding`; the service
-verifies its signature and validity window. Service-registry semantics are in §9.
+`credential` is the JSON form of the did-sdk `ServiceIdentityBinding` v1 Provider
+credential; the service verifies its authority/Host proof signatures and validity
+window. Service-registry semantics are in §9.
 
 ### 4.7 Administration and Observability
 
@@ -846,8 +847,8 @@ strings.
 ## 9. Service Registry Governance
 
 The service is the authoritative registry for service identities. The registry uses
-the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind`,
-`ServiceDidRole` and `SelfIdentityBinding`.
+the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind` and
+`ServiceDidRole`, and did-sdk's `ServiceIdentityBinding` v1 for DID registration.
 
 - `POST /service-authorities` approves a platform authority keyed by operator SS58.
   The operator must already resolve to an active participant with a matching
@@ -868,13 +869,15 @@ the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind`,
 - A service is registered with `service_id` and `service_kind`; registering an existing
   id is 409. Revoking a service marks the service and all its bindings revoked; there
   is no delete or restore-service operation.
-- Service DID registration verifies the `SelfIdentityBinding` signature and validity
-  window, requires the service to be active, and requires the credential authority to
-  be the acting operator (or, for root, the acting operator or an approved authority
-  for that service). The credential's `service_id`, `subject_did`, `subject_kind`,
-  `scope_kind` and `scope_id` must match the path/body service, DID, role and service
-  kind. The credential `roles` must include `issuer` for an issuer binding and
-  `service` for a service binding; a missing role is 422 `INVALID_SERVICE_BINDING`.
+- Service DID registration verifies the `ServiceIdentityBinding` v1 authority and
+  issuer Host proofs and validity window, requires the service to be active, and
+  requires the credential authority to be the acting operator (or, for root, the acting
+  operator or an approved authority for that service). The credential's `service_id`,
+  `subject_did`, `binding_target`, `scope_kind` and `scope_id` must match the
+  path/body service, DID, role and service kind; `authority_kind` must be
+  `chain_account`. The credential `roles` must include `issuer` for an issuer binding
+  and `service` for a service binding; a missing role is 422
+  `INVALID_SERVICE_BINDING`.
   `binding_id` must be non-empty and globally single-use; reuse is 409
   `BINDING_ID_REPLAY`. The credential `epoch` is currently advisory and is not used to
   reject an otherwise valid registration. `ServiceDidRole::Issuer` replaces the current

@@ -49,11 +49,12 @@ crate or of the centralized service's architecture. Types are consumed through
 `chain_sdk::did_sdk` / `chain_sdk::keyvault_core` and re-exported by this crate.
 The only governance backends are Mock and Centralized; there is no Chain backend.
 
-chain-owner-sdk v0.5.1 pins chain-sdk v0.5.1 / did-sdk v0.6.0. The chain-owner anchor
-types (`AnchorRecord`, `AnchorType`, `BusinessType`), governance proof formats and
-`SelfIdentityBinding` formats are unchanged by the 0.5.x dependency updates. did-sdk
-v0.6.0 models ServiceDID / IssuerDID self identities with a stable ServiceID; this
-crate does not manage local self-identity state.
+chain-owner-sdk v0.5.1 pins chain-sdk v0.5.1 / did-sdk v0.6.0 (development pin). The
+chain-owner anchor types (`AnchorRecord`, `AnchorType`, `BusinessType`) and governance
+proof formats are unchanged by the 0.5.x dependency updates. ServiceDID / IssuerDID
+registration now uses did-sdk `ServiceIdentityBinding` v1; did-sdk v0.6.0 models
+ServiceDID / IssuerDID self identities with a stable ServiceID; this crate does not
+manage local self-identity state.
 
 The SDK defines governance operations and rules. The host service defines transport,
 HTTP request authentication, persistence, audit, events, snapshots, permissions and
@@ -125,7 +126,7 @@ pub trait ServiceRegistryAdmin: Send + Sync {
         service_id: &str,
         did: &str,
         role: chain_sdk::ServiceDidRole,
-        credential: &chain_sdk::SelfIdentityBinding,
+        credential: &chain_sdk::did_sdk::ServiceIdentityBinding,
     ) -> Result<(), ChainOwnerError>;
 
     async fn revoke_service_did(&self, service_id: &str, did: &str)
@@ -613,23 +614,27 @@ The `platform_record` mode has no embedded expiry; the record active state is th
 revocation mechanism and there is no public deactivate route. The Mock backend maintains
 an in-memory registry; approval verifies the credential proofs, root issuer and
 `platform_record` mode but does not enforce participant/HostBinding state. Its
-`register_service_did` still verifies the supplied
-`SelfIdentityBinding` signature and time validity, requires the requested role in the
-credential roles, and consumes `binding_id` process-locally. The centralized service
+`register_service_did` verifies the supplied `ServiceIdentityBinding` v1 proof
+signatures and time validity, requires the requested role/binding target and matching
+service/scope fields, and consumes `binding_id` process-locally. The centralized service
 consumes `binding_id` durably and globally across all services and restarts.
 
-A `SelfIdentityBinding` is the chain-sdk credential format. Its canonical signature,
-validity window, service/role/scope fields and authority are checked by the host
-service (and by the Mock's DID registration). The credential `roles` must contain the
-requested role (`issuer` or `service`); `binding_id` is single-use. `ServiceDidRole::Issuer`
-replaces the current issuer binding; `ServiceDidRole::Service` adds a service binding.
-A service identity is returned as the chain-sdk `ServiceIdentity`; `ServiceRegistryRecord` is the
-summary returned by registration. History and revocation are host-service concerns.
+A `ServiceIdentityBinding` v1 is a did-sdk Provider credential whose claims carry
+`binding_id`, `service_id`, `subject_did`, `binding_target`, `roles`, `scope_kind`,
+`scope_id`, `authority_kind`, `authority`, validity, `epoch` and `issuer_host`; proofs
+cover the chain-account authority and issuer Host execution. The credential `roles` must
+contain the requested role (`issuer` or `service`); `binding_id` is single-use.
+`ServiceDidRole::Issuer` replaces the current issuer binding; `ServiceDidRole::Service`
+adds a service binding. A service identity is returned as the chain-sdk
+`ServiceIdentity`; `ServiceRegistryRecord` is the summary returned by registration.
+History and revocation are host-service concerns. The current chain-owner verifier
+checks authority role and credential format; Service active PrincipalHostBinding and
+authority Host currentness remain separate authority-policy follow-ups for the SIB
+profile.
 
 Here `service_id` is the stable Service identifier; ServiceDID/IssuerDID values are key
 expressions bound to it, while service-registry records are authority state and
-`SelfIdentityBinding` is a non-W3C Credential. G8 attestations over those records are
-Proofs, not credentials stored by this SDK.
+`ServiceIdentityBinding` is a non-W3C Provider Credential.
 
 **Mock service registry is test-only.** It is process-local, is not persisted with
 the wrapped `chain-sdk` Mock state, and does not implement the centralized service's
