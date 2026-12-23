@@ -19,19 +19,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Resolve pinned chain-sdk tag
+      - name: Resolve pinned chain-sdk commit
         id: chain_sdk
         run: |
           set -euo pipefail
-          tag="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["dependencies"]["chain-sdk"]["tag"])')"
-          test -n "$tag"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          commit="$(python3 -c 'import tomllib; lock=tomllib.load(open("Cargo.lock", "rb")); print(next(p["source"].rsplit("#", 1)[1] for p in lock["package"] if p["name"] == "chain-sdk"))')"
+          test -n "$commit"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
       - name: Check out shared chain-sdk fixtures
         uses: actions/checkout@v4
         with:
           repository: metercai/chain-sdk
-          ref: ${{ steps.chain_sdk.outputs.tag }}
+          ref: ${{ steps.chain_sdk.outputs.commit }}
           path: .ci/chain-sdk
           persist-credentials: false
 
