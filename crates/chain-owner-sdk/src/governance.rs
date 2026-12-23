@@ -251,6 +251,10 @@ pub fn build_delegated_anchor_record(
         subject: None,
         public_payload: None,
         service_id: None,
+        profile: None,
+        issuer_host: None,
+        issuer_host_proof: None,
+        subject_host: None,
     }
 }
 

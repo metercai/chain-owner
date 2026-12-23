@@ -187,6 +187,10 @@ async fn full_centralized_governance_and_anchor_flow() {
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
+                profile: None,
+                issuer_host: None,
+                issuer_host_proof: None,
+                subject_host: None,
             },
         )
         .await
@@ -231,6 +235,10 @@ async fn full_centralized_governance_and_anchor_flow() {
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
+                profile: None,
+                issuer_host: None,
+                issuer_host_proof: None,
+                subject_host: None,
             },
         )
         .await
@@ -261,6 +269,10 @@ async fn full_centralized_governance_and_anchor_flow() {
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
+                profile: None,
+                issuer_host: None,
+                issuer_host_proof: None,
+                subject_host: None,
             },
         )
         .await
@@ -567,6 +579,10 @@ async fn full_centralized_governance_and_anchor_flow() {
                 public_payload: None,
                 service_id: None,
                 idempotency_key: None,
+                profile: None,
+                issuer_host: None,
+                issuer_host_proof: None,
+                subject_host: None,
             },
         )
         .await

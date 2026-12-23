@@ -3744,6 +3744,10 @@ async fn retired_anchor_types_reject_new_issuance_and_remain_readable() {
             subject: None,
             public_payload: None,
             service_id: None,
+            profile: None,
+            issuer_host: None,
+            issuer_host_proof: None,
+            subject_host: None,
         },
     );
 

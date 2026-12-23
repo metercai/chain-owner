@@ -309,6 +309,7 @@ fn validate_idempotency_key(key: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn anchor_create_fingerprint(
     effective_issuer_did: &str,
     anchor_type: &AnchorType,
@@ -317,6 +318,10 @@ fn anchor_create_fingerprint(
     subject: Option<&AnchorSubject>,
     public_payload: Option<&Value>,
     service_id: Option<&str>,
+    profile: Option<&str>,
+    issuer_host: Option<&HostRef>,
+    issuer_host_proof: Option<&HostExecutionProof>,
+    subject_host: Option<&str>,
 ) -> Result<String, ApiError> {
     let fields = json!({
         "issuer_did": effective_issuer_did,
@@ -326,6 +331,10 @@ fn anchor_create_fingerprint(
         "subject": subject,
         "public_payload": public_payload,
         "service_id": service_id,
+        "profile": profile,
+        "issuer_host": issuer_host,
+        "issuer_host_proof": issuer_host_proof,
+        "subject_host": subject_host,
     });
     let canonical = chain_sdk::canonical_json(&fields)
         .map_err(|error| ApiError::internal(format!("canonical create request: {error}")))?;
@@ -1311,6 +1320,14 @@ struct CreateAnchorBody {
     service_id: Option<String>,
     #[serde(default)]
     idempotency_key: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    issuer_host: Option<HostRef>,
+    #[serde(default)]
+    issuer_host_proof: Option<HostExecutionProof>,
+    #[serde(default)]
+    subject_host: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1616,6 +1633,10 @@ async fn create_anchor(
     let service_id = request.service_id.clone();
     let event_service_id = service_id.clone();
     let idempotency_key = request.idempotency_key.clone();
+    let profile = request.profile.clone();
+    let issuer_host = request.issuer_host.clone();
+    let issuer_host_proof = request.issuer_host_proof.clone();
+    let subject_host = request.subject_host.clone();
     let fingerprint = anchor_create_fingerprint(
         &actor_did,
         &anchor_type,
@@ -1624,6 +1645,10 @@ async fn create_anchor(
         subject.as_ref(),
         public_payload.as_ref(),
         service_id.as_deref(),
+        profile.as_deref(),
+        issuer_host.as_ref(),
+        issuer_host_proof.as_ref(),
+        subject_host.as_deref(),
     )?;
     let audit_params = json!({
         "anchor_type": &anchor_type,
@@ -1633,7 +1658,11 @@ async fn create_anchor(
         "public_payload": &public_payload,
         "service_id": &service_id,
         "issuer_did": &actor_did,
-        "idempotency_key": &idempotency_key
+        "idempotency_key": &idempotency_key,
+        "profile": &profile,
+        "issuer_host": &issuer_host,
+        "issuer_host_proof": &issuer_host_proof,
+        "subject_host": &subject_host
     });
     let (anchor_id, created) = commit_outcome(
         &state,
@@ -1732,6 +1761,10 @@ async fn create_anchor(
                 subject: subject.clone(),
                 public_payload: public_payload.clone(),
                 service_id: service_id.clone(),
+                profile,
+                issuer_host,
+                issuer_host_proof,
+                subject_host,
             };
             state.anchors.insert(anchor_id.clone(), record);
             if let Some(key) = idempotency_key {
@@ -1996,6 +2029,10 @@ async fn register_host_identity_anchor(
                 subject: Some(AnchorSubject::Host(host_id_for_commit.clone())),
                 public_payload: Some(public_payload.clone()),
                 service_id: None,
+                profile: None,
+                issuer_host: None,
+                issuer_host_proof: None,
+                subject_host: None,
             };
             live_state.anchors.insert(anchor_id.clone(), record);
             Ok(anchor_id)
