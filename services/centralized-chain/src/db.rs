@@ -408,7 +408,8 @@ fn migrate(conn: &Connection) -> Result<(), ApiError> {
          CREATE TABLE IF NOT EXISTS consumed_service_binding_ids (
             binding_id TEXT PRIMARY KEY,
             consumed_at INTEGER NOT NULL
-         );",
+         );
+         ",
     )
     .map_err(|error| ApiError::config(format!("migrate: {error}")))
 }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use chain_sdk::did_sdk::host::{HostBindingClaims, HostExecutionProof, PrincipalHostBinding};
 use chain_sdk::keyvault_core::KeyVault;
 use chain_sdk::{
     AnchorType, AssertionPurpose, BusinessType, ChainRole, ChainSdk, ChainSdkError,
@@ -22,14 +23,15 @@ use crate::keys::OwnerKeys;
 use crate::proof::{DEFAULT_MAX_CLOCK_SKEW_SECS, encode_signature_hex};
 use crate::sdk::{ChainOwnerSdk, ServiceRegistryAdmin};
 use crate::types::{
-    OwnerIdentity, RegistrationChallenge, RegistrationFields, ServiceAuthorityRecord,
-    ServiceRegistryRecord,
+    HostBindingStatus, OwnerIdentity, RegistrationChallenge, RegistrationFields,
+    ServiceAuthorityRecord, ServiceRegistryRecord,
 };
 use crate::wire::{
     AnchorIdResponse, DeactivateParticipantBody, DelegatedAnchorBody, ForceUpdateControllerDidBody,
-    NextParticipantIdResponse, ParticipantIdResponse, RegisterAnchorTypeBody,
+    HostBindingIssueBody, HostBindingOfferResponse, NextParticipantIdResponse,
+    ParticipantHostBindingOfferBody, ParticipantIdResponse, RegisterAnchorTypeBody,
     RegisterParticipantBody, RegisterServiceAuthorityBody, RegisterServiceBody,
-    RegisterServiceDidBody, ServiceErrorBody, UpdateOperatorBody,
+    RegisterServiceDidBody, ServiceErrorBody, ServiceHostBindingOfferBody, UpdateOperatorBody,
 };
 
 /// Centralized HTTP chain-owner SDK.
@@ -492,6 +494,148 @@ impl ServiceRegistryAdmin for CentralizedChainOwnerSdk {
         if !response.status().is_success() {
             return Err(map_error(response, None).await);
         }
+        parse_json(response).await
+    }
+
+    async fn offer_service_host_binding(
+        &self,
+        service_id: &str,
+        host_id: &str,
+        initial_host_key_binding_hash: &str,
+        initial_hkb_generation: u64,
+    ) -> Result<HostBindingClaims, ChainOwnerError> {
+        let body = ServiceHostBindingOfferBody {
+            service_id: service_id.to_string(),
+            host_id: host_id.to_string(),
+            initial_host_key_binding_hash: initial_host_key_binding_hash.to_string(),
+            initial_hkb_generation,
+        };
+        let response = self
+            .signed_post(
+                "offer_service_host_binding",
+                "/service-host-bindings/offer",
+                &body,
+            )
+            .await?;
+        let parsed: HostBindingOfferResponse = parse_json(response).await?;
+        Ok(parsed.claims)
+    }
+
+    async fn issue_service_host_binding(
+        &self,
+        claims: &HostBindingClaims,
+        host_acceptance: &HostExecutionProof,
+    ) -> Result<PrincipalHostBinding, ChainOwnerError> {
+        let body = HostBindingIssueBody {
+            claims: claims.clone(),
+            host_acceptance: host_acceptance.clone(),
+        };
+        let response = self
+            .signed_post(
+                "issue_service_host_binding",
+                "/service-host-bindings",
+                &body,
+            )
+            .await?;
+        parse_json(response).await
+    }
+
+    async fn service_host_binding_status(
+        &self,
+        binding_hash: &str,
+    ) -> Result<HostBindingStatus, ChainOwnerError> {
+        let path = self.path(&["service-host-bindings", binding_hash, "status"])?;
+        let url = self.url(&path)?;
+        let response = self.http.get(url).send().await.map_err(|error| {
+            ChainOwnerError::ChainSdk(ChainSdkError::NetworkError(error.to_string()))
+        })?;
+        if !response.status().is_success() {
+            return Err(map_error(response, None).await);
+        }
+        parse_json(response).await
+    }
+
+    async fn revoke_service_host_binding(
+        &self,
+        binding_hash: &str,
+    ) -> Result<HostBindingStatus, ChainOwnerError> {
+        let path = self.path(&["service-host-bindings", binding_hash, "revoke"])?;
+        let response = self
+            .signed_post("revoke_service_host_binding", &path, &serde_json::json!({}))
+            .await?;
+        parse_json(response).await
+    }
+
+    async fn offer_participant_host_binding(
+        &self,
+        participant_id: u32,
+        host_id: &str,
+        initial_host_key_binding_hash: &str,
+        initial_hkb_generation: u64,
+    ) -> Result<HostBindingClaims, ChainOwnerError> {
+        let body = ParticipantHostBindingOfferBody {
+            participant_id,
+            host_id: host_id.to_string(),
+            initial_host_key_binding_hash: initial_host_key_binding_hash.to_string(),
+            initial_hkb_generation,
+        };
+        let response = self
+            .signed_post(
+                "offer_participant_host_binding",
+                "/participant-host-bindings/offer",
+                &body,
+            )
+            .await?;
+        let parsed: HostBindingOfferResponse = parse_json(response).await?;
+        Ok(parsed.claims)
+    }
+
+    async fn issue_participant_host_binding(
+        &self,
+        claims: &HostBindingClaims,
+        host_acceptance: &HostExecutionProof,
+    ) -> Result<PrincipalHostBinding, ChainOwnerError> {
+        let body = HostBindingIssueBody {
+            claims: claims.clone(),
+            host_acceptance: host_acceptance.clone(),
+        };
+        let response = self
+            .signed_post(
+                "issue_participant_host_binding",
+                "/participant-host-bindings",
+                &body,
+            )
+            .await?;
+        parse_json(response).await
+    }
+
+    async fn participant_host_binding_status(
+        &self,
+        binding_hash: &str,
+    ) -> Result<HostBindingStatus, ChainOwnerError> {
+        let path = self.path(&["participant-host-bindings", binding_hash, "status"])?;
+        let url = self.url(&path)?;
+        let response = self.http.get(url).send().await.map_err(|error| {
+            ChainOwnerError::ChainSdk(ChainSdkError::NetworkError(error.to_string()))
+        })?;
+        if !response.status().is_success() {
+            return Err(map_error(response, None).await);
+        }
+        parse_json(response).await
+    }
+
+    async fn revoke_participant_host_binding(
+        &self,
+        binding_hash: &str,
+    ) -> Result<HostBindingStatus, ChainOwnerError> {
+        let path = self.path(&["participant-host-bindings", binding_hash, "revoke"])?;
+        let response = self
+            .signed_post(
+                "revoke_participant_host_binding",
+                &path,
+                &serde_json::json!({}),
+            )
+            .await?;
         parse_json(response).await
     }
 }

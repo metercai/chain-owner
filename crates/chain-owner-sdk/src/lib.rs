@@ -50,9 +50,10 @@ pub use keys::OwnerKeys;
 pub use sdk::{ChainOwnerSdk, ServiceRegistryAdmin};
 pub use types::{
     AnchorRecord, AnchorType, BusinessType, ChainRole, DelegatedAnchorRequest,
-    ForceUpdateControllerDidRequest, GovernanceProof, OwnerIdentity, ParticipantRecord,
-    ProofPurpose, RegisterParticipantRequest, RegistrationChallenge, RegistrationFields,
-    ServiceAuthorityRecord, ServiceRegistryRecord, UpdateOperatorRequest,
+    ForceUpdateControllerDidRequest, GovernanceProof, HostBindingStatus, OwnerIdentity,
+    ParticipantRecord, ProofPurpose, RegisterParticipantRequest, RegistrationChallenge,
+    RegistrationFields, ServiceAuthorityRecord, ServiceHostBindingStatus, ServiceRegistryRecord,
+    UpdateOperatorRequest,
 };
 
 // Re-export the exact dependency surface so downstream crates can use a single

@@ -13,6 +13,7 @@ use crate::audit::{AuditEntry, AuditResult, verify_chain};
 use crate::config::ServiceConfig;
 use crate::db::Db;
 use crate::error::ApiError;
+use crate::host_authority::HostAuthority;
 use crate::state::State;
 
 /// Shared service state.
@@ -33,6 +34,8 @@ pub struct AppState {
     pub attestation: Option<AttestationSigner>,
     /// did:web controller resolver used for governance proof key binding.
     pub controller_resolver: Arc<dyn ControllerDidResolver>,
+    /// Chain-owner service process Host identity, when configured.
+    pub host_authority: Option<Arc<HostAuthority>>,
     /// Advisory single-instance lock held for the lifetime of this state.
     _single_instance_lock: Option<Mutex<rusqlite::Connection>>,
 }
@@ -50,12 +53,40 @@ impl AppState {
         config: ServiceConfig,
         controller_resolver: Arc<dyn ControllerDidResolver>,
     ) -> Result<Arc<Self>, ApiError> {
+        Self::build_with_controller_resolver(config, controller_resolver, None)
+    }
+
+    /// Build the state with the configured chain-owner service Host identity.
+    pub fn new_with_host_authority(
+        config: ServiceConfig,
+        host_authority: Option<Arc<HostAuthority>>,
+    ) -> Result<Arc<Self>, ApiError> {
+        let resolver = chain_sdk::ChainDidWebResolver::new()
+            .map_err(|error| ApiError::config(format!("did:web resolver: {error}")))?;
+        Self::build_with_controller_resolver(config, Arc::new(resolver), host_authority)
+    }
+
+    fn build_with_controller_resolver(
+        config: ServiceConfig,
+        controller_resolver: Arc<dyn ControllerDidResolver>,
+        host_authority: Option<Arc<HostAuthority>>,
+    ) -> Result<Arc<Self>, ApiError> {
         config.validate()?;
         let attestation =
             AttestationSigner::from_section(&config.attestation, config.is_production())?;
         if config.is_production() && attestation.is_none() {
             return Err(ApiError::config(
                 "production profile requires a configured attestation signer",
+            ));
+        }
+        if config.host_bindings.enabled && attestation.is_none() {
+            return Err(ApiError::config(
+                "host_bindings.enabled requires a configured attestation signer (the service HostBinding authority key)",
+            ));
+        }
+        if config.host_bindings.enabled && host_authority.is_none() {
+            return Err(ApiError::config(
+                "host_bindings.enabled requires a loaded chain-owner Host identity",
             ));
         }
         let single_instance_lock = acquire_single_instance_lock(&config.storage.url)?;
@@ -143,6 +174,7 @@ impl AppState {
             started_at: now_unix(),
             attestation,
             controller_resolver,
+            host_authority,
             _single_instance_lock: single_instance_lock,
         }))
     }

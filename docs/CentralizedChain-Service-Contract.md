@@ -9,12 +9,22 @@
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 | Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) is authoritative for the cross-contract concepts of Principal, Key, Role, Credential, Anchor, VC and Proof. This contract remains authoritative for the centralized service interface. |
 
+Production targets (B/S2) and deployment configuration:
+[Host production targets and configuration](../../plans/2026-12-23-host-production-targets-and-configuration.md).
+
 **Trust-model position.** The service is the chain-owner authority/proof source: it stores
 authority state (participants, services, anchor records, types, DIDs), signs G8 Proofs and
 enforces governance Roles. A `root_controller` is an operator key of an active ChainOwner
 Participant; root is that Participant's Role. The G8 signer is an attestation key of this
 service, not a Participant. Anchor records are Anchor Credentials; G8 attestations are Proofs;
-the service does not store VC bodies.
+the service does not store VC bodies. The service process may also run its own Host
+main/home for HostContext; its Host proof is distinct from the G8 attestation signer.
+When `[host_bindings].enabled` is true in the current development/test build, the configured
+attestation signer key is also the chain-owner Service and Participant HostBinding authority
+signer. The G8 and HostBinding proof domains are separate; this development/test key reuse is
+not a separate trust root. The production target is dedicated Service/governance authority keys
+(B) and a separate authority state with snapshot v3/audit (S2); neither target is implemented
+yet.
 
 ## 1. Position and Boundaries
 
@@ -66,6 +76,8 @@ The binary loads configuration from `--config <path>`, or from `CENTRALIZED_CONF
 | `[events]` | `buffer` |
 | `[snapshot]` | `include_audit` |
 | `[attestation]` | signer configuration (`seed_hex`, `seed_env`, `key_vault_path`, `key_id`, password fields) (§7) |
+| `[host]` | optional process Host main/home (`enabled`, `home`, `mode = open|initialize`) |
+| `[host_bindings]` | `enabled` — chain-owner Service/Participant HostBinding authority; requires `[host].enabled` |
 
 The root **authority** is the role of the active `ChainOwner` participant whose operator equals
 `[service].root_controller`. It must be present as an active `ChainOwner` in the
@@ -85,6 +97,19 @@ The production profile:
 
 For file-backed SQLite, startup also takes an exclusive lock on `<database>.lock`
 and fails if another service instance holds it; in-memory databases skip this lock.
+
+`[host].enabled` loads a did-sdk Host main before application state is built. `home` is an
+explicit existing directory and is never inferred or auto-created. `mode = "initialize"` is a
+one-time first-boot operation and fails if Host state or a seed already exists; subsequent boots
+use `mode = "open"`. Missing/corrupt Host state fails closed and never silently re-creates a Host.
+The runtime uses did-sdk's production provider chain and does not expose raw hardware identifiers.
+The test/dev-only Cargo feature `test-host-provider` forwards
+`chain-sdk/test-host-provider` for injected Host providers; production builds must not enable it.
+
+`[host_bindings].enabled` enables the chain-owner Service and Participant HostBinding
+offer/issue/status/revoke surface. It requires `[host].enabled`, a loaded Host identity and a
+configured attestation signer; startup fails closed otherwise. The authority issuer is the
+attestation signer DID.
 
 On startup the service verifies the persisted audit chain/head, recomputes the stored
 state hash, checks the state/audit hash linkage and validates root/index/sequence
@@ -173,6 +198,10 @@ operations `register_anchor_type`, `register_business_type`; delegated anchoring
 service-registry operations `approve_platform_authority`, `register_service`,
 `register_service_did`, `revoke_service_did`, `revoke_service`. Snapshot and restore
 use the admin token, not this signature protocol.
+Service HostBinding operations are `offer_service_host_binding`,
+`issue_service_host_binding` and `revoke_service_host_binding`; Participant HostBinding
+operations are `offer_participant_host_binding`, `issue_participant_host_binding` and
+`revoke_participant_host_binding`.
 
 ### 3.2 Errors
 
@@ -193,11 +222,11 @@ top-level code. Status/code handling:
 | 400 | `INVALID_ARGUMENT`: malformed JSON/query/argument or missing required input |
 | 401 | `UNAUTHORIZED`: missing/invalid request signature or headers; `REQUEST_EXPIRED`, `INVALID_REQUEST_NONCE`, `REQUEST_AUTH_VERSION_UNSUPPORTED` |
 | 403 | `UNAUTHORIZED`: authenticated signer lacks the required role or root permission; `DOMAIN_NOT_AUTHORIZED` for scoped anchor domains |
-| 404 | Resource-specific code: `ANCHOR_NOT_FOUND`, `PARTICIPANT_NOT_FOUND`, `DID_NOT_FOUND`, `SERVICE_NOT_FOUND`, `SERVICE_AUTHORITY_NOT_FOUND`, `SERVICE_BINDING_NOT_FOUND` |
-| 409 | State conflict: for example `ANCHOR_REVOKED`, `ANCHOR_PERMANENT`, `ANCHOR_TYPE_NOT_REGISTERED`, `DID_ALREADY_BOUND`, `DID_ALREADY_EXISTS`, `PARTICIPANT_ID_MISMATCH`, `PARTICIPANT_INACTIVE`, `REQUEST_REPLAY`, `SERVICE_ALREADY_EXISTS`, `SERVICE_NOT_ACTIVE`, `SNAPSHOT_HEAD_REGRESSION`, `BINDING_ID_REPLAY` |
-| 422 | Proof or credential validation: `INVALID_DID_SIGNATURE`, `INVALID_OPERATOR_SIGNATURE`, `INVALID_DELEGATION_SIGNATURE`, `INVALID_AUTHORITY_DELEGATION`, `INVALID_SNAPSHOT_SIGNATURE`, `PROOF_EXPIRED`, `PROOF_REPLAY`, `INVALID_PROOF`, `INVALID_SERVICE_BINDING` |
+| 404 | Resource-specific code: `ANCHOR_NOT_FOUND`, `PARTICIPANT_NOT_FOUND`, `DID_NOT_FOUND`, `SERVICE_NOT_FOUND`, `SERVICE_AUTHORITY_NOT_FOUND`, `SERVICE_BINDING_NOT_FOUND`, `HOST_BINDING_NOT_FOUND` |
+| 409 | State conflict: for example `ANCHOR_REVOKED`, `ANCHOR_PERMANENT`, `ANCHOR_TYPE_NOT_REGISTERED`, `DID_ALREADY_BOUND`, `DID_ALREADY_EXISTS`, `PARTICIPANT_ID_MISMATCH`, `PARTICIPANT_INACTIVE`, `REQUEST_REPLAY`, `SERVICE_ALREADY_EXISTS`, `SERVICE_NOT_ACTIVE`, `SNAPSHOT_HEAD_REGRESSION`, `BINDING_ID_REPLAY`, `HOST_BINDING_REVOKED`, `HOST_BINDING_HASH_CONFLICT` |
+| 422 | Proof, credential or profile validation: `INVALID_DID_SIGNATURE`, `INVALID_OPERATOR_SIGNATURE`, `INVALID_DELEGATION_SIGNATURE`, `INVALID_AUTHORITY_DELEGATION`, `INVALID_SNAPSHOT_SIGNATURE`, `PROOF_EXPIRED`, `PROOF_REPLAY`, `INVALID_PROOF`, `INVALID_SERVICE_BINDING`, `INVALID_HOST_BINDING`, `HOST_BINDING_OFFER_STALE`, `ANCHOR_TYPE_UNSUPPORTED` |
 | 500 | `INTERNAL` or `CONFIG` |
-| 503 | `UNAVAILABLE` (admin token not configured), `ATTESTATION_UNAVAILABLE` (no attestation signer), or `DID_WEB_RESOLUTION_FAILED` (did:web resolution failed during proof binding) |
+| 503 | `UNAVAILABLE` (admin token not configured), `ATTESTATION_UNAVAILABLE` (no attestation signer), `HOST_BINDING_AUTHORITY_DISABLED`, `HOST_AUTHORITY_UNAVAILABLE`, or `DID_WEB_RESOLUTION_FAILED` (did:web resolution failed during proof binding) |
 
 ### 3.3 Events
 
@@ -245,11 +274,13 @@ target DID. Reads are public unless noted.
 | GET | `/anchors/{anchor_id}/attested?nonce=<...>` | Public | — | `AttestedAnchor`; 400 without nonce; 503 without signer |
 | POST | `/anchors/{anchor_id}/revoke` | Issuer/ChainOwner who is submitter or any ChainOwner | `{}` | 200 |
 | POST | `/anchors/{anchor_id}/renew` | Issuer/ChainOwner who is submitter or any ChainOwner | `{valid_until}` or `{new_valid_until}` | 200 |
+| POST | `/host-identity-anchors` | Issuer or ChainOwner | `HostIdentityAnchor` body; `HostIdentityAnchor` type must be registered | 201 `{anchor_id, attested_anchor}` |
+| GET | `/hosts/{host_id}/identity-status?nonce=<...>` | Public | — | `AttestedHostIdentityStatus`; 404 when no current anchor; 503 without signer |
 
 `GET /anchors` requires the `subject` filter. `anchor_type` (or its alias `type`)
 matches the anchor type string, `submitter_id` is a participant id, and `issuer_did`
-is an exact DID string. The subject match is case-insensitive for Email and Domain
-subjects. The result excludes revoked anchors and anchors whose `valid_until` is
+is an exact DID string. The subject match is case-insensitive for Email, Domain and
+Host subjects. The result excludes revoked anchors and anchors whose `valid_until` is
 non-zero and not in the future. Each view contains `anchor_id`, `anchor_type`,
 `issuer_did`, `payload_hash`, `revoked`, `created_at`, `valid_until`, `subject` and
 `public_payload`; it does not contain `submitter_id`, `delegated_by_did` or
@@ -261,6 +292,10 @@ equal the signer's controller DID (403 otherwise). The anchor's submitter is the
 signer and its issuer/submitter DID is the signer's controller DID. `valid_until = 0`
 means permanent; creation does not check that a non-zero `valid_until` is in the
 future. Validation of `subject`, `public_payload` and `service_id` is described in §6.
+`HostIdentityAnchor` is reserved for the dedicated Host identity registration/currentness
+endpoint and is rejected by the generic `POST /anchors` path. Removed anchor types are not
+issuable: registration, creation and renewal of those types are rejected with 422
+`ANCHOR_TYPE_UNSUPPORTED`; historical records remain readable but read-only.
 
 For `EmailBinding` and `KeyEncryption` anchors, the service enforces address ownership
 across services. All live anchors (not revoked and not expired) for the same
@@ -372,6 +407,13 @@ not change the set. Types are chain-sdk `AnchorType`/`BusinessType` values.
 `business_types` is stored but is never consulted for authorization. There is no
 public read route for either type set.
 
+Anchor types follow did-sdk's owner-approved profile classification. `EmailBinding`,
+`KeyEncryption`, `DomainControl`, and `HostIdentityAnchor` are core; `IssuedVc` is an explicit
+extension (still registerable in the development/test build); `DidDocument`, `Warrant`,
+`Delegation`, `OrgMembership`, `GatewayAccess`, and `Custom` are removed. `POST /anchor-types`
+rejects removed types with 422 `ANCHOR_TYPE_UNSUPPORTED`; removed types remain decodable for
+historical anchor reads.
+
 ### 4.4 DIDs
 
 | Method | Path | Permission | Request | Response |
@@ -437,6 +479,7 @@ verifies its signature and validity window. Service-registry semantics are in §
 | Method | Path | Permission | Response |
 |---|---|---|---|
 | GET | `/health` | Public | `{healthy, mode, detail, block_number, version, next_participant_id, audit_head, state_hash, attestation_signer}` |
+| GET | `/host-authority` | Public | `{host_ref}` for the configured chain-owner Host; `503 HOST_AUTHORITY_UNAVAILABLE` when not configured |
 | GET | `/events` | Public | WebSocket event stream (§3.3) |
 | GET | `/audit-log?from=&to=&limit=&after_id=` | Public | `{entries, head, next_after_id}` |
 | GET | `/audit-log/head` | Public | `{head}` |
@@ -454,19 +497,78 @@ state/audit hashes. `/genesis` is the chain-genesis projection; it does not incl
 DID records, business types or the service registry. `/metrics` exposes
 `chain_owner_anchors_total`, `chain_owner_participants_total` and
 `chain_owner_audit_head_info{head="..."}`.
+`/host-authority` exposes the configured chain-owner service HostRef as discovery data; it is not
+a trust root and does not carry a Host proof. When `[host].enabled` is false it returns
+`503 HOST_AUTHORITY_UNAVAILABLE`. The chain-owner service's own Service HostBinding,
+HostIdentityAnchor registration and global currentness are not yet issued by this build.
 
 `/snapshot` and `/restore` require `Authorization: Bearer <token>`. The token comes
 from `[service].admin_token_env`; if it is not configured both routes return 503 and
 a missing/wrong token returns 401.
 
 Public-by-design routes are `/health`, `/metrics`, `/audit-log`, `/audit-log/head`,
-`/genesis`, `/events`, public anchor/DID/service reads, service history and attested
-reads. They are not protected by the service beyond the checks described for each
+`/genesis`, `/host-authority`, `/events`, `/service-host-bindings/{binding_hash}/status`,
+public anchor/DID/service reads, service history and attested reads. They are not protected by the service beyond the checks described for each
 route. A production deployment must place them behind its deployment/gateway policy
 (reverse proxy authentication, IP allowlist, private network, or rate limiting) when
 they are not intended for public consumption; `/audit-log`, `/genesis`, `/metrics`
 and `/events` in particular expose operational or registry data. Only `/snapshot`
 and `/restore` use the admin bearer token.
+
+### 4.8 Authority HostBindings (Service and Participant)
+
+When `[host_bindings].enabled` is true, the chain-owner service signs and records Service and
+Participant PrincipalHostBindings. For Service subjects it acts as the service-registry
+authority; Participant HostBindings are issued under root governance. In the current
+development/test build the authority issuer for both is the configured attestation signer DID;
+the production target B separates Service and governance authority keys. `issuer_host` is the
+configured chain-owner HostRef.
+
+| Method | Path | Permission | Request | Response |
+|---|---|---|---|---|
+| POST | `/service-host-bindings/offer` | root, or approved platform authority for that service | `{service_id, host_id, initial_host_key_binding_hash, initial_hkb_generation}` | 200 `{claims}` |
+| POST | `/service-host-bindings` | root, or approved platform authority for that service | `{claims, host_acceptance}` | 200 `PrincipalHostBinding` |
+| GET | `/service-host-bindings/{binding_hash}/status` | Public | — | `{binding_hash, state, valid_until, revoked_at}`; 404 missing |
+| POST | `/service-host-bindings/{binding_hash}/revoke` | root, or approved platform authority for that service | `{}` | 200 status |
+
+Participant HostBindings use the same authority signer and HostRef:
+
+| Method | Path | Permission | Request | Response |
+|---|---|---|---|---|
+| POST | `/participant-host-bindings/offer` | `root` | `{participant_id, host_id, initial_host_key_binding_hash, initial_hkb_generation}` | 200 `{claims}` |
+| POST | `/participant-host-bindings` | `root` | `{claims, host_acceptance}` | 200 `PrincipalHostBinding` |
+| GET | `/participant-host-bindings/{binding_hash}/status` | Public | — | `{binding_hash, state, valid_until, revoked_at}`; 404 missing |
+| POST | `/participant-host-bindings/{binding_hash}/revoke` | `root` | `{}` | 200 status |
+
+The service must be active. Claims are fixed to `subject_kind = "service"`, the active
+service's `subject_id`, no role/scope/workspace constraint, no expiry, and the issuing
+chain-owner Host. Offers are valid for 600 seconds; issuance rejects stale offers and re-checks
+the service and caller authority. The target Host signs `host_acceptance` over the canonical
+claims input with its current HostKeyBinding; the service never receives the HostSeed or HostDID
+key. Multiple active bindings per service are allowed (the design allows 1..N Hosts), and a
+revoked claims hash is never revived. Issued records are stored in chain-owner State
+(`state.host_bindings`), committed with the state document and audit entry, and included in
+snapshots. This is the development/test S1 storage model; the production target is a separate
+authority state with snapshot v3 and audit (S2), not yet implemented.
+
+Participant claims are fixed to `subject_kind = "participant"`; `subject_id` is the decimal
+participant id, with no role/scope/workspace constraint and no expiry.
+The subject participant must be active. Offers use the same 600-second window; issuance
+rechecks both root authority and participant active state before signing and again inside the
+State commit. Multiple active bindings per participant are allowed (1..N Hosts). Records use the
+same `state.host_bindings` S1 storage, state hash, snapshot and audit path. Deactivating a
+participant revokes its active Participant HostBindings; status reports `revoked` when the
+participant is inactive.
+
+`HostIdentityAnchor` initial-authority validation in this service accepts the chain-owner
+HostBinding authority for active Service and active Participant subjects. For bindings issued by
+the chain-owner attestation signer acting as this authority, it also requires the corresponding
+`host_bindings` record to exist, be active and not be expired at commit time; a directly
+submitted revoked binding is rejected. Service status reports `revoked` when the stored service
+identity is no longer active; Service revocation also revokes its active Service HostBindings.
+Participant deactivation revokes its active Participant HostBindings. The Host currentness
+status endpoint still reports Host-chain currentness; consumers must check authority
+HostBinding currentness separately.
 
 ## 5. Permission Matrix
 
@@ -485,6 +587,10 @@ and `/restore` use the admin bearer token.
 | Register service | `root`, or an active platform authority matching the service kind and service id |
 | Register/revoke service DID | `root`, or an active platform authority matching the service kind and service id; DID registration also checks credential authority |
 | Revoke service | `root` |
+| Service HostBinding offer/issue/revoke | `root`, or an active platform authority matching the service kind and service id |
+| Service HostBinding status | Public |
+| Participant HostBinding offer/issue/revoke | `root` |
+| Participant HostBinding status | Public |
 | Snapshot/restore | Admin bearer token |
 
 `root` requires both the `ChainOwner` role and the configured `root_controller`
@@ -493,13 +599,15 @@ valid signature), and role failures are 403.
 
 ## 6. Anchor Field Rules
 
-`subject` is a typed object, `{"kind":"Email","value":"..."}` or
-`{"kind":"Domain","value":"..."}`. For `EmailBinding` and `KeyEncryption` anchors the
+`subject` is a typed object, `{"kind":"Email","value":"..."}`,
+`{"kind":"Domain","value":"..."}` or `{"kind":"Host","value":"<host_id>"}`. For
+`EmailBinding` and `KeyEncryption` anchors the
 subject is required and must be an Email; for `DomainControl` it is required and must
 be a Domain. The subject's domain (the part after `@` for Email, or the Domain value)
 must case-insensitively match one of the signer's `authorized_domains`; an empty list
 authorizes no scoped anchors. A missing/wrong subject is 400; an unauthorized domain is
-403 `DOMAIN_NOT_AUTHORIZED`. Other anchor types may omit `subject`; if supplied, it is
+403 `DOMAIN_NOT_AUTHORIZED`. `HostIdentityAnchor` is reserved for the dedicated Host
+identity path, where the Host subject and Host proof are validated. Other anchor types may omit `subject`; if supplied, it is
 stored without the scoped-type checks. The subject is issuer-declared and is not
 validated against VC content.
 
@@ -522,6 +630,49 @@ from holding live address anchors for the same Email.
 `GET /anchors` requires the subject filter and returns only the live subject-scoped
 projection described in §4.1; it is not a full-state enumeration. An anchor with no
 subject is not returned by that list and can be fetched by id.
+
+### 6.1 HostIdentityAnchor and Host currentness
+
+- `POST /host-identity-anchors` stores a Host-signed `HostIdentityAnchor` body as an
+  `AnchorRecord` with type `HostIdentityAnchor`, submitter = authenticated participant,
+  issuer = current HostDID, subject = `Host(HostID)`, payload hash = the HostIdentityAnchor claim
+  hash, and `public_payload` = the full HostIdentityAnchor body. The Anchor type must be
+  registered. The generic `/anchors` path rejects this type.
+- On success the response includes both the new `anchor_id` and the chain-owner G8
+  `AttestedAnchor` over the stored record, bound to the authenticated write request's nonce.
+  The endpoint requires a configured attestation signer (503 otherwise).
+- Initial anchors (`previous_anchor_id` absent) require at least one `PrincipalHostBinding` in
+  `initial_authority_host_bindings`. Each must bind the same HostID, pin the current
+  HostKeyBinding hash/generation, be active at request time, and carry a valid Host proof.
+  Authority is a `did:key-ed25519-v1` signature by an active service issuer in the chain-owner
+  service registry (or, for `service`/`participant` subjects, the chain-owner attestation signer
+  acting as HostBinding authority when `[host_bindings].enabled`):
+  - `address` HostBindings: active `BaseGateway` or `AdvancedPlatform` issuer;
+  - `service` HostBindings: active `ChainOwner` issuer or the configured chain-owner attestation
+    signer acting as the Service HostBinding authority; the subject ServiceID must be active.
+    Bindings signed by the chain-owner authority also require an active, unexpired
+    `host_bindings` record at commit.
+  - `participant` HostBindings: active `ChainOwner` issuer or the configured chain-owner
+    attestation signer acting as the Participant HostBinding authority; the subject participant
+    must be active. Bindings signed by the chain-owner authority also require an active,
+    unexpired `host_bindings` record at commit.
+  Other subject kinds and non-did:key authority proofs are rejected in this version.
+- Later anchors require `previous_anchor_id` equal to the current HostID anchor, an initial
+  empty authority-binding list, exactly one HostKeyBinding generation step, and matching
+  previous binding hash/HostDID. All new anchors require an active HostKeyBinding. The pointer is
+  derived as the highest HostIdentityAnchor anchor id for the subject; the anchor registry is
+  the history, and no separate Host registry is created.
+- `GET /hosts/{host_id}/identity-status` signs a fresh `HostIdentityStatus` JSON with the G8
+  signer using the distinct `HostIdentityStatus-v1` input domain. It reports the current anchor,
+  HostDID, HKB hash/generation and status derived from anchor revocation plus HostKeyBinding/
+  anchor validity (active, revoked, or expired). A nonce is mandatory. Historical anchor
+  attestations are not currentness proofs.
+- Errors use `INVALID_HOST_IDENTITY_ANCHOR` (422) for proof/claim failures,
+  `HOST_IDENTITY_KEY_NOT_ACTIVE` or `HOST_IDENTITY_AUTHORITY_NOT_ACTIVE` for inactive inputs,
+  `HOST_IDENTITY_CONFLICT`/`HOST_IDENTITY_POINTER_CHANGED`/`HOST_IDENTITY_AUTHORITY_CHANGED` for
+  pointer or authority races, and `HOST_IDENTITY_NOT_FOUND` (404) for the currentness read.
+- The currentness response carries no roles or authority grants. Client verification still needs
+  the preloaded chain-owner root set, nonce/status checks, and local generation pin.
 
 ## 7. Record Attestation (G8)
 
@@ -608,10 +759,13 @@ The in-memory state is the request-path source of truth. It contains:
 - `next_participant_id`, `next_anchor_seq`;
 - `anchor_idempotency`: participant id -> idempotency key -> original anchor id and
   request fingerprint;
-- service authorities, service identities and service binding history.
+- service authorities, service identities and service binding history;
+- Authority HostBinding records (`host_bindings`) for Service and Participant subjects in the current development/test S1
+  model.
 
 `state_hash` is `sha256:<hex>` over the canonical JSON projection of the full state
-(including idempotency records, the service registry and history). Anchor ids are `0x` followed by 64
+(including idempotency records, the service registry/history and non-empty `host_bindings`).
+Anchor ids are `0x` followed by 64
 lowercase hex digits from `next_anchor_seq`. Participant ids are monotonic and never
 reused.
 
@@ -625,6 +779,9 @@ before serving (§2).
 A separate `consumed_governance_proofs` table stores proof hashes with their consume
 time; another `consumed_request_nonces` table stores `(signer, nonce, expires_at)` for
 write-request replay protection. Both are independent of `state_hash` and snapshots.
+Authority HostBinding records are part of the canonical state in the current S1 model, so they
+are included in the state hash, snapshot, restore and audit transaction. Their issuance/revocation
+operations are recorded in the state audit chain.
 
 Each audit entry is:
 
@@ -635,7 +792,7 @@ Each audit entry is:
 
 `result` is `{status:"success"}` or `{status:"error", code, message}`.
 `hash = sha256(canonical_json(entry without hash))`; `prev_hash` starts at
-`sha256:000...` for the empty chain. Successful writes always append an audit entry.
+`sha256:000...` for the empty chain. Successful state-mutating writes always append an audit entry.
 Idempotent create-anchor replays are not successful writes and append no audit entry.
 When `[audit].log_failures` is true (the default), failures inside the write
 transaction append an error entry. Authentication, permission and request-validation
@@ -759,3 +916,12 @@ Known limits and deferred follow-ups (outside R3 interface closure):
 - snapshots/restores are admin-token authenticated and service-signed with a persistent
   monotonic snapshot floor; rollback to the latest issued snapshot is still possible,
   and the floor is not anchored to an external monitor.
+- Service and Participant HostBinding issuance use the chain-owner attestation signer as the
+  authority key in this build; a dedicated service/governance authority key and key-rotation
+  policy are not yet introduced. Development/test uses S1 (`host_bindings` in
+  State/state_hash/snapshot/audit); the production target S2 (separate authority state, snapshot
+  v3 and audit) is not implemented. Participant HostBindings are root-only and implemented on
+  this A/S1 path; chain-owner's own Service HostBinding/HostIdentityAnchor are not yet
+  implemented. GatewayService enrollment consumes this surface via chain-sdk, and the
+  Centralized chain-owner-sdk client methods for both Service and Participant HostBindings are
+  implemented.

@@ -9,14 +9,28 @@
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use centralized_chain_service::{AppState, GenesisParticipant, ServiceConfig, router};
+use centralized_chain_service::{
+    AppState, GenesisParticipant, HostAuthority, ServiceConfig, router,
+};
 use chain_owner_sdk::authority::PlatformAuthorityDelegation;
 use chain_owner_sdk::governance::{
     controller_did_rotation_signing_input, operator_rotation_signing_input,
 };
 use chain_owner_sdk::proof::{build_controller_did_proof, build_operator_rotation_proof};
+use chain_sdk::did_sdk::anchor::TrustAnchorStore;
+use chain_sdk::did_sdk::host::proof::payload_hash;
+use chain_sdk::did_sdk::host::{
+    AttestedHostIdentityStatus, HOST_BINDING_ACCEPT_PURPOSE, HOST_BINDING_ISSUE_PURPOSE,
+    HOST_EXECUTION_PROOF_PROFILE, HOST_IDENTITY_ANCHOR_PROFILE, HOST_IDENTITY_ANCHOR_PURPOSE,
+    HOST_KEY_BINDING_PROFILE, HOST_PRINCIPAL_BINDING_PROFILE, HOST_ROOT_SCHEME,
+    HostBindingAuthorityProof, HostBindingClaims, HostBindingState, HostExecutionProof,
+    HostIdentityAnchor, HostIdentityAnchorClaim, HostIdentityStatus, HostIdentityStatusKind,
+    HostKeyBinding, HostRef, PrincipalHostBinding, derive_host_id, host_did_from_seed,
+    verify_host_identity_status_proof,
+};
 use chain_sdk::keyvault_core::crypto::{
-    decode_did_key_pubkey, ed25519::verify, ed25519_dalek::SigningKey, encode_did_key,
+    decode_did_key_pubkey, ed25519::sign_with_seed, ed25519::verify, ed25519_dalek::SigningKey,
+    encode_did_key,
 };
 use chain_sdk::keyvault_core::{
     KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
@@ -40,6 +54,14 @@ struct Fixture {
 }
 
 async fn fixture_with_storage(seed: Option<String>, storage_url: &str) -> Fixture {
+    fixture_with_storage_and_host(seed, storage_url, None).await
+}
+
+async fn fixture_with_storage_and_host(
+    seed: Option<String>,
+    storage_url: &str,
+    host: Option<(Arc<HostAuthority>, std::path::PathBuf)>,
+) -> Fixture {
     let vault = Arc::new(MemoryKeystore::new());
     let owner = vault
         .generate(KeyNamespace::ChainAccount, KeyAlgorithm::Sr25519)
@@ -92,7 +114,15 @@ async fn fixture_with_storage(seed: Option<String>, storage_url: &str) -> Fixtur
     ];
     config.admin_token = Some("test-admin".into());
     config.attestation.seed_hex = seed.unwrap_or_default();
-    spawn_fixture(config, vault, owner, issuer, verifier).await
+    let host_authority = if let Some((authority, home)) = host {
+        config.host.enabled = true;
+        config.host.home = home;
+        config.host_bindings.enabled = true;
+        Some(authority)
+    } else {
+        None
+    };
+    spawn_fixture(config, vault, owner, issuer, verifier, host_authority).await
 }
 
 async fn spawn_fixture(
@@ -101,8 +131,14 @@ async fn spawn_fixture(
     owner: KeyId,
     issuer: KeyId,
     verifier: KeyId,
+    host_authority: Option<Arc<HostAuthority>>,
 ) -> Fixture {
-    let state = AppState::new(config.clone()).unwrap();
+    let state = match host_authority {
+        Some(host_authority) => {
+            AppState::new_with_host_authority(config.clone(), Some(host_authority)).unwrap()
+        }
+        None => AppState::new(config.clone()).unwrap(),
+    };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let router_state = state.clone();
@@ -138,7 +174,7 @@ async fn restart_fixture(fixture: Fixture) -> Fixture {
     server.abort();
     let _ = server.await;
     drop(state);
-    spawn_fixture(config, vault, owner, issuer, verifier).await
+    spawn_fixture(config, vault, owner, issuer, verifier, None).await
 }
 
 async fn shutdown_fixture(fixture: Fixture) -> ServiceConfig {
@@ -314,6 +350,30 @@ async fn issuer_can_create_anchor_after_registration() {
         .unwrap();
     assert_eq!(anchor["submitter_id"], 1);
     assert_eq!(anchor["issuer_did"], "did:web:issuer.example.com");
+}
+
+#[tokio::test]
+async fn host_identity_anchor_requires_dedicated_registration_path() {
+    let fixture = fixture().await;
+    let register = json!({"anchor_type": {"kind": "HostIdentityAnchor"}});
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_anchor_type",
+        "/anchor-types",
+        register,
+    )
+    .await;
+    assert!(response.status().is_success());
+
+    let body = json!({
+        "anchor_type": {"kind": "HostIdentityAnchor"},
+        "payload_hash": "blake2b:aa",
+        "valid_until": 0,
+        "subject": {"kind": "Host", "value": "host_abc"}
+    });
+    let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -2426,4 +2486,1281 @@ async fn service_registry_and_service_id_anchor_flow() {
         .await
         .unwrap();
     assert_eq!(service["issuer_did"]["state"], "revoked");
+}
+
+fn did_key_for_seed(seed: &[u8; 32]) -> String {
+    let signing_key = SigningKey::from_bytes(seed);
+    encode_did_key(&signing_key.verifying_key().to_bytes())
+}
+
+fn test_host_key_binding(
+    seed: &[u8; 32],
+    root: [u8; 32],
+    generation: u64,
+    previous: Option<(&HostKeyBinding, &[u8; 32])>,
+    valid_from: u64,
+    valid_until: Option<u64>,
+) -> HostKeyBinding {
+    let mut binding = HostKeyBinding {
+        profile: HOST_KEY_BINDING_PROFILE.into(),
+        host_id: derive_host_id(&root),
+        host_did: host_did_from_seed(seed),
+        generation,
+        previous_binding_id: previous.map(|(binding, _)| binding.binding_hash()),
+        previous_host_did: previous.map(|(binding, _)| binding.host_did.clone()),
+        issued_at: valid_from.max(1),
+        valid_from: Some(valid_from),
+        valid_until,
+        key_nonce: hex::encode([seed[0]; 32]),
+        host_root_scheme: HOST_ROOT_SCHEME,
+        host_fingerprint_provider: "test.provider".into(),
+        signature: Vec::new(),
+        rotation_signature: None,
+    };
+    binding.signature = sign_with_seed(seed, &binding.signing_input());
+    if let Some((_, previous_seed)) = previous {
+        binding.rotation_signature = Some(sign_with_seed(previous_seed, &binding.signing_input()));
+    }
+    binding
+}
+
+fn test_host_execution_proof(
+    binding: &HostKeyBinding,
+    seed: &[u8; 32],
+    purpose: &str,
+    payload: &[u8],
+    nonce_seed: u8,
+) -> HostExecutionProof {
+    let mut proof = HostExecutionProof {
+        profile: HOST_EXECUTION_PROOF_PROFILE.into(),
+        purpose: purpose.into(),
+        payload_hash: payload_hash(payload),
+        host_id: binding.host_id.clone(),
+        host_did: binding.host_did.clone(),
+        host_key_binding_hash: binding.binding_hash(),
+        generation: binding.generation,
+        issued_at: now_unix().max(1),
+        nonce: hex::encode([nonce_seed; 32]),
+        signature: Vec::new(),
+    };
+    proof.signature = sign_with_seed(seed, &proof.signing_input());
+    proof
+}
+
+#[allow(clippy::too_many_arguments)]
+fn test_host_binding(
+    authority_issuer_seed: &[u8; 32],
+    authority_hkb: &HostKeyBinding,
+    authority_host_seed: &[u8; 32],
+    target_hkb: &HostKeyBinding,
+    target_seed: &[u8; 32],
+    now: u64,
+) -> PrincipalHostBinding {
+    let issuer_did = did_key_for_seed(authority_issuer_seed);
+    let claims = HostBindingClaims {
+        issuer: issuer_did.clone(),
+        subject_kind: "address".into(),
+        subject_id: "alice@example.com".into(),
+        host_id: target_hkb.host_id.clone(),
+        role: Some("mail-sender".into()),
+        scope: Some("example.com".into()),
+        workspace: None,
+        valid_from: now.saturating_sub(60).max(1),
+        valid_until: Some(now + 3_600),
+        binding_state: HostBindingState::Active,
+        initial_host_key_binding_hash: target_hkb.binding_hash(),
+        initial_hkb_generation: target_hkb.generation,
+        issuer_host: HostRef::from_binding(authority_hkb),
+    };
+    let claims_input = claims.signing_input().unwrap();
+    let issuer_host_proof = test_host_execution_proof(
+        authority_hkb,
+        authority_host_seed,
+        HOST_BINDING_ISSUE_PURPOSE,
+        &claims_input,
+        0x11,
+    );
+    let host_acceptance = test_host_execution_proof(
+        target_hkb,
+        target_seed,
+        HOST_BINDING_ACCEPT_PURPOSE,
+        &claims_input,
+        0x12,
+    );
+    let authority_signature = sign_with_seed(authority_issuer_seed, &claims_input);
+    PrincipalHostBinding {
+        profile: HOST_PRINCIPAL_BINDING_PROFILE.into(),
+        claims,
+        authority_proof: HostBindingAuthorityProof::did_key_ed25519(
+            &issuer_did,
+            &hex::encode(authority_signature),
+        ),
+        issuer_host_proof,
+        host_acceptance,
+    }
+}
+
+fn test_initial_host_identity_anchor(
+    target_hkb: &HostKeyBinding,
+    target_seed: &[u8; 32],
+    binding: PrincipalHostBinding,
+) -> HostIdentityAnchor {
+    let claim = HostIdentityAnchorClaim {
+        profile: HOST_IDENTITY_ANCHOR_PROFILE.into(),
+        host_key_binding: target_hkb.clone(),
+        previous_anchor_id: None,
+        initial_authority_host_bindings: vec![binding],
+    };
+    let input = claim.signing_input().unwrap();
+    let host_proof = test_host_execution_proof(
+        target_hkb,
+        target_seed,
+        HOST_IDENTITY_ANCHOR_PURPOSE,
+        &input,
+        0x13,
+    );
+    HostIdentityAnchor { claim, host_proof }
+}
+
+fn test_update_host_identity_anchor(
+    target_hkb: &HostKeyBinding,
+    target_seed: &[u8; 32],
+    previous_anchor_id: &str,
+) -> HostIdentityAnchor {
+    let claim = HostIdentityAnchorClaim {
+        profile: HOST_IDENTITY_ANCHOR_PROFILE.into(),
+        host_key_binding: target_hkb.clone(),
+        previous_anchor_id: Some(previous_anchor_id.into()),
+        initial_authority_host_bindings: Vec::new(),
+    };
+    let input = claim.signing_input().unwrap();
+    let host_proof = test_host_execution_proof(
+        target_hkb,
+        target_seed,
+        HOST_IDENTITY_ANCHOR_PURPOSE,
+        &input,
+        0x14,
+    );
+    HostIdentityAnchor { claim, host_proof }
+}
+
+async fn register_host_authority_service(fixture: &Fixture, service_id: &str, issuer_did: &str) {
+    let response = post(
+        fixture,
+        &fixture.owner,
+        "register_service",
+        "/services",
+        json!({"service_id": service_id, "service_kind": "base_gateway"}),
+    )
+    .await;
+    assert!(
+        response.status().is_success(),
+        "register service failed: {}",
+        response.status()
+    );
+    let credential =
+        root_service_credential(fixture, service_id, issuer_did, "issuer_did", "issuer", 2);
+    let response = post(
+        fixture,
+        &fixture.owner,
+        "register_service_did",
+        &format!("/services/{service_id}/dids"),
+        json!({
+            "did": issuer_did,
+            "role": "issuer",
+            "credential": credential,
+        }),
+    )
+    .await;
+    assert!(
+        response.status().is_success(),
+        "register service issuer failed: {}",
+        response.status()
+    );
+}
+
+async fn fetch_host_identity_status(
+    fixture: &Fixture,
+    host_id: &str,
+    nonce: &str,
+) -> AttestedHostIdentityStatus {
+    let response = reqwest::get(format!(
+        "{}/hosts/{host_id}/identity-status?nonce={nonce}",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    response.json().await.unwrap()
+}
+
+fn verify_host_status(
+    attested: &AttestedHostIdentityStatus,
+    host_id: &str,
+    nonce: &str,
+) -> HostIdentityStatus {
+    let mut trust = TrustAnchorStore::new();
+    trust
+        .insert_signer("chain-owner", &signer_did(0x11))
+        .unwrap();
+    verify_host_identity_status_proof(attested, nonce, host_id, "chain-owner", &trust).unwrap()
+}
+
+#[tokio::test]
+async fn host_identity_anchor_registration_currentness_and_rotation() {
+    let fixture = fixture().await;
+    let authority_issuer_seed = [0x71; 32];
+    let authority_issuer_did = did_key_for_seed(&authority_issuer_seed);
+    register_host_authority_service(&fixture, "service:host-authority", &authority_issuer_did)
+        .await;
+    register_anchor_type(&fixture, "HostIdentityAnchor").await;
+
+    let now = now_unix();
+    let authority_seed = [0x31; 32];
+    let target_seed = [0x32; 32];
+    let authority_hkb = test_host_key_binding(
+        &authority_seed,
+        [0x41; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x42; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let binding = test_host_binding(
+        &authority_issuer_seed,
+        &authority_hkb,
+        &authority_seed,
+        &target_hkb,
+        &target_seed,
+        now,
+    );
+    let anchor = test_initial_host_identity_anchor(&target_hkb, &target_seed, binding);
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "register_host_identity_anchor",
+        "/host-identity-anchors",
+        serde_json::to_value(&anchor).unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let created: Value = response.json().await.unwrap();
+    let anchor_id = created["anchor_id"].as_str().unwrap().to_string();
+    let attested_anchor: chain_sdk::AttestedAnchor =
+        serde_json::from_value(created["attested_anchor"].clone()).unwrap();
+    chain_sdk::verify_attested_anchor(
+        &attested_anchor,
+        &anchor_id,
+        &attested_anchor.proof.nonce,
+        &signer_did(0x11),
+    )
+    .unwrap();
+
+    let record: Value = reqwest::get(format!("{}/anchors/{anchor_id}", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(record["anchor_type"], json!({"kind": "HostIdentityAnchor"}));
+    assert_eq!(
+        record["subject"],
+        json!({"kind": "Host", "value": target_hkb.host_id})
+    );
+    assert_eq!(record["issuer_did"], target_hkb.host_did);
+    let listed: Value = reqwest::get(format!(
+        "{}/anchors?subject={}&anchor_type=HostIdentityAnchor",
+        fixture.base, target_hkb.host_id
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["anchor_id"], anchor_id);
+
+    let nonce = "host-status-nonce-1";
+    let attested = fetch_host_identity_status(&fixture, &target_hkb.host_id, nonce).await;
+    let status = verify_host_status(&attested, &target_hkb.host_id, nonce);
+    assert_eq!(status.status, HostIdentityStatusKind::Active);
+    assert_eq!(status.current_anchor_id, anchor_id);
+    assert_eq!(status.generation, 1);
+    assert_eq!(status.host_key_binding_hash, target_hkb.binding_hash());
+
+    let next_seed = [0x33; 32];
+    let next_hkb = test_host_key_binding(
+        &next_seed,
+        [0x42; 32],
+        2,
+        Some((&target_hkb, &target_seed)),
+        now.saturating_sub(30),
+        Some(now + 7_200),
+    );
+    let bad_update = test_update_host_identity_anchor(&next_hkb, &next_seed, "0xdead");
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "register_host_identity_anchor",
+        "/host-identity-anchors",
+        serde_json::to_value(&bad_update).unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+
+    let update = test_update_host_identity_anchor(&next_hkb, &next_seed, &anchor_id);
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "register_host_identity_anchor",
+        "/host-identity-anchors",
+        serde_json::to_value(&update).unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let updated: Value = response.json().await.unwrap();
+    let updated_anchor_id = updated["anchor_id"].as_str().unwrap().to_string();
+
+    let nonce = "host-status-nonce-2";
+    let attested = fetch_host_identity_status(&fixture, &target_hkb.host_id, nonce).await;
+    let status = verify_host_status(&attested, &target_hkb.host_id, nonce);
+    assert_eq!(status.status, HostIdentityStatusKind::Active);
+    assert_eq!(status.current_anchor_id, updated_anchor_id);
+    assert_eq!(status.generation, 2);
+    assert_eq!(status.host_did, next_hkb.host_did);
+
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "revoke_anchor",
+        &format!("/anchors/{updated_anchor_id}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert!(response.status().is_success());
+    let nonce = "host-status-nonce-3";
+    let attested = fetch_host_identity_status(&fixture, &target_hkb.host_id, nonce).await;
+    let status = verify_host_status(&attested, &target_hkb.host_id, nonce);
+    assert_eq!(status.status, HostIdentityStatusKind::Revoked);
+    assert_eq!(status.current_anchor_id, updated_anchor_id);
+}
+
+#[tokio::test]
+async fn host_identity_anchor_rejects_invalid_authority_proof() {
+    let fixture = fixture().await;
+    let authority_issuer_seed = [0x72; 32];
+    let authority_issuer_did = did_key_for_seed(&authority_issuer_seed);
+    register_host_authority_service(&fixture, "service:host-authority", &authority_issuer_did)
+        .await;
+    register_anchor_type(&fixture, "HostIdentityAnchor").await;
+
+    let now = now_unix();
+    let authority_seed = [0x35; 32];
+    let target_seed = [0x36; 32];
+    let authority_hkb = test_host_key_binding(
+        &authority_seed,
+        [0x45; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x46; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let mut binding = test_host_binding(
+        &authority_issuer_seed,
+        &authority_hkb,
+        &authority_seed,
+        &target_hkb,
+        &target_seed,
+        now,
+    );
+    binding.authority_proof.data["signature"] = json!("00".repeat(64));
+    let anchor = test_initial_host_identity_anchor(&target_hkb, &target_seed, binding);
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "register_host_identity_anchor",
+        "/host-identity-anchors",
+        serde_json::to_value(&anchor).unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[cfg(feature = "test-host-provider")]
+async fn fixture_with_host_binding_authority() -> (tempfile::TempDir, Fixture) {
+    use chain_sdk::did_sdk::host::{HostFingerprintProvider, MemoryHostSeedStore};
+
+    struct FixedProvider;
+
+    impl HostFingerprintProvider for FixedProvider {
+        fn provider_id(&self) -> &str {
+            "test.provider"
+        }
+
+        fn read(&self) -> Result<String, chain_sdk::did_sdk::DidSdkError> {
+            Ok("chain-owner-host-binding-test-fingerprint".into())
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let providers: Vec<Arc<dyn HostFingerprintProvider>> = vec![Arc::new(FixedProvider)];
+    let runtime = chain_sdk::HostRuntime::initialize_main_with_providers(
+        home.path(),
+        providers,
+        Arc::new(MemoryHostSeedStore::new()),
+    )
+    .await
+    .unwrap();
+    let authority = Arc::new(HostAuthority::new(runtime.context()));
+    let fixture = fixture_with_storage_and_host(
+        Some("11".repeat(32)),
+        "sqlite://:memory:",
+        Some((authority, home.path().to_path_buf())),
+    )
+    .await;
+    (home, fixture)
+}
+
+#[cfg(feature = "test-host-provider")]
+#[tokio::test]
+async fn service_host_binding_issuance_status_and_initial_anchor_flow() {
+    let (_home, fixture) = fixture_with_host_binding_authority().await;
+    register_anchor_type(&fixture, "HostIdentityAnchor").await;
+    let now = now_unix();
+    let target_seed = [0x52; 32];
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x53; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let offer_body = json!({
+        "service_id": DEFAULT_SERVICE_ID,
+        "host_id": target_hkb.host_id,
+        "initial_host_key_binding_hash": target_hkb.binding_hash(),
+        "initial_hkb_generation": target_hkb.generation,
+    });
+
+    let unauthorized = post(
+        &fixture,
+        &fixture.issuer,
+        "offer_service_host_binding",
+        "/service-host-bindings/offer",
+        offer_body.clone(),
+    )
+    .await;
+    assert_eq!(unauthorized.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let offer = post(
+        &fixture,
+        &fixture.owner,
+        "offer_service_host_binding",
+        "/service-host-bindings/offer",
+        offer_body,
+    )
+    .await;
+    assert_eq!(offer.status(), reqwest::StatusCode::OK);
+    let offer: Value = offer.json().await.unwrap();
+    let claims: HostBindingClaims = serde_json::from_value(offer["claims"].clone()).unwrap();
+    assert_eq!(claims.subject_kind, "service");
+    assert_eq!(claims.subject_id, DEFAULT_SERVICE_ID);
+    assert_eq!(claims.issuer, signer_did(0x11));
+    assert_eq!(
+        claims.initial_host_key_binding_hash,
+        target_hkb.binding_hash()
+    );
+    let host_ref_response = reqwest::get(format!("{}/host-authority", fixture.base))
+        .await
+        .unwrap();
+    assert_eq!(host_ref_response.status(), reqwest::StatusCode::OK);
+    let host_ref: Value = host_ref_response.json().await.unwrap();
+    let authority_host_ref: HostRef = serde_json::from_value(host_ref["host_ref"].clone()).unwrap();
+    assert_eq!(claims.issuer_host, authority_host_ref);
+
+    let claims_input = claims.signing_input().unwrap();
+    let host_acceptance = test_host_execution_proof(
+        &target_hkb,
+        &target_seed,
+        HOST_BINDING_ACCEPT_PURPOSE,
+        &claims_input,
+        0x54,
+    );
+    let issue = post(
+        &fixture,
+        &fixture.owner,
+        "issue_service_host_binding",
+        "/service-host-bindings",
+        json!({"claims": claims, "host_acceptance": host_acceptance}),
+    )
+    .await;
+    assert_eq!(issue.status(), reqwest::StatusCode::OK);
+    let binding: PrincipalHostBinding = issue.json().await.unwrap();
+    assert_eq!(binding.claims.subject_kind, "service");
+    assert_eq!(binding.claims.subject_id, DEFAULT_SERVICE_ID);
+    assert_eq!(binding.claims.issuer, signer_did(0x11));
+    binding
+        .verify_did_key_authority_signature(&claims_input)
+        .unwrap();
+    let binding_hash = binding.binding_hash().unwrap();
+    let status_response = reqwest::get(format!(
+        "{}/service-host-bindings/{binding_hash}/status",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    assert_eq!(status_response.status(), reqwest::StatusCode::OK);
+    let status: Value = status_response.json().await.unwrap();
+    assert_eq!(status["state"], "active");
+
+    let anchor = test_initial_host_identity_anchor(&target_hkb, &target_seed, binding);
+    let registration = post(
+        &fixture,
+        &fixture.owner,
+        "register_host_identity_anchor",
+        "/host-identity-anchors",
+        serde_json::to_value(&anchor).unwrap(),
+    )
+    .await;
+    assert_eq!(registration.status(), reqwest::StatusCode::CREATED);
+
+    let revoke = post(
+        &fixture,
+        &fixture.owner,
+        "revoke_service_host_binding",
+        &format!("/service-host-bindings/{binding_hash}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(revoke.status(), reqwest::StatusCode::OK);
+    let revoked: Value = revoke.json().await.unwrap();
+    assert_eq!(revoked["state"], "revoked");
+    let status_after = reqwest::get(format!(
+        "{}/service-host-bindings/{binding_hash}/status",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    let status_after: Value = status_after.json().await.unwrap();
+    assert_eq!(status_after["state"], "revoked");
+
+    let audit: Value = reqwest::get(format!("{}/audit-log?limit=100", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let operations: Vec<&str> = audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["operation"].as_str())
+        .collect();
+    assert!(operations.contains(&"issue_service_host_binding"));
+    assert!(operations.contains(&"revoke_service_host_binding"));
+}
+
+#[cfg(feature = "test-host-provider")]
+#[tokio::test]
+async fn service_host_binding_survives_snapshot_and_restore() {
+    let (_home, fixture) = fixture_with_host_binding_authority().await;
+    let now = now_unix();
+    let target_seed = [0x71; 32];
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x72; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let binding = issue_service_host_binding_for(&fixture, &target_hkb, &target_seed).await;
+    let binding_hash = binding.binding_hash().unwrap();
+    let client = reqwest::Client::new();
+    let snapshot: Value = client
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot["state"]["host_bindings"][binding_hash.as_str()]["state"],
+        "active"
+    );
+
+    let revoke = post(
+        &fixture,
+        &fixture.owner,
+        "revoke_service_host_binding",
+        &format!("/service-host-bindings/{binding_hash}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(revoke.status(), reqwest::StatusCode::OK);
+
+    let restore = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&snapshot)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        restore.status().is_success(),
+        "restore failed: {}",
+        restore.status()
+    );
+    let status: Value = reqwest::get(format!(
+        "{}/service-host-bindings/{binding_hash}/status",
+        fixture.base
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(status["state"], "active");
+
+    let mut tampered = snapshot.clone();
+    tampered["state"]["host_bindings"][binding_hash.as_str()]["state"] = json!("revoked");
+    let response = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&tampered)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+#[cfg(feature = "test-host-provider")]
+#[tokio::test]
+async fn revoking_service_revokes_its_active_service_host_bindings() {
+    let (_home, fixture) = fixture_with_host_binding_authority().await;
+    let now = now_unix();
+    let target_seed = [0x73; 32];
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x74; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let binding = issue_service_host_binding_for(&fixture, &target_hkb, &target_seed).await;
+    let binding_hash = binding.binding_hash().unwrap();
+    let revoke = post(
+        &fixture,
+        &fixture.owner,
+        "revoke_service",
+        &format!("/services/{DEFAULT_SERVICE_ID}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert!(revoke.status().is_success());
+
+    let snapshot: Value = reqwest::Client::new()
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let record = &snapshot["state"]["host_bindings"][binding_hash.as_str()];
+    assert_eq!(record["state"], "revoked");
+    assert!(record["revoked_at"].as_u64().is_some());
+}
+
+#[cfg(feature = "test-host-provider")]
+async fn issue_service_host_binding_for(
+    fixture: &Fixture,
+    target_hkb: &HostKeyBinding,
+    target_seed: &[u8; 32],
+) -> PrincipalHostBinding {
+    let offer = post(
+        fixture,
+        &fixture.owner,
+        "offer_service_host_binding",
+        "/service-host-bindings/offer",
+        json!({
+            "service_id": DEFAULT_SERVICE_ID,
+            "host_id": target_hkb.host_id,
+            "initial_host_key_binding_hash": target_hkb.binding_hash(),
+            "initial_hkb_generation": target_hkb.generation,
+        }),
+    )
+    .await;
+    assert_eq!(offer.status(), reqwest::StatusCode::OK);
+    let offer: Value = offer.json().await.unwrap();
+    let claims: HostBindingClaims = serde_json::from_value(offer["claims"].clone()).unwrap();
+    let claims_input = claims.signing_input().unwrap();
+    let host_acceptance = test_host_execution_proof(
+        target_hkb,
+        target_seed,
+        HOST_BINDING_ACCEPT_PURPOSE,
+        &claims_input,
+        0x55,
+    );
+    let issue = post(
+        fixture,
+        &fixture.owner,
+        "issue_service_host_binding",
+        "/service-host-bindings",
+        json!({"claims": claims, "host_acceptance": host_acceptance}),
+    )
+    .await;
+    assert_eq!(issue.status(), reqwest::StatusCode::OK);
+    issue.json().await.unwrap()
+}
+
+#[cfg(feature = "test-host-provider")]
+#[tokio::test]
+async fn revoked_service_host_binding_cannot_anchor_a_new_host() {
+    let (_home, fixture) = fixture_with_host_binding_authority().await;
+    register_anchor_type(&fixture, "HostIdentityAnchor").await;
+    let now = now_unix();
+    let target_seed = [0x61; 32];
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x62; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let binding = issue_service_host_binding_for(&fixture, &target_hkb, &target_seed).await;
+    let binding_hash = binding.binding_hash().unwrap();
+    let revoke = post(
+        &fixture,
+        &fixture.owner,
+        "revoke_service_host_binding",
+        &format!("/service-host-bindings/{binding_hash}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(revoke.status(), reqwest::StatusCode::OK);
+
+    let anchor = test_initial_host_identity_anchor(&target_hkb, &target_seed, binding);
+    let registration = post(
+        &fixture,
+        &fixture.owner,
+        "register_host_identity_anchor",
+        "/host-identity-anchors",
+        serde_json::to_value(&anchor).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        registration.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let error: Value = registration.json().await.unwrap();
+    assert_eq!(error["code"], "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE");
+}
+
+#[cfg(feature = "test-host-provider")]
+async fn offer_participant_host_binding_claims(
+    fixture: &Fixture,
+    participant_id: u32,
+    target_hkb: &HostKeyBinding,
+) -> HostBindingClaims {
+    let offer = post(
+        fixture,
+        &fixture.owner,
+        "offer_participant_host_binding",
+        "/participant-host-bindings/offer",
+        json!({
+            "participant_id": participant_id,
+            "host_id": target_hkb.host_id,
+            "initial_host_key_binding_hash": target_hkb.binding_hash(),
+            "initial_hkb_generation": target_hkb.generation,
+        }),
+    )
+    .await;
+    assert_eq!(offer.status(), reqwest::StatusCode::OK);
+    let offer: Value = offer.json().await.unwrap();
+    serde_json::from_value(offer["claims"].clone()).unwrap()
+}
+
+#[cfg(feature = "test-host-provider")]
+async fn issue_participant_host_binding_for(
+    fixture: &Fixture,
+    participant_id: u32,
+    target_hkb: &HostKeyBinding,
+    target_seed: &[u8; 32],
+) -> PrincipalHostBinding {
+    let claims = offer_participant_host_binding_claims(fixture, participant_id, target_hkb).await;
+    let claims_input = claims.signing_input().unwrap();
+    let host_acceptance = test_host_execution_proof(
+        target_hkb,
+        target_seed,
+        HOST_BINDING_ACCEPT_PURPOSE,
+        &claims_input,
+        0x56,
+    );
+    let issue = post(
+        fixture,
+        &fixture.owner,
+        "issue_participant_host_binding",
+        "/participant-host-bindings",
+        json!({"claims": claims, "host_acceptance": host_acceptance}),
+    )
+    .await;
+    assert_eq!(issue.status(), reqwest::StatusCode::OK);
+    issue.json().await.unwrap()
+}
+
+#[cfg(feature = "test-host-provider")]
+#[tokio::test]
+async fn participant_host_binding_requires_root_for_offer_issue_and_revoke() {
+    let (_home, fixture) = fixture_with_host_binding_authority().await;
+    let now = now_unix();
+    let target_seed = [0x81; 32];
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x82; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let offer_body = json!({
+        "participant_id": 1,
+        "host_id": target_hkb.host_id,
+        "initial_host_key_binding_hash": target_hkb.binding_hash(),
+        "initial_hkb_generation": target_hkb.generation,
+    });
+    let unauthorized_offer = post(
+        &fixture,
+        &fixture.issuer,
+        "offer_participant_host_binding",
+        "/participant-host-bindings/offer",
+        offer_body,
+    )
+    .await;
+    assert_eq!(unauthorized_offer.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let claims = offer_participant_host_binding_claims(&fixture, 1, &target_hkb).await;
+    assert_eq!(claims.subject_kind, "participant");
+    assert_eq!(claims.subject_id, "1");
+    assert_eq!(claims.issuer, signer_did(0x11));
+    assert_eq!(
+        claims.initial_host_key_binding_hash,
+        target_hkb.binding_hash()
+    );
+    let claims_input = claims.signing_input().unwrap();
+    let host_acceptance = test_host_execution_proof(
+        &target_hkb,
+        &target_seed,
+        HOST_BINDING_ACCEPT_PURPOSE,
+        &claims_input,
+        0x91,
+    );
+    let unauthorized_issue = post(
+        &fixture,
+        &fixture.issuer,
+        "issue_participant_host_binding",
+        "/participant-host-bindings",
+        json!({"claims": claims, "host_acceptance": host_acceptance.clone()}),
+    )
+    .await;
+    assert_eq!(unauthorized_issue.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let issue = post(
+        &fixture,
+        &fixture.owner,
+        "issue_participant_host_binding",
+        "/participant-host-bindings",
+        json!({"claims": claims, "host_acceptance": host_acceptance}),
+    )
+    .await;
+    assert_eq!(issue.status(), reqwest::StatusCode::OK);
+    let binding: PrincipalHostBinding = issue.json().await.unwrap();
+    let binding_hash = binding.binding_hash().unwrap();
+    let status: Value = reqwest::get(format!(
+        "{}/participant-host-bindings/{binding_hash}/status",
+        fixture.base
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(status["state"], "active");
+
+    let unauthorized_revoke = post(
+        &fixture,
+        &fixture.issuer,
+        "revoke_participant_host_binding",
+        &format!("/participant-host-bindings/{binding_hash}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(unauthorized_revoke.status(), reqwest::StatusCode::FORBIDDEN);
+    let revoke = post(
+        &fixture,
+        &fixture.owner,
+        "revoke_participant_host_binding",
+        &format!("/participant-host-bindings/{binding_hash}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(revoke.status(), reqwest::StatusCode::OK);
+    let revoked: Value = revoke.json().await.unwrap();
+    assert_eq!(revoked["state"], "revoked");
+    let status: Value = reqwest::get(format!(
+        "{}/participant-host-bindings/{binding_hash}/status",
+        fixture.base
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(status["state"], "revoked");
+
+    let audit: Value = reqwest::get(format!("{}/audit-log?limit=100", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let operations: Vec<&str> = audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["operation"].as_str())
+        .collect();
+    assert!(operations.contains(&"issue_participant_host_binding"));
+    assert!(operations.contains(&"revoke_participant_host_binding"));
+}
+
+#[cfg(feature = "test-host-provider")]
+#[tokio::test]
+async fn participant_host_binding_initial_anchor_flow() {
+    let (_home, fixture) = fixture_with_host_binding_authority().await;
+    register_anchor_type(&fixture, "HostIdentityAnchor").await;
+    let now = now_unix();
+    let target_seed = [0x83; 32];
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x84; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let binding = issue_participant_host_binding_for(&fixture, 1, &target_hkb, &target_seed).await;
+    assert_eq!(binding.claims.subject_kind, "participant");
+    assert_eq!(binding.claims.subject_id, "1");
+    let anchor = test_initial_host_identity_anchor(&target_hkb, &target_seed, binding);
+    let registration = post(
+        &fixture,
+        &fixture.owner,
+        "register_host_identity_anchor",
+        "/host-identity-anchors",
+        serde_json::to_value(&anchor).unwrap(),
+    )
+    .await;
+    assert_eq!(registration.status(), reqwest::StatusCode::CREATED);
+}
+
+#[cfg(feature = "test-host-provider")]
+#[tokio::test]
+async fn revoked_participant_host_binding_cannot_anchor_a_new_host() {
+    let (_home, fixture) = fixture_with_host_binding_authority().await;
+    register_anchor_type(&fixture, "HostIdentityAnchor").await;
+    let now = now_unix();
+    let target_seed = [0x85; 32];
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x86; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let binding = issue_participant_host_binding_for(&fixture, 1, &target_hkb, &target_seed).await;
+    let binding_hash = binding.binding_hash().unwrap();
+    let revoke = post(
+        &fixture,
+        &fixture.owner,
+        "revoke_participant_host_binding",
+        &format!("/participant-host-bindings/{binding_hash}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(revoke.status(), reqwest::StatusCode::OK);
+
+    let anchor = test_initial_host_identity_anchor(&target_hkb, &target_seed, binding);
+    let registration = post(
+        &fixture,
+        &fixture.owner,
+        "register_host_identity_anchor",
+        "/host-identity-anchors",
+        serde_json::to_value(&anchor).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        registration.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let error: Value = registration.json().await.unwrap();
+    assert_eq!(error["code"], "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE");
+}
+
+#[cfg(feature = "test-host-provider")]
+#[tokio::test]
+async fn deactivating_participant_revokes_its_host_bindings() {
+    let (_home, fixture) = fixture_with_host_binding_authority().await;
+    let now = now_unix();
+    let target_seed = [0x87; 32];
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x88; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let binding = issue_participant_host_binding_for(&fixture, 1, &target_hkb, &target_seed).await;
+    let binding_hash = binding.binding_hash().unwrap();
+    let deactivate = post(
+        &fixture,
+        &fixture.owner,
+        "deactivate_participant",
+        "/participants/1/deactivate",
+        json!({}),
+    )
+    .await;
+    assert_eq!(deactivate.status(), reqwest::StatusCode::OK);
+
+    let status: Value = reqwest::get(format!(
+        "{}/participant-host-bindings/{binding_hash}/status",
+        fixture.base
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(status["state"], "revoked");
+    let snapshot: Value = reqwest::Client::new()
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot["state"]["host_bindings"][binding_hash.as_str()]["state"],
+        "revoked"
+    );
+    assert!(
+        snapshot["state"]["host_bindings"][binding_hash.as_str()]["revoked_at"]
+            .as_u64()
+            .is_some()
+    );
+
+    let offer_again = post(
+        &fixture,
+        &fixture.owner,
+        "offer_participant_host_binding",
+        "/participant-host-bindings/offer",
+        json!({
+            "participant_id": 1,
+            "host_id": target_hkb.host_id,
+            "initial_host_key_binding_hash": target_hkb.binding_hash(),
+            "initial_hkb_generation": target_hkb.generation,
+        }),
+    )
+    .await;
+    assert_eq!(offer_again.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = offer_again.json().await.unwrap();
+    assert_eq!(error["code"], "PARTICIPANT_INACTIVE");
+}
+
+#[cfg(feature = "test-host-provider")]
+#[tokio::test]
+async fn participant_host_binding_issue_rechecks_active_participant() {
+    let (_home, fixture) = fixture_with_host_binding_authority().await;
+    let now = now_unix();
+    let target_seed = [0x89; 32];
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x8a; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let claims = offer_participant_host_binding_claims(&fixture, 2, &target_hkb).await;
+    let claims_input = claims.signing_input().unwrap();
+    let host_acceptance = test_host_execution_proof(
+        &target_hkb,
+        &target_seed,
+        HOST_BINDING_ACCEPT_PURPOSE,
+        &claims_input,
+        0x92,
+    );
+    let deactivate = post(
+        &fixture,
+        &fixture.owner,
+        "deactivate_participant",
+        "/participants/2/deactivate",
+        json!({}),
+    )
+    .await;
+    assert_eq!(deactivate.status(), reqwest::StatusCode::OK);
+    let issue = post(
+        &fixture,
+        &fixture.owner,
+        "issue_participant_host_binding",
+        "/participant-host-bindings",
+        json!({"claims": claims, "host_acceptance": host_acceptance}),
+    )
+    .await;
+    assert_eq!(issue.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = issue.json().await.unwrap();
+    assert_eq!(error["code"], "PARTICIPANT_INACTIVE");
+}
+
+#[cfg(feature = "test-host-provider")]
+#[tokio::test]
+async fn participant_host_binding_rejects_noncanonical_subject_id() {
+    let (_home, fixture) = fixture_with_host_binding_authority().await;
+    let now = now_unix();
+    let target_seed = [0x8b; 32];
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x8c; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let mut claims = offer_participant_host_binding_claims(&fixture, 1, &target_hkb).await;
+    claims.subject_id = "01".into();
+    let claims_input = claims.signing_input().unwrap();
+    let host_acceptance = test_host_execution_proof(
+        &target_hkb,
+        &target_seed,
+        HOST_BINDING_ACCEPT_PURPOSE,
+        &claims_input,
+        0x93,
+    );
+    let issue = post(
+        &fixture,
+        &fixture.owner,
+        "issue_participant_host_binding",
+        "/participant-host-bindings",
+        json!({"claims": claims, "host_acceptance": host_acceptance}),
+    )
+    .await;
+    assert_eq!(issue.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let error: Value = issue.json().await.unwrap();
+    assert_eq!(error["code"], "INVALID_HOST_BINDING");
+}
+
+#[tokio::test]
+async fn retired_anchor_types_reject_new_issuance_and_remain_readable() {
+    use chain_sdk::{AnchorRecord, AnchorType};
+
+    let fixture = fixture().await;
+    for anchor_type in [
+        json!({"kind": "DidDocument"}),
+        json!({"kind": "Warrant"}),
+        json!({"kind": "Delegation"}),
+        json!({"kind": "OrgMembership"}),
+        json!({"kind": "GatewayAccess"}),
+        json!({"kind": "Custom", "name": "Contract"}),
+    ] {
+        let register = post(
+            &fixture,
+            &fixture.owner,
+            "register_anchor_type",
+            "/anchor-types",
+            json!({"anchor_type": anchor_type.clone()}),
+        )
+        .await;
+        assert_eq!(register.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let error: Value = register.json().await.unwrap();
+        assert_eq!(error["code"], "ANCHOR_TYPE_UNSUPPORTED");
+
+        let create = post(
+            &fixture,
+            &fixture.owner,
+            "create_anchor",
+            "/anchors",
+            json!({
+                "anchor_type": anchor_type,
+                "payload_hash": format!("blake2b:{}", "0".repeat(64)),
+                "valid_until": 0,
+            }),
+        )
+        .await;
+        assert_eq!(create.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let error: Value = create.json().await.unwrap();
+        assert_eq!(error["code"], "ANCHOR_TYPE_UNSUPPORTED");
+    }
+
+    let anchor_id = format!("0x{}", "f".repeat(64));
+    let now = now_unix();
+    fixture.state.state.write().await.anchors.insert(
+        anchor_id.clone(),
+        AnchorRecord {
+            anchor_id: anchor_id.clone(),
+            anchor_type: AnchorType::Warrant,
+            submitter_id: 0,
+            issuer_did: signer_did(0x11),
+            delegated_by_did: None,
+            payload_hash: format!("blake2b:{}", "a".repeat(64)),
+            revoked: false,
+            created_at: now,
+            valid_until: now + 3_600,
+            subject: None,
+            public_payload: None,
+            service_id: None,
+        },
+    );
+
+    let read = reqwest::get(format!("{}/anchors/{anchor_id}", fixture.base))
+        .await
+        .unwrap();
+    assert_eq!(read.status(), reqwest::StatusCode::OK);
+
+    let renew = post(
+        &fixture,
+        &fixture.owner,
+        "renew_anchor",
+        &format!("/anchors/{anchor_id}/renew"),
+        json!({"new_valid_until": now + 7_200}),
+    )
+    .await;
+    assert_eq!(renew.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let error: Value = renew.json().await.unwrap();
+    assert_eq!(error["code"], "ANCHOR_TYPE_UNSUPPORTED");
 }

@@ -156,4 +156,27 @@ async fn mock_service_registry_admin_flow() {
         identity.issuer_did.as_ref().unwrap().state,
         chain_sdk::ServiceDidState::Revoked
     );
+    let unsupported = sdk
+        .offer_service_host_binding(
+            "service:base",
+            &format!("host_{}", "0".repeat(64)),
+            &format!("blake2b:{}", "1".repeat(64)),
+            1,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(unsupported, ChainOwnerError::Unsupported(_)));
+    let unsupported_participant = sdk
+        .offer_participant_host_binding(
+            1,
+            &format!("host_{}", "0".repeat(64)),
+            &format!("blake2b:{}", "1".repeat(64)),
+            1,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        unsupported_participant,
+        ChainOwnerError::Unsupported(_)
+    ));
 }

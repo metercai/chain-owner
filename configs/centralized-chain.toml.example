@@ -53,3 +53,24 @@ allowed_vc_types = []
 seed_hex = ""
 seed_env = "CENTRALIZED_ATTESTATION_SEED"
 key_id = ""
+
+[host]
+# The chain-owner service's own process Host identity. Disabled by default; the
+# home must already exist and is never auto-created. Use mode = "initialize"
+# only for the explicit first boot, then switch to "open"; existing-state boot
+# never implicitly re-creates a Host.
+# enabled = false
+# home = "/var/lib/chain-owner/host"
+# mode = "open"                           # open | initialize
+
+[host_bindings]
+# Service and Participant HostBinding issuance by the chain-owner authority
+# (Participant issuance/revocation is root-only).
+# Requires [host].enabled = true and a configured [attestation] signer (the
+# chain-owner service Ed25519 key is the current Service/Participant HostBinding
+# authority signer in the development/test build). Current development/test uses
+# the attestation signer (A) and stores records in primary State (S1). Production
+# targets are dedicated Service/governance authority keys (B) and a separate
+# authority state with snapshot v3/audit (S2); both are not implemented.
+# Default off.
+enabled = false

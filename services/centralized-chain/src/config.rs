@@ -41,6 +41,10 @@ pub struct ServiceConfig {
     pub policy: PolicySection,
     /// G8 service attestation signer.
     pub attestation: AttestationSection,
+    /// Chain-owner service's own process Host identity.
+    pub host: HostSection,
+    /// Chain-owner service HostBinding authority issuance (Service HostBindings).
+    pub host_bindings: HostBindingsSection,
 }
 
 /// `[service]`.
@@ -57,6 +61,37 @@ pub struct ServiceSection {
     pub admin_token_env: String,
     /// Maximum request body size.
     pub max_body_bytes: usize,
+}
+
+/// How the chain-owner service Host main obtains its runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostMode {
+    /// Open an already-initialized Host home. Missing/corrupt state fails closed.
+    #[default]
+    Open,
+    /// Explicit one-time initialization of an empty Host home. Fails if state/seed exists.
+    Initialize,
+}
+
+/// `[host]` — chain-owner service Host main/home.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HostSection {
+    /// Whether this process runs a Host main/context.
+    pub enabled: bool,
+    /// Explicit existing host home. Never inferred or auto-created.
+    pub home: PathBuf,
+    /// Explicit open/initialize mode.
+    pub mode: HostMode,
+}
+
+/// `[host_bindings]` — chain-owner service-issued HostBinding authority.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(default)]
+pub struct HostBindingsSection {
+    /// Enable Service HostBinding offer/issue/status handling by this service.
+    pub enabled: bool,
 }
 
 /// `[storage]`.
@@ -277,6 +312,16 @@ impl ServiceConfig {
         if self.service.max_body_bytes == 0 {
             return Err(crate::error::ApiError::config(
                 "service.max_body_bytes must be greater than zero",
+            ));
+        }
+        if self.host.enabled && self.host.home.as_os_str().is_empty() {
+            return Err(crate::error::ApiError::config(
+                "host.home is required when [host].enabled = true",
+            ));
+        }
+        if self.host_bindings.enabled && !self.host.enabled {
+            return Err(crate::error::ApiError::config(
+                "host_bindings.enabled requires host.enabled = true",
             ));
         }
         if self.storage.backend != "sqlite" {

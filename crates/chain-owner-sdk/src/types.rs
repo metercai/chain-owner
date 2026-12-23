@@ -213,3 +213,19 @@ pub struct ServiceRegistryRecord {
     /// Current issuer DID, if any.
     pub issuer_did: Option<String>,
 }
+
+/// Public status of a chain-owner issued authority HostBinding record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostBindingStatus {
+    /// Binding hash (`blake2b:<64 lowercase hex>`).
+    pub binding_hash: String,
+    /// `active`, `revoked` or `expired`.
+    pub state: String,
+    /// Optional validity end (Unix seconds).
+    pub valid_until: Option<u64>,
+    /// Revocation time (Unix seconds), if revoked.
+    pub revoked_at: Option<u64>,
+}
+
+/// Backward-compatible alias for [`HostBindingStatus`].
+pub type ServiceHostBindingStatus = HostBindingStatus;

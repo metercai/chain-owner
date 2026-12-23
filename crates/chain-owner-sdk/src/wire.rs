@@ -1,5 +1,6 @@
 //! HTTP wire DTOs shared by the client and the centralized service.
 
+use chain_sdk::did_sdk::host::{HostBindingClaims, HostExecutionProof};
 use chain_sdk::{
     AnchorType, BusinessType, ChainRole, SelfIdentityBinding, ServiceDidRole, ServiceKind,
 };
@@ -144,3 +145,51 @@ pub struct RegisterServiceDidBody {
     /// Unified `SelfIdentityBinding-v1` credential.
     pub credential: SelfIdentityBinding,
 }
+
+/// `POST /service-host-bindings/offer` body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceHostBindingOfferBody {
+    /// Target ServiceID.
+    pub service_id: String,
+    /// Target HostID.
+    pub host_id: String,
+    /// Initial HostKeyBinding hash pinned by the authority binding.
+    pub initial_host_key_binding_hash: String,
+    /// Initial HostKeyBinding generation pinned by the authority binding.
+    pub initial_hkb_generation: u64,
+}
+
+/// `POST /participant-host-bindings/offer` body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParticipantHostBindingOfferBody {
+    /// Target participant id.
+    pub participant_id: u32,
+    /// Target HostID.
+    pub host_id: String,
+    /// Initial HostKeyBinding hash pinned by the authority binding.
+    pub initial_host_key_binding_hash: String,
+    /// Initial HostKeyBinding generation pinned by the authority binding.
+    pub initial_hkb_generation: u64,
+}
+
+/// `POST /service-host-bindings|participant-host-bindings/offer` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostBindingOfferResponse {
+    /// Unsigned claims proposed by the authority.
+    pub claims: HostBindingClaims,
+}
+
+/// Backward-compatible alias for [`HostBindingOfferResponse`].
+pub type ServiceHostBindingOfferResponse = HostBindingOfferResponse;
+
+/// `POST /service-host-bindings|participant-host-bindings` body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostBindingIssueBody {
+    /// Authority-proposed claims.
+    pub claims: HostBindingClaims,
+    /// Host acceptance proof over the canonical claims input.
+    pub host_acceptance: HostExecutionProof,
+}
+
+/// Backward-compatible alias for [`HostBindingIssueBody`].
+pub type ServiceHostBindingIssueBody = HostBindingIssueBody;

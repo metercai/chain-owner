@@ -20,6 +20,9 @@ mod db;
 mod error;
 #[allow(dead_code)]
 mod events;
+mod host_authority;
+#[allow(dead_code)]
+mod host_identity;
 #[allow(dead_code)]
 mod state;
 
@@ -28,8 +31,11 @@ use std::sync::Arc;
 use axum::Router;
 
 pub use app::AppState;
-pub use config::{GenesisParticipant, GenesisSection, ServiceConfig};
+pub use config::{
+    GenesisParticipant, GenesisSection, HostBindingsSection, HostMode, HostSection, ServiceConfig,
+};
 pub use error::ApiError;
+pub use host_authority::HostAuthority;
 
 /// Build the service router.
 pub fn router(state: Arc<AppState>) -> Router {
@@ -86,5 +92,130 @@ mod tests {
         assert_eq!(value["healthy"], true);
         assert_eq!(value["mode"], "centralized");
         assert_eq!(value["next_participant_id"], 1);
+    }
+
+    #[tokio::test]
+    async fn host_authority_is_unavailable_without_a_configured_host() {
+        let state = AppState::new(test_config()).unwrap();
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/host-authority")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["code"], "HOST_AUTHORITY_UNAVAILABLE");
+    }
+
+    #[test]
+    fn host_config_requires_explicit_home_and_parses_mode() {
+        let mut config = test_config();
+        config.host.enabled = true;
+        assert!(config.validate().is_err());
+        config.host.home = std::path::PathBuf::from("/tmp/chain-owner-host");
+        config.host.mode = HostMode::Initialize;
+        config.validate().expect("host config with explicit home");
+
+        let parsed: ServiceConfig = toml::from_str(
+            r#"
+[host]
+enabled = true
+home = "/tmp/chain-owner-host"
+mode = "open"
+"#,
+        )
+        .expect("parse [host]");
+        assert!(parsed.host.enabled);
+        assert_eq!(parsed.host.mode, HostMode::Open);
+    }
+
+    #[test]
+    fn host_bindings_config_requires_a_host_identity() {
+        let mut config = test_config();
+        config.host_bindings.enabled = true;
+        assert!(config.validate().is_err());
+        config.host.enabled = true;
+        config.host.home = std::path::PathBuf::from("/tmp/chain-owner-host");
+        config.validate().expect("host bindings with host config");
+    }
+
+    #[test]
+    fn host_bindings_startup_requires_a_loaded_host_identity() {
+        let mut config = test_config();
+        config.host.enabled = true;
+        config.host.home = std::path::PathBuf::from("/tmp/chain-owner-host");
+        config.host_bindings.enabled = true;
+        config.attestation.seed_hex = "11".repeat(32);
+        let result = AppState::new(config);
+        assert!(result.is_err());
+        let error = result.err().unwrap();
+        assert_eq!(error.code, "CONFIG");
+        assert!(error.message.contains("Host identity"), "{}", error.message);
+    }
+
+    #[tokio::test]
+    async fn host_authority_config_is_opt_in_and_requires_home() {
+        let disabled = HostSection::default();
+        assert!(
+            HostAuthority::from_config(&disabled)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let enabled = HostSection {
+            enabled: true,
+            home: std::path::PathBuf::new(),
+            mode: HostMode::Open,
+        };
+        assert!(HostAuthority::from_config(&enabled).await.is_err());
+    }
+
+    #[cfg(feature = "test-host-provider")]
+    #[tokio::test]
+    async fn host_authority_endpoint_reports_the_chain_owner_host_ref() {
+        use chain_sdk::did_sdk::host::{HostFingerprintProvider, MemoryHostSeedStore};
+
+        struct FixedProvider;
+
+        impl HostFingerprintProvider for FixedProvider {
+            fn provider_id(&self) -> &str {
+                "test.provider"
+            }
+
+            fn read(&self) -> Result<String, chain_sdk::did_sdk::DidSdkError> {
+                Ok("chain-owner-test-fingerprint".into())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let providers: Vec<Arc<dyn HostFingerprintProvider>> = vec![Arc::new(FixedProvider)];
+        let runtime = chain_sdk::HostRuntime::initialize_main_with_providers(
+            directory.path(),
+            providers,
+            Arc::new(MemoryHostSeedStore::new()),
+        )
+        .await
+        .unwrap();
+        let authority = Arc::new(HostAuthority::new(runtime.context()));
+        let expected = authority.host_ref();
+        let state = AppState::new_with_host_authority(test_config(), Some(authority)).unwrap();
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/host-authority")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["host_ref"], serde_json::to_value(expected).unwrap());
     }
 }

@@ -7,12 +7,17 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chain_owner_sdk::{
-    AnchorType, ChainOwnerConfig, ChainOwnerError, ChainOwnerSdk, ChainRole,
+    AnchorType, ChainOwnerConfig, ChainOwnerError, ChainOwnerSdk, ChainRole, HostBindingStatus,
     build_centralized_chain_owner_sdk_with_vault,
+};
+use chain_sdk::did_sdk::host::{
+    HOST_BINDING_ACCEPT_PURPOSE, HOST_BINDING_ISSUE_PURPOSE, HOST_EXECUTION_PROOF_PROFILE,
+    HOST_PRINCIPAL_BINDING_PROFILE, HostBindingAuthorityProof, HostBindingClaims, HostBindingState,
+    HostExecutionProof, HostRef, PrincipalHostBinding,
 };
 use chain_sdk::keyvault_core::{KeyAlgorithm, KeyNamespace, KeyVault, MemoryKeystore, PublicKey};
 use serde_json::json;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const ALICE: &str = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
@@ -149,6 +154,61 @@ fn verify_request(request: &wiremock::Request, public: &[u8; 32], op: &str) -> s
         public, &payload, &signature
     ));
     body
+}
+
+fn sample_host_ref() -> HostRef {
+    HostRef {
+        host_id: format!("host_{}", "0".repeat(64)),
+        host_did: "did:key:test-host".into(),
+        host_key_binding_hash: format!("blake2b:{}", "1".repeat(64)),
+        generation: 1,
+    }
+}
+
+fn sample_host_binding_claims(host_ref: &HostRef) -> HostBindingClaims {
+    HostBindingClaims {
+        issuer: "did:key:test-authority".into(),
+        subject_kind: "service".into(),
+        subject_id: "service:base".into(),
+        host_id: host_ref.host_id.clone(),
+        role: None,
+        scope: None,
+        workspace: None,
+        valid_from: 1_700_000_000,
+        valid_until: None,
+        binding_state: HostBindingState::Active,
+        initial_host_key_binding_hash: format!("blake2b:{}", "2".repeat(64)),
+        initial_hkb_generation: 1,
+        issuer_host: host_ref.clone(),
+    }
+}
+
+fn sample_host_proof(host_ref: &HostRef, purpose: &str) -> HostExecutionProof {
+    HostExecutionProof {
+        profile: HOST_EXECUTION_PROOF_PROFILE.into(),
+        purpose: purpose.into(),
+        payload_hash: format!("blake2b:{}", "3".repeat(64)),
+        host_id: host_ref.host_id.clone(),
+        host_did: host_ref.host_did.clone(),
+        host_key_binding_hash: host_ref.host_key_binding_hash.clone(),
+        generation: host_ref.generation,
+        issued_at: 1_700_000_000,
+        nonce: "4".repeat(64),
+        signature: Vec::new(),
+    }
+}
+
+fn sample_principal_host_binding(
+    claims: &HostBindingClaims,
+    host_acceptance: &HostExecutionProof,
+) -> PrincipalHostBinding {
+    PrincipalHostBinding {
+        profile: HOST_PRINCIPAL_BINDING_PROFILE.into(),
+        claims: claims.clone(),
+        authority_proof: HostBindingAuthorityProof::did_key_ed25519(&claims.issuer, "00"),
+        issuer_host_proof: sample_host_proof(&claims.issuer_host, HOST_BINDING_ISSUE_PURPOSE),
+        host_acceptance: host_acceptance.clone(),
+    }
 }
 
 #[tokio::test]
@@ -319,4 +379,227 @@ async fn owner_identity_mismatch_is_rejected() {
         result,
         Err(ChainOwnerError::OwnerIdentityMismatch(_))
     ));
+}
+
+#[tokio::test]
+async fn service_host_binding_authority_requests_are_signed_and_parsed() {
+    let server = MockServer::start().await;
+    mount_owner(&server).await;
+    let authority_host = sample_host_ref();
+    let claims = sample_host_binding_claims(&authority_host);
+    let host_acceptance = sample_host_proof(&authority_host, HOST_BINDING_ACCEPT_PURPOSE);
+    let binding = sample_principal_host_binding(&claims, &host_acceptance);
+    let binding_hash = format!("blake2b:{}", "5".repeat(64));
+    let active = HostBindingStatus {
+        binding_hash: binding_hash.clone(),
+        state: "active".into(),
+        valid_until: None,
+        revoked_at: None,
+    };
+    let revoked = HostBindingStatus {
+        binding_hash: binding_hash.clone(),
+        state: "revoked".into(),
+        valid_until: None,
+        revoked_at: Some(1_700_000_001),
+    };
+
+    Mock::given(method("POST"))
+        .and(path("/service-host-bindings/offer"))
+        .and(header("x-chain-op", "offer_service_host_binding"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"claims": claims.clone()})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/service-host-bindings"))
+        .and(header("x-chain-op", "issue_service_host_binding"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(binding.clone())))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/service-host-bindings/{binding_hash}/status"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(active.clone())))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/service-host-bindings/{binding_hash}/revoke"
+        )))
+        .and(header("x-chain-op", "revoke_service_host_binding"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(revoked.clone())))
+        .mount(&server)
+        .await;
+
+    let (sdk, _, public) = sdk(&server).await;
+    let offered = sdk
+        .offer_service_host_binding(
+            "service:base",
+            &claims.host_id,
+            &claims.initial_host_key_binding_hash,
+            claims.initial_hkb_generation,
+        )
+        .await
+        .unwrap();
+    assert_eq!(offered, claims);
+    let issued = sdk
+        .issue_service_host_binding(&claims, &host_acceptance)
+        .await
+        .unwrap();
+    assert_eq!(issued, binding);
+    assert_eq!(
+        sdk.service_host_binding_status(&binding_hash)
+            .await
+            .unwrap(),
+        active
+    );
+    assert_eq!(
+        sdk.revoke_service_host_binding(&binding_hash)
+            .await
+            .unwrap(),
+        revoked
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    let offer_request = requests
+        .iter()
+        .find(|request| request.url.path() == "/service-host-bindings/offer")
+        .unwrap();
+    let body = verify_request(offer_request, &public, "offer_service_host_binding");
+    assert_eq!(body["service_id"], "service:base");
+    assert_eq!(body["host_id"], claims.host_id);
+    assert_eq!(body["initial_hkb_generation"], 1);
+    let issue_request = requests
+        .iter()
+        .find(|request| request.url.path() == "/service-host-bindings")
+        .unwrap();
+    let body = verify_request(issue_request, &public, "issue_service_host_binding");
+    assert_eq!(body["claims"]["subject_id"], "service:base");
+    assert!(body.get("host_acceptance").is_some());
+    let status_path = format!("/service-host-bindings/{binding_hash}/status");
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method == wiremock::http::Method::GET
+                && request.url.path() == status_path)
+    );
+    let revoke_path = format!("/service-host-bindings/{binding_hash}/revoke");
+    let revoke_request = requests
+        .iter()
+        .find(|request| request.url.path() == revoke_path)
+        .unwrap();
+    verify_request(revoke_request, &public, "revoke_service_host_binding");
+}
+
+#[tokio::test]
+async fn participant_host_binding_authority_requests_are_signed_and_parsed() {
+    let server = MockServer::start().await;
+    mount_owner(&server).await;
+    let authority_host = sample_host_ref();
+    let mut claims = sample_host_binding_claims(&authority_host);
+    claims.subject_kind = "participant".into();
+    claims.subject_id = "1".into();
+    let host_acceptance = sample_host_proof(&authority_host, HOST_BINDING_ACCEPT_PURPOSE);
+    let binding = sample_principal_host_binding(&claims, &host_acceptance);
+    let binding_hash = format!("blake2b:{}", "6".repeat(64));
+    let active = HostBindingStatus {
+        binding_hash: binding_hash.clone(),
+        state: "active".into(),
+        valid_until: None,
+        revoked_at: None,
+    };
+    let revoked = HostBindingStatus {
+        binding_hash: binding_hash.clone(),
+        state: "revoked".into(),
+        valid_until: None,
+        revoked_at: Some(1_700_000_001),
+    };
+
+    Mock::given(method("POST"))
+        .and(path("/participant-host-bindings/offer"))
+        .and(header("x-chain-op", "offer_participant_host_binding"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"claims": claims.clone()})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/participant-host-bindings"))
+        .and(header("x-chain-op", "issue_participant_host_binding"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(binding.clone())))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/participant-host-bindings/{binding_hash}/status"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(active.clone())))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/participant-host-bindings/{binding_hash}/revoke"
+        )))
+        .and(header("x-chain-op", "revoke_participant_host_binding"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!(revoked.clone())))
+        .mount(&server)
+        .await;
+
+    let (sdk, _, public) = sdk(&server).await;
+    let offered = sdk
+        .offer_participant_host_binding(
+            1,
+            &claims.host_id,
+            &claims.initial_host_key_binding_hash,
+            claims.initial_hkb_generation,
+        )
+        .await
+        .unwrap();
+    assert_eq!(offered, claims);
+    let issued = sdk
+        .issue_participant_host_binding(&claims, &host_acceptance)
+        .await
+        .unwrap();
+    assert_eq!(issued, binding);
+    assert_eq!(
+        sdk.participant_host_binding_status(&binding_hash)
+            .await
+            .unwrap(),
+        active
+    );
+    assert_eq!(
+        sdk.revoke_participant_host_binding(&binding_hash)
+            .await
+            .unwrap(),
+        revoked
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    let offer_request = requests
+        .iter()
+        .find(|request| request.url.path() == "/participant-host-bindings/offer")
+        .unwrap();
+    let body = verify_request(offer_request, &public, "offer_participant_host_binding");
+    assert_eq!(body["participant_id"], 1);
+    assert_eq!(body["host_id"], claims.host_id);
+    assert_eq!(body["initial_hkb_generation"], 1);
+    let issue_request = requests
+        .iter()
+        .find(|request| request.url.path() == "/participant-host-bindings")
+        .unwrap();
+    let body = verify_request(issue_request, &public, "issue_participant_host_binding");
+    assert_eq!(body["claims"]["subject_kind"], "participant");
+    assert_eq!(body["claims"]["subject_id"], "1");
+    assert!(body.get("host_acceptance").is_some());
+    let status_path = format!("/participant-host-bindings/{binding_hash}/status");
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.method == wiremock::http::Method::GET
+                && request.url.path() == status_path)
+    );
+    let revoke_path = format!("/participant-host-bindings/{binding_hash}/revoke");
+    let revoke_request = requests
+        .iter()
+        .find(|request| request.url.path() == revoke_path)
+        .unwrap();
+    verify_request(revoke_request, &public, "revoke_participant_host_binding");
 }

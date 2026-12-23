@@ -138,6 +138,54 @@ pub trait ServiceRegistryAdmin: Send + Sync {
         &self,
         service_id: &str,
     ) -> Result<chain_sdk::ServiceIdentity, ChainOwnerError>;
+
+    async fn offer_service_host_binding(
+        &self,
+        service_id: &str,
+        host_id: &str,
+        initial_host_key_binding_hash: &str,
+        initial_hkb_generation: u64,
+    ) -> Result<HostBindingClaims, ChainOwnerError>;
+
+    async fn issue_service_host_binding(
+        &self,
+        claims: &HostBindingClaims,
+        host_acceptance: &HostExecutionProof,
+    ) -> Result<PrincipalHostBinding, ChainOwnerError>;
+
+    async fn service_host_binding_status(
+        &self,
+        binding_hash: &str,
+    ) -> Result<HostBindingStatus, ChainOwnerError>;
+
+    async fn revoke_service_host_binding(
+        &self,
+        binding_hash: &str,
+    ) -> Result<HostBindingStatus, ChainOwnerError>;
+
+    async fn offer_participant_host_binding(
+        &self,
+        participant_id: u32,
+        host_id: &str,
+        initial_host_key_binding_hash: &str,
+        initial_hkb_generation: u64,
+    ) -> Result<HostBindingClaims, ChainOwnerError>;
+
+    async fn issue_participant_host_binding(
+        &self,
+        claims: &HostBindingClaims,
+        host_acceptance: &HostExecutionProof,
+    ) -> Result<PrincipalHostBinding, ChainOwnerError>;
+
+    async fn participant_host_binding_status(
+        &self,
+        binding_hash: &str,
+    ) -> Result<HostBindingStatus, ChainOwnerError>;
+
+    async fn revoke_participant_host_binding(
+        &self,
+        binding_hash: &str,
+    ) -> Result<HostBindingStatus, ChainOwnerError>;
 }
 
 #[async_trait]
@@ -599,6 +647,43 @@ HTTP path segments built by the centralized backend for service IDs and DIDs are
 percent-encoded. `OwnerKeys` accepts `participant-did/` or `issuer-did/` for the
 participant signing key, matching chain-sdk's namespace rules.
 
+`ServiceRegistryAdmin` also wraps the chain-owner Service and Participant HostBinding
+authorities:
+
+- `offer_service_host_binding` calls
+  `POST /service-host-bindings/offer` with operation
+  `offer_service_host_binding` and returns unsigned `HostBindingClaims`;
+- `issue_service_host_binding` calls `POST /service-host-bindings` with operation
+  `issue_service_host_binding` and returns the authority-signed `PrincipalHostBinding`;
+- `service_host_binding_status` performs the public unsigned
+  `GET /service-host-bindings/{binding_hash}/status` read;
+- `revoke_service_host_binding` calls
+  `POST /service-host-bindings/{binding_hash}/revoke` with operation
+  `revoke_service_host_binding`.
+- `offer_participant_host_binding` calls
+  `POST /participant-host-bindings/offer` with operation
+  `offer_participant_host_binding`, `participant_id`, and the target Host/HKB pin, returning
+  unsigned `HostBindingClaims`;
+- `issue_participant_host_binding` calls `POST /participant-host-bindings` with operation
+  `issue_participant_host_binding` and returns the signed `PrincipalHostBinding`;
+- `participant_host_binding_status` performs the public unsigned
+  `GET /participant-host-bindings/{binding_hash}/status` read;
+- `revoke_participant_host_binding` calls
+  `POST /participant-host-bindings/{binding_hash}/revoke` with operation
+  `revoke_participant_host_binding`.
+
+The SDK signs the request-authentication envelope with the owner `chain-account/`
+key. It does **not** sign the Host acceptance proof or the authority proof; the target
+Host signs acceptance with its HostContext, and the centralized chain-owner service
+signs as the HostBinding authority. The caller must be root or an approved platform authority
+for the target service. Participant issuance/revocation requires chain-owner
+root governance; the participant HostBinding authority is the same chain-owner HostBinding
+signer used for Service HostBindings in the current development/test build. The Mock backend and
+any backend without this authority retain the fail-closed default, returning
+`ChainOwnerError::Unsupported`. Centralized response types are
+`chain_sdk::did_sdk::host::{HostBindingClaims, HostExecutionProof, PrincipalHostBinding}`
+and `chain_owner_sdk::HostBindingStatus` (`ServiceHostBindingStatus` remains a type alias).
+
 ### 4.5 Limits
 
 - No VC storage, HTTP endpoints, service persistence, audit, events, snapshots or
@@ -610,6 +695,8 @@ participant signing key, matching chain-sdk's namespace rules.
 - No Chain backend in the current crate.
 - Mock service-registry state is process-local and is not part of the wrapped
   `chain-sdk` Mock state persistence.
+- Service/Participant HostBinding authority methods are implemented by the Centralized backend
+  only; the Mock backend returns `ChainOwnerError::Unsupported`.
 
 ## 5. Wire Encoding
 

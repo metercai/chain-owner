@@ -3,12 +3,15 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chain_sdk::did_sdk::host::{HostBindingClaims, HostExecutionProof, PrincipalHostBinding};
 use chain_sdk::{
     AnchorType, AssertionPurpose, BusinessType, ChainRole, ChainSdk, Ed25519Signature,
 };
 
 use crate::error::ChainOwnerError;
-use crate::types::{RegistrationChallenge, ServiceAuthorityRecord, ServiceRegistryRecord};
+use crate::types::{
+    HostBindingStatus, RegistrationChallenge, ServiceAuthorityRecord, ServiceRegistryRecord,
+};
 
 /// Service registry governance interface (D7).
 #[async_trait]
@@ -52,6 +55,100 @@ pub trait ServiceRegistryAdmin: Send + Sync {
         &self,
         service_id: &str,
     ) -> Result<chain_sdk::ServiceIdentity, ChainOwnerError>;
+
+    /// Ask chain-owner for proposed Service HostBinding claims.
+    ///
+    /// The caller must be root or an approved platform authority for the service. The target Host
+    /// signs the returned claims separately; this SDK method never signs Host acceptances.
+    async fn offer_service_host_binding(
+        &self,
+        _service_id: &str,
+        _host_id: &str,
+        _initial_host_key_binding_hash: &str,
+        _initial_hkb_generation: u64,
+    ) -> Result<HostBindingClaims, ChainOwnerError> {
+        Err(ChainOwnerError::Unsupported(
+            "offer_service_host_binding".into(),
+        ))
+    }
+
+    /// Submit Host-accepted Service HostBinding claims to chain-owner for authority signing.
+    async fn issue_service_host_binding(
+        &self,
+        _claims: &HostBindingClaims,
+        _host_acceptance: &HostExecutionProof,
+    ) -> Result<PrincipalHostBinding, ChainOwnerError> {
+        Err(ChainOwnerError::Unsupported(
+            "issue_service_host_binding".into(),
+        ))
+    }
+
+    /// Read the public chain-owner Service HostBinding authority status.
+    async fn service_host_binding_status(
+        &self,
+        _binding_hash: &str,
+    ) -> Result<HostBindingStatus, ChainOwnerError> {
+        Err(ChainOwnerError::Unsupported(
+            "service_host_binding_status".into(),
+        ))
+    }
+
+    /// Revoke a Service HostBinding as root or the service's approved platform authority.
+    async fn revoke_service_host_binding(
+        &self,
+        _binding_hash: &str,
+    ) -> Result<HostBindingStatus, ChainOwnerError> {
+        Err(ChainOwnerError::Unsupported(
+            "revoke_service_host_binding".into(),
+        ))
+    }
+
+    /// Ask chain-owner for proposed Participant HostBinding claims.
+    ///
+    /// Only root governance may request participant bindings. The target Host signs the returned
+    /// claims separately; this SDK method never signs Host acceptances.
+    async fn offer_participant_host_binding(
+        &self,
+        _participant_id: u32,
+        _host_id: &str,
+        _initial_host_key_binding_hash: &str,
+        _initial_hkb_generation: u64,
+    ) -> Result<HostBindingClaims, ChainOwnerError> {
+        Err(ChainOwnerError::Unsupported(
+            "offer_participant_host_binding".into(),
+        ))
+    }
+
+    /// Submit Host-accepted Participant HostBinding claims to chain-owner for authority signing.
+    async fn issue_participant_host_binding(
+        &self,
+        _claims: &HostBindingClaims,
+        _host_acceptance: &HostExecutionProof,
+    ) -> Result<PrincipalHostBinding, ChainOwnerError> {
+        Err(ChainOwnerError::Unsupported(
+            "issue_participant_host_binding".into(),
+        ))
+    }
+
+    /// Read the public chain-owner Participant HostBinding authority status.
+    async fn participant_host_binding_status(
+        &self,
+        _binding_hash: &str,
+    ) -> Result<HostBindingStatus, ChainOwnerError> {
+        Err(ChainOwnerError::Unsupported(
+            "participant_host_binding_status".into(),
+        ))
+    }
+
+    /// Revoke a Participant HostBinding as root governance.
+    async fn revoke_participant_host_binding(
+        &self,
+        _binding_hash: &str,
+    ) -> Result<HostBindingStatus, ChainOwnerError> {
+        Err(ChainOwnerError::Unsupported(
+            "revoke_participant_host_binding".into(),
+        ))
+    }
 }
 
 /// Chain-owner governance SDK.

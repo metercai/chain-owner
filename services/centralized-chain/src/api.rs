@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, OriginalUri, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -26,10 +27,17 @@ use chain_owner_sdk::wire::{
     RegisterServiceAuthorityBody, RegisterServiceBody, RegisterServiceDidBody, UpdateOperatorBody,
 };
 use chain_owner_sdk::{BusinessType, ChainOwnerError, ChainRole, RegistrationFields};
+use chain_sdk::did_sdk::DidSdkError;
+use chain_sdk::did_sdk::host::{
+    AttestedHostIdentityStatus, HostBindingAuthoritySigner, HostBindingClaims, HostBindingError,
+    HostBindingState, HostExecutionProof, HostIdentityAnchor, HostIdentityAnchorError,
+    HostIdentityStatusProof, HostRef, PrincipalHostBinding, issue_principal_host_binding,
+};
+use chain_sdk::keyvault_core::signing_input::host_identity_status_v1;
 use chain_sdk::{
-    AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor, DidRecord, EventData,
-    ParticipantRecord, ServiceDidBinding, ServiceDidRole, ServiceIdentity, ServiceIdentityState,
-    ServiceKind, verify_did_key_signature,
+    AnchorProfileClass, AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor,
+    DidRecord, EventData, ParticipantRecord, ServiceDidBinding, ServiceDidRole, ServiceIdentity,
+    ServiceIdentityState, ServiceKind, verify_did_key_signature,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -41,7 +49,11 @@ use crate::attestation::AttestationSigner;
 use crate::audit::{AuditEntry, AuditResult};
 use crate::auth::{Actor, authenticate, ensure_issuer, ensure_root, ensure_self_or_root};
 use crate::error::ApiError;
-use crate::state::{AnchorIdempotencyRecord, State as ServiceState};
+use crate::host_authority::HostAuthority;
+use crate::host_identity::{
+    ChainOwnerHostBindingAuthority, HostAuthorityIssuers, current_host_anchor, currentness_status,
+};
+use crate::state::{AnchorIdempotencyRecord, HostBindingRecord, State as ServiceState};
 
 type ApiState = State<Arc<AppState>>;
 
@@ -50,11 +62,49 @@ pub fn router(state: Arc<AppState>) -> Router {
     let max_body_bytes = state.config.service.max_body_bytes;
     Router::new()
         .route("/health", get(health))
+        .route("/host-authority", get(get_host_authority))
+        .route(
+            "/service-host-bindings/offer",
+            post(offer_service_host_binding),
+        )
+        .route("/service-host-bindings", post(issue_service_host_binding))
+        .route(
+            "/service-host-bindings/{binding_hash}/status",
+            get(get_host_binding_status),
+        )
+        .route(
+            "/service-host-bindings/{binding_hash}/revoke",
+            post(revoke_service_host_binding),
+        )
+        .route(
+            "/participant-host-bindings/offer",
+            post(offer_participant_host_binding),
+        )
+        .route(
+            "/participant-host-bindings",
+            post(issue_participant_host_binding),
+        )
+        .route(
+            "/participant-host-bindings/{binding_hash}/status",
+            get(get_host_binding_status),
+        )
+        .route(
+            "/participant-host-bindings/{binding_hash}/revoke",
+            post(revoke_participant_host_binding),
+        )
         .route("/anchors", get(list_anchors).post(create_anchor))
         .route("/anchors/{anchor_id}", get(get_anchor))
         .route("/anchors/{anchor_id}/attested", get(get_anchor_attested))
         .route("/anchors/{anchor_id}/revoke", post(revoke_anchor))
         .route("/anchors/{anchor_id}/renew", post(renew_anchor))
+        .route(
+            "/host-identity-anchors",
+            post(register_host_identity_anchor),
+        )
+        .route(
+            "/hosts/{host_id}/identity-status",
+            get(get_host_identity_status),
+        )
         .route(
             "/participants",
             get(list_participants).post(register_participant),
@@ -469,6 +519,782 @@ async fn health(State(state): ApiState) -> Result<Json<Value>, ApiError> {
     })))
 }
 
+/// `GET /host-authority` — public HostRef of the chain-owner service Host, when configured.
+async fn get_host_authority(State(state): ApiState) -> Result<Json<Value>, ApiError> {
+    let authority = state.host_authority.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "HOST_AUTHORITY_UNAVAILABLE",
+            "chain-owner Host identity is not configured",
+        )
+    })?;
+    Ok(Json(json!({"host_ref": authority.host_ref()})))
+}
+
+// ===== chain-owner Service HostBindings =====
+
+const HOST_BINDING_OFFER_MAX_AGE_SECS: u64 = 600;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceHostBindingOfferRequest {
+    service_id: String,
+    host_id: String,
+    initial_host_key_binding_hash: String,
+    initial_hkb_generation: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceHostBindingIssueRequest {
+    claims: HostBindingClaims,
+    host_acceptance: HostExecutionProof,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParticipantHostBindingOfferRequest {
+    participant_id: u32,
+    host_id: String,
+    initial_host_key_binding_hash: String,
+    initial_hkb_generation: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParticipantHostBindingIssueRequest {
+    claims: HostBindingClaims,
+    host_acceptance: HostExecutionProof,
+}
+
+#[derive(Debug, Serialize)]
+struct ChainOwnerHostBindingStatusResponse {
+    binding_hash: String,
+    state: String,
+    valid_until: Option<u64>,
+    revoked_at: Option<u64>,
+}
+
+struct AttestationHostBindingSigner {
+    signer: AttestationSigner,
+}
+
+#[async_trait]
+impl HostBindingAuthoritySigner for AttestationHostBindingSigner {
+    fn issuer_did(&self) -> &str {
+        self.signer.signer_did()
+    }
+
+    async fn sign_host_binding_claims(&self, claims_input: &[u8]) -> Result<Vec<u8>, DidSdkError> {
+        self.signer
+            .sign(claims_input)
+            .await
+            .map_err(|error| DidSdkError::SigningFailed(error.to_string()))
+    }
+}
+
+fn map_host_binding_error(error: HostBindingError) -> ApiError {
+    let (status, code) = match &error {
+        HostBindingError::SigningFailed(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "HOST_BINDING_SIGNING_FAILED",
+        ),
+        _ => (StatusCode::UNPROCESSABLE_ENTITY, "INVALID_HOST_BINDING"),
+    };
+    ApiError::new(status, code, error.to_string())
+}
+
+fn valid_host_binding_hash(value: &str) -> bool {
+    value.strip_prefix("blake2b:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn require_host_binding_authority(
+    state: &AppState,
+) -> Result<(&HostAuthority, &AttestationSigner), ApiError> {
+    if !state.config.host_bindings.enabled {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "HOST_BINDING_AUTHORITY_DISABLED",
+            "HostBinding authority is disabled",
+        ));
+    }
+    let host = state.host_authority.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "HOST_AUTHORITY_UNAVAILABLE",
+            "chain-owner Host identity is not configured",
+        )
+    })?;
+    let signer = require_attestation(state)?;
+    Ok((host, signer))
+}
+
+fn active_service<'a>(
+    snapshot: &'a ServiceState,
+    service_id: &str,
+) -> Result<&'a ServiceIdentity, ApiError> {
+    let identity = snapshot
+        .service_identities
+        .get(service_id)
+        .ok_or_else(|| ApiError::not_found("SERVICE_NOT_FOUND", "service missing"))?;
+    if identity.state != ServiceIdentityState::Active {
+        return Err(ApiError::conflict(
+            "SERVICE_NOT_ACTIVE",
+            "service is not active",
+        ));
+    }
+    Ok(identity)
+}
+
+fn active_participant(snapshot: &ServiceState, participant_id: u32) -> Result<(), ApiError> {
+    let participant = snapshot.participants.get(&participant_id).ok_or_else(|| {
+        ApiError::not_found(
+            "PARTICIPANT_NOT_FOUND",
+            format!("participant {participant_id} not found"),
+        )
+    })?;
+    if !participant.active {
+        return Err(ApiError::conflict(
+            "PARTICIPANT_INACTIVE",
+            "participant is inactive",
+        ));
+    }
+    Ok(())
+}
+
+fn participant_id_from_subject_id(subject_id: &str) -> Result<u32, ApiError> {
+    let participant_id = subject_id.parse::<u32>().map_err(|_| {
+        ApiError::unprocessable(
+            "INVALID_HOST_BINDING",
+            "participant HostBinding subject_id must be a decimal participant id",
+        )
+    })?;
+    if participant_id.to_string() != subject_id {
+        return Err(ApiError::unprocessable(
+            "INVALID_HOST_BINDING",
+            "participant HostBinding subject_id must use canonical decimal form",
+        ));
+    }
+    Ok(participant_id)
+}
+
+fn authorize_service_host_binding(
+    state: &AppState,
+    actor: &Actor,
+    snapshot: &ServiceState,
+    service_id: &str,
+) -> Result<(), ApiError> {
+    let identity = active_service(snapshot, service_id)?;
+    if !is_root_actor(state, actor)
+        && !platform_authority_allowed(snapshot, actor, identity.service_kind, service_id)
+    {
+        return Err(ApiError::forbidden(
+            "caller is not root or an approved platform authority for this service",
+        ));
+    }
+    Ok(())
+}
+
+fn authorize_service_host_binding_revoke(
+    state: &AppState,
+    actor: &Actor,
+    snapshot: &ServiceState,
+    service_id: &str,
+) -> Result<(), ApiError> {
+    if is_root_actor(state, actor) {
+        return Ok(());
+    }
+    let Some(identity) = snapshot.service_identities.get(service_id) else {
+        return Err(ApiError::forbidden(
+            "caller is not root or an approved platform authority for this service",
+        ));
+    };
+    if platform_authority_allowed(snapshot, actor, identity.service_kind, service_id) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(
+            "caller is not root or an approved platform authority for this service",
+        ))
+    }
+}
+
+fn validate_authority_host_binding_claims(
+    claims: &HostBindingClaims,
+    expected_subject_kind: &str,
+    authority_issuer: &str,
+    issuer_host: &HostRef,
+    now: u64,
+) -> Result<(), ApiError> {
+    if claims.subject_kind != expected_subject_kind {
+        return Err(ApiError::unprocessable(
+            "INVALID_HOST_BINDING",
+            format!(
+                "{expected_subject_kind} HostBindings require subject_kind = {expected_subject_kind}"
+            ),
+        ));
+    }
+    if claims.issuer != authority_issuer {
+        return Err(ApiError::unprocessable(
+            "INVALID_HOST_BINDING",
+            "issuer does not match the current chain-owner HostBinding authority",
+        ));
+    }
+    if &claims.issuer_host != issuer_host {
+        return Err(ApiError::unprocessable(
+            "INVALID_HOST_BINDING",
+            "issuer_host does not match the current chain-owner Host",
+        ));
+    }
+    if claims.binding_state != HostBindingState::Active {
+        return Err(ApiError::unprocessable(
+            "INVALID_HOST_BINDING",
+            "issued HostBinding must be active",
+        ));
+    }
+    if claims.role.is_some() || claims.scope.is_some() || claims.workspace.is_some() {
+        return Err(ApiError::unprocessable(
+            "INVALID_HOST_BINDING",
+            format!(
+                "{expected_subject_kind} HostBindings do not carry role/scope/workspace constraints"
+            ),
+        ));
+    }
+    if claims.valid_until.is_some() {
+        return Err(ApiError::unprocessable(
+            "INVALID_HOST_BINDING",
+            format!("{expected_subject_kind} HostBindings do not carry an expiry in this build"),
+        ));
+    }
+    if claims.valid_from > now
+        || now.saturating_sub(claims.valid_from) > HOST_BINDING_OFFER_MAX_AGE_SECS
+    {
+        return Err(ApiError::unprocessable(
+            "HOST_BINDING_OFFER_STALE",
+            "HostBinding offer is from the future or older than the offer window",
+        ));
+    }
+    claims.validate().map_err(map_host_binding_error)
+}
+
+/// `POST /service-host-bindings/offer` — propose Service HostBinding claims.
+async fn offer_service_host_binding(
+    State(state): ApiState,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "offer_service_host_binding",
+        &body,
+    )
+    .await?;
+    let request: ServiceHostBindingOfferRequest = parse_body(&body)?;
+    let (host, signer) = require_host_binding_authority(&state)?;
+    let snapshot = state.snapshot().await;
+    authorize_service_host_binding(&state, &actor, &snapshot, &request.service_id)?;
+    let claims = HostBindingClaims {
+        issuer: signer.signer_did().to_string(),
+        subject_kind: "service".into(),
+        subject_id: request.service_id,
+        host_id: request.host_id,
+        role: None,
+        scope: None,
+        workspace: None,
+        valid_from: now_unix().max(1),
+        valid_until: None,
+        binding_state: HostBindingState::Active,
+        initial_host_key_binding_hash: request.initial_host_key_binding_hash,
+        initial_hkb_generation: request.initial_hkb_generation,
+        issuer_host: host.host_ref(),
+    };
+    claims.validate().map_err(map_host_binding_error)?;
+    Ok(Json(json!({"claims": claims})))
+}
+
+/// `POST /service-host-bindings` — sign a Service HostBinding after Host acceptance.
+async fn issue_service_host_binding(
+    State(state): ApiState,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<Json<PrincipalHostBinding>, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "issue_service_host_binding",
+        &body,
+    )
+    .await?;
+    let request: ServiceHostBindingIssueRequest = parse_body(&body)?;
+    let (host, signer) = require_host_binding_authority(&state)?;
+    let now = now_unix();
+    validate_authority_host_binding_claims(
+        &request.claims,
+        "service",
+        signer.signer_did(),
+        &host.host_ref(),
+        now,
+    )?;
+    let service_id = request.claims.subject_id.clone();
+    let snapshot = state.snapshot().await;
+    authorize_service_host_binding(&state, &actor, &snapshot, &service_id)?;
+    drop(snapshot);
+    let authority_signer = AttestationHostBindingSigner {
+        signer: signer.clone(),
+    };
+    let binding = issue_principal_host_binding(
+        host.context(),
+        &authority_signer,
+        request.claims,
+        request.host_acceptance,
+    )
+    .await
+    .map_err(map_host_binding_error)?;
+    let binding_hash = binding.binding_hash().map_err(map_host_binding_error)?;
+    let claims_json = serde_json::to_string(&binding.claims)
+        .map_err(|error| ApiError::internal(format!("serialize HostBinding claims: {error}")))?;
+    let audit_params = json!({
+        "binding_hash": &binding_hash,
+        "subject_kind": &binding.claims.subject_kind,
+        "subject_id": &binding.claims.subject_id,
+        "host_id": &binding.claims.host_id,
+        "issuer": &binding.claims.issuer,
+        "initial_host_key_binding_hash": &binding.claims.initial_host_key_binding_hash,
+        "initial_hkb_generation": binding.claims.initial_hkb_generation,
+    });
+    let app_state = state.clone();
+    let live_actor = actor.clone();
+    let binding_for_commit = binding.clone();
+    let binding_hash_for_commit = binding_hash.clone();
+    let claims_json_for_commit = claims_json.clone();
+    let _ = commit_outcome(
+        &state,
+        &actor,
+        "issue_service_host_binding",
+        audit_params,
+        move |live_state| {
+            authorize_service_host_binding(
+                &app_state,
+                &live_actor,
+                live_state,
+                &binding_for_commit.claims.subject_id,
+            )?;
+            if let Some(existing) = live_state.host_bindings.get(&binding_hash_for_commit) {
+                if existing.state == "revoked" {
+                    return Err(ApiError::conflict(
+                        "HOST_BINDING_REVOKED",
+                        "revoked HostBinding hash cannot be revived",
+                    ));
+                }
+                if existing.claims_json != claims_json_for_commit {
+                    return Err(ApiError::conflict(
+                        "HOST_BINDING_HASH_CONFLICT",
+                        "binding hash exists with different claims",
+                    ));
+                }
+                return Ok(((), false));
+            }
+            let now = now_unix();
+            live_state.host_bindings.insert(
+                binding_hash_for_commit.clone(),
+                HostBindingRecord {
+                    binding_hash: binding_hash_for_commit,
+                    subject_kind: binding_for_commit.claims.subject_kind,
+                    subject_id: binding_for_commit.claims.subject_id,
+                    host_id: binding_for_commit.claims.host_id,
+                    issuer_did: binding_for_commit.claims.issuer,
+                    claims_json: claims_json_for_commit,
+                    valid_until: binding_for_commit.claims.valid_until,
+                    state: "active".into(),
+                    created_at: now,
+                    updated_at: now,
+                    revoked_at: None,
+                },
+            );
+            Ok(((), true))
+        },
+    )
+    .await?;
+    Ok(Json(binding))
+}
+
+/// `GET /service-host-bindings|participant-host-bindings/{binding_hash}/status` — public status.
+async fn get_host_binding_status(
+    State(state): ApiState,
+    Path(binding_hash): Path<String>,
+) -> Result<Json<ChainOwnerHostBindingStatusResponse>, ApiError> {
+    if !valid_host_binding_hash(&binding_hash) {
+        return Err(ApiError::invalid(
+            "binding hash must be blake2b: followed by 64 lowercase hex characters",
+        ));
+    }
+    let snapshot = state.snapshot().await;
+    let record = snapshot
+        .host_bindings
+        .get(&binding_hash)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("HOST_BINDING_NOT_FOUND", "HostBinding missing"))?;
+    let now = now_unix();
+    let subject_active = match record.subject_kind.as_str() {
+        "service" => snapshot
+            .service_identities
+            .get(&record.subject_id)
+            .is_some_and(|identity| identity.state == ServiceIdentityState::Active),
+        "participant" => record
+            .subject_id
+            .parse::<u32>()
+            .ok()
+            .and_then(|participant_id| snapshot.participants.get(&participant_id))
+            .is_some_and(|participant| participant.active),
+        _ => true,
+    };
+    let status = if record.state == "revoked" || !subject_active {
+        "revoked"
+    } else if record
+        .valid_until
+        .is_some_and(|valid_until| valid_until <= now)
+    {
+        "expired"
+    } else {
+        "active"
+    };
+    Ok(Json(ChainOwnerHostBindingStatusResponse {
+        binding_hash,
+        state: status.to_string(),
+        valid_until: record.valid_until,
+        revoked_at: record.revoked_at,
+    }))
+}
+
+/// `POST /service-host-bindings/{binding_hash}/revoke` — authority revocation.
+async fn revoke_service_host_binding(
+    State(state): ApiState,
+    Path(binding_hash): Path<String>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<Json<ChainOwnerHostBindingStatusResponse>, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "revoke_service_host_binding",
+        &body,
+    )
+    .await?;
+    if !valid_host_binding_hash(&binding_hash) {
+        return Err(ApiError::invalid(
+            "binding hash must be blake2b: followed by 64 lowercase hex characters",
+        ));
+    }
+    let snapshot = state.snapshot().await;
+    let existing = snapshot
+        .host_bindings
+        .get(&binding_hash)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("HOST_BINDING_NOT_FOUND", "HostBinding missing"))?;
+    if existing.subject_kind != "service" {
+        return Err(ApiError::unprocessable(
+            "INVALID_HOST_BINDING",
+            "only Service HostBindings can be revoked by this endpoint",
+        ));
+    }
+    authorize_service_host_binding_revoke(&state, &actor, &snapshot, &existing.subject_id)?;
+    let audit_params = json!({
+        "binding_hash": &binding_hash,
+        "subject_id": &existing.subject_id,
+        "subject_kind": &existing.subject_kind,
+        "host_id": &existing.host_id,
+    });
+    let app_state = state.clone();
+    let live_actor = actor.clone();
+    let binding_hash_for_commit = binding_hash.clone();
+    let subject_id_for_commit = existing.subject_id;
+    let (revoked, _) = commit_outcome(
+        &state,
+        &actor,
+        "revoke_service_host_binding",
+        audit_params,
+        move |live_state| {
+            authorize_service_host_binding_revoke(
+                &app_state,
+                &live_actor,
+                live_state,
+                &subject_id_for_commit,
+            )?;
+            let record = live_state
+                .host_bindings
+                .get_mut(&binding_hash_for_commit)
+                .ok_or_else(|| {
+                    ApiError::not_found("HOST_BINDING_NOT_FOUND", "HostBinding missing")
+                })?;
+            if record.subject_kind != "service" {
+                return Err(ApiError::unprocessable(
+                    "INVALID_HOST_BINDING",
+                    "only Service HostBindings can be revoked by this endpoint",
+                ));
+            }
+            if record.state == "revoked" {
+                return Ok((record.clone(), false));
+            }
+            let now = now_unix();
+            record.state = "revoked".into();
+            record.revoked_at = Some(now);
+            record.updated_at = now;
+            Ok((record.clone(), true))
+        },
+    )
+    .await?;
+    let valid_until = revoked.valid_until;
+    Ok(Json(ChainOwnerHostBindingStatusResponse {
+        binding_hash,
+        state: "revoked".into(),
+        valid_until,
+        revoked_at: revoked.revoked_at,
+    }))
+}
+
+/// `POST /participant-host-bindings/offer` — propose Participant HostBinding claims.
+async fn offer_participant_host_binding(
+    State(state): ApiState,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "offer_participant_host_binding",
+        &body,
+    )
+    .await?;
+    ensure_root(&state, &actor)?;
+    let request: ParticipantHostBindingOfferRequest = parse_body(&body)?;
+    let (host, signer) = require_host_binding_authority(&state)?;
+    let snapshot = state.snapshot().await;
+    active_participant(&snapshot, request.participant_id)?;
+    let claims = HostBindingClaims {
+        issuer: signer.signer_did().to_string(),
+        subject_kind: "participant".into(),
+        subject_id: request.participant_id.to_string(),
+        host_id: request.host_id,
+        role: None,
+        scope: None,
+        workspace: None,
+        valid_from: now_unix().max(1),
+        valid_until: None,
+        binding_state: HostBindingState::Active,
+        initial_host_key_binding_hash: request.initial_host_key_binding_hash,
+        initial_hkb_generation: request.initial_hkb_generation,
+        issuer_host: host.host_ref(),
+    };
+    claims.validate().map_err(map_host_binding_error)?;
+    Ok(Json(json!({"claims": claims})))
+}
+
+/// `POST /participant-host-bindings` — sign a Participant HostBinding after Host acceptance.
+async fn issue_participant_host_binding(
+    State(state): ApiState,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<Json<PrincipalHostBinding>, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "issue_participant_host_binding",
+        &body,
+    )
+    .await?;
+    ensure_root(&state, &actor)?;
+    let request: ParticipantHostBindingIssueRequest = parse_body(&body)?;
+    let (host, signer) = require_host_binding_authority(&state)?;
+    let now = now_unix();
+    validate_authority_host_binding_claims(
+        &request.claims,
+        "participant",
+        signer.signer_did(),
+        &host.host_ref(),
+        now,
+    )?;
+    let participant_id = participant_id_from_subject_id(&request.claims.subject_id)?;
+    let snapshot = state.snapshot().await;
+    active_participant(&snapshot, participant_id)?;
+    drop(snapshot);
+    let authority_signer = AttestationHostBindingSigner {
+        signer: signer.clone(),
+    };
+    let binding = issue_principal_host_binding(
+        host.context(),
+        &authority_signer,
+        request.claims,
+        request.host_acceptance,
+    )
+    .await
+    .map_err(map_host_binding_error)?;
+    let binding_hash = binding.binding_hash().map_err(map_host_binding_error)?;
+    let claims_json = serde_json::to_string(&binding.claims)
+        .map_err(|error| ApiError::internal(format!("serialize HostBinding claims: {error}")))?;
+    let audit_params = json!({
+        "binding_hash": &binding_hash,
+        "subject_kind": &binding.claims.subject_kind,
+        "subject_id": &binding.claims.subject_id,
+        "host_id": &binding.claims.host_id,
+        "issuer": &binding.claims.issuer,
+        "initial_host_key_binding_hash": &binding.claims.initial_host_key_binding_hash,
+        "initial_hkb_generation": binding.claims.initial_hkb_generation,
+    });
+    let app_state = state.clone();
+    let live_actor = actor.clone();
+    let binding_for_commit = binding.clone();
+    let binding_hash_for_commit = binding_hash.clone();
+    let claims_json_for_commit = claims_json.clone();
+    let _ = commit_outcome(
+        &state,
+        &actor,
+        "issue_participant_host_binding",
+        audit_params,
+        move |live_state| {
+            ensure_root(&app_state, &live_actor)?;
+            active_participant(live_state, participant_id)?;
+            if let Some(existing) = live_state.host_bindings.get(&binding_hash_for_commit) {
+                if existing.state == "revoked" {
+                    return Err(ApiError::conflict(
+                        "HOST_BINDING_REVOKED",
+                        "revoked HostBinding hash cannot be revived",
+                    ));
+                }
+                if existing.claims_json != claims_json_for_commit {
+                    return Err(ApiError::conflict(
+                        "HOST_BINDING_HASH_CONFLICT",
+                        "binding hash exists with different claims",
+                    ));
+                }
+                return Ok(((), false));
+            }
+            let now = now_unix();
+            live_state.host_bindings.insert(
+                binding_hash_for_commit.clone(),
+                HostBindingRecord {
+                    binding_hash: binding_hash_for_commit,
+                    subject_kind: binding_for_commit.claims.subject_kind,
+                    subject_id: binding_for_commit.claims.subject_id,
+                    host_id: binding_for_commit.claims.host_id,
+                    issuer_did: binding_for_commit.claims.issuer,
+                    claims_json: claims_json_for_commit,
+                    valid_until: binding_for_commit.claims.valid_until,
+                    state: "active".into(),
+                    created_at: now,
+                    updated_at: now,
+                    revoked_at: None,
+                },
+            );
+            Ok(((), true))
+        },
+    )
+    .await?;
+    Ok(Json(binding))
+}
+
+/// `POST /participant-host-bindings/{binding_hash}/revoke` — root-only participant revocation.
+async fn revoke_participant_host_binding(
+    State(state): ApiState,
+    Path(binding_hash): Path<String>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<Json<ChainOwnerHostBindingStatusResponse>, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "revoke_participant_host_binding",
+        &body,
+    )
+    .await?;
+    ensure_root(&state, &actor)?;
+    if !valid_host_binding_hash(&binding_hash) {
+        return Err(ApiError::invalid(
+            "binding hash must be blake2b: followed by 64 lowercase hex characters",
+        ));
+    }
+    let snapshot = state.snapshot().await;
+    let existing = snapshot
+        .host_bindings
+        .get(&binding_hash)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("HOST_BINDING_NOT_FOUND", "HostBinding missing"))?;
+    if existing.subject_kind != "participant" {
+        return Err(ApiError::unprocessable(
+            "INVALID_HOST_BINDING",
+            "only Participant HostBindings can be revoked by this endpoint",
+        ));
+    }
+    let audit_params = json!({
+        "binding_hash": &binding_hash,
+        "subject_id": &existing.subject_id,
+        "subject_kind": &existing.subject_kind,
+        "host_id": &existing.host_id,
+    });
+    let app_state = state.clone();
+    let live_actor = actor.clone();
+    let binding_hash_for_commit = binding_hash.clone();
+    let (revoked, _) = commit_outcome(
+        &state,
+        &actor,
+        "revoke_participant_host_binding",
+        audit_params,
+        move |live_state| {
+            ensure_root(&app_state, &live_actor)?;
+            let record = live_state
+                .host_bindings
+                .get_mut(&binding_hash_for_commit)
+                .ok_or_else(|| {
+                    ApiError::not_found("HOST_BINDING_NOT_FOUND", "HostBinding missing")
+                })?;
+            if record.subject_kind != "participant" {
+                return Err(ApiError::unprocessable(
+                    "INVALID_HOST_BINDING",
+                    "only Participant HostBindings can be revoked by this endpoint",
+                ));
+            }
+            if record.state == "revoked" {
+                return Ok((record.clone(), false));
+            }
+            let now = now_unix();
+            record.state = "revoked".into();
+            record.revoked_at = Some(now);
+            record.updated_at = now;
+            Ok((record.clone(), true))
+        },
+    )
+    .await?;
+    let valid_until = revoked.valid_until;
+    Ok(Json(ChainOwnerHostBindingStatusResponse {
+        binding_hash,
+        state: "revoked".into(),
+        valid_until,
+        revoked_at: revoked.revoked_at,
+    }))
+}
+
 // ===== anchors =====
 
 #[derive(Debug, Deserialize)]
@@ -557,6 +1383,9 @@ async fn list_anchors(
             ) || matches!(
                 anchor.subject.as_ref(),
                 Some(AnchorSubject::Domain(domain)) if domain.eq_ignore_ascii_case(&subject)
+            ) || matches!(
+                anchor.subject.as_ref(),
+                Some(AnchorSubject::Host(host_id)) if host_id.eq_ignore_ascii_case(&subject)
             )
         })
         .filter(|anchor| !anchor.revoked && (anchor.valid_until == 0 || anchor.valid_until > now))
@@ -581,6 +1410,7 @@ fn subject_email_domain(subject: &AnchorSubject) -> Option<&str> {
     match subject {
         AnchorSubject::Email(email) => email.rsplit_once('@').map(|(_, domain)| domain),
         AnchorSubject::Domain(_) => None,
+        AnchorSubject::Host(_) => None,
     }
 }
 
@@ -588,6 +1418,7 @@ fn subject_domain(subject: &AnchorSubject) -> Option<&str> {
     match subject {
         AnchorSubject::Email(email) => email.rsplit_once('@').map(|(_, domain)| domain),
         AnchorSubject::Domain(domain) => Some(domain),
+        AnchorSubject::Host(_) => None,
     }
 }
 
@@ -645,6 +1476,19 @@ fn requires_service_id(anchor_type: &AnchorType) -> bool {
         anchor_type,
         AnchorType::EmailBinding | AnchorType::KeyEncryption | AnchorType::DomainControl
     )
+}
+
+fn ensure_anchor_type_issuable(anchor_type: &AnchorType) -> Result<(), ApiError> {
+    if anchor_type.profile_class() == AnchorProfileClass::Removed {
+        return Err(ApiError::unprocessable(
+            "ANCHOR_TYPE_UNSUPPORTED",
+            format!(
+                "anchor type {} is retired and cannot be issued",
+                anchor_type.as_str()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Active address fact anchors (EmailBinding/KeyEncryption) for one canonical
@@ -730,6 +1574,12 @@ async fn create_anchor(
     .await?;
     ensure_issuer(&actor)?;
     let request: CreateAnchorBody = parse_body(&body)?;
+    ensure_anchor_type_issuable(&request.anchor_type)?;
+    if request.anchor_type == AnchorType::HostIdentityAnchor {
+        return Err(ApiError::invalid(
+            "HostIdentityAnchor must use the dedicated Host identity registration endpoint",
+        ));
+    }
     if let Some(issuer_did) = request.issuer_did.as_deref()
         && issuer_did != actor.did()
     {
@@ -917,6 +1767,303 @@ async fn create_anchor(
     Ok((status, Json(json!({ "anchor_id": anchor_id }))))
 }
 
+fn map_host_identity_anchor_error(error: HostIdentityAnchorError) -> ApiError {
+    match error {
+        HostIdentityAnchorError::PreviousAnchorMismatch { .. }
+        | HostIdentityAnchorError::HostKeyBindingContinuity(_) => {
+            ApiError::conflict("HOST_IDENTITY_CONFLICT", error.to_string())
+        }
+        _ => ApiError::unprocessable("INVALID_HOST_IDENTITY_ANCHOR", error.to_string()),
+    }
+}
+
+async fn register_host_identity_anchor(
+    State(state): ApiState,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "register_host_identity_anchor",
+        &body,
+    )
+    .await?;
+    ensure_issuer(&actor)?;
+    let request_nonce = headers
+        .get(chain_sdk::request_auth::HEADER_NONCE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .ok_or_else(|| ApiError::unauthorized("request nonce is missing"))?;
+    let signer = require_attestation(&state)?.clone();
+    let service_host_binding_authority = state
+        .config
+        .host_bindings
+        .enabled
+        .then(|| signer.signer_did().to_string());
+    let anchor: HostIdentityAnchor = parse_body(&body)?;
+    let now = now_unix();
+    let host_id = anchor.claim.host_key_binding.host_id.clone();
+    let (current, authority) = {
+        let snapshot = state.state.read().await;
+        let current = current_host_anchor(&snapshot, &host_id).map_err(ApiError::internal)?;
+        let mut authority = HostAuthorityIssuers::from_state(&snapshot, now);
+        if let Some(issuer) = service_host_binding_authority.as_deref() {
+            authority.allow_service_authority(issuer);
+        }
+        (current, authority)
+    };
+    let authority = ChainOwnerHostBindingAuthority::new(authority);
+    let expected_previous_anchor_id = if let Some(current) = current.as_ref() {
+        anchor
+            .verify_update(&current.anchor_id, &current.body.claim.host_key_binding)
+            .map_err(map_host_identity_anchor_error)?;
+        Some(current.anchor_id.clone())
+    } else {
+        anchor
+            .verify_initial(&authority)
+            .await
+            .map_err(map_host_identity_anchor_error)?;
+        for binding in &anchor.claim.initial_authority_host_bindings {
+            if !binding.claims.is_active_at(now) {
+                return Err(ApiError::unprocessable(
+                    "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE",
+                    "initial authority HostBinding is not active at the request time",
+                ));
+            }
+        }
+        None
+    };
+    if !anchor.claim.host_key_binding.is_valid_at(now) {
+        return Err(ApiError::unprocessable(
+            "HOST_IDENTITY_KEY_NOT_ACTIVE",
+            "HostKeyBinding is not active at the request time",
+        ));
+    }
+    let payload_hash = anchor
+        .claim
+        .claim_hash()
+        .map_err(map_host_identity_anchor_error)?;
+    let public_payload = serde_json::to_value(&anchor)
+        .map_err(|error| ApiError::internal(format!("serialize HostIdentityAnchor: {error}")))?;
+    let valid_until = anchor.claim.host_key_binding.valid_until.unwrap_or(0);
+    let generation = anchor.claim.host_key_binding.generation;
+    let host_did = anchor.claim.host_key_binding.host_did.clone();
+    let host_key_binding_hash = anchor.claim.host_key_binding.binding_hash();
+    let anchor_for_commit = anchor.clone();
+    let host_id_for_commit = host_id.clone();
+    let expected_for_commit = expected_previous_anchor_id.clone();
+    let actor_clone = actor.clone();
+    let actor_id = actor.id();
+    let audit_params = json!({
+        "anchor_type": &AnchorType::HostIdentityAnchor,
+        "host_id": &host_id,
+        "host_did": &host_did,
+        "host_key_binding_hash": &host_key_binding_hash,
+        "generation": generation,
+        "previous_anchor_id": &expected_previous_anchor_id,
+        "payload_hash": &payload_hash,
+    });
+    let anchor_id = commit(
+        &state,
+        &actor,
+        "register_host_identity_anchor",
+        audit_params,
+        move |live_state| {
+            let live_actor = live_state
+                .participants
+                .get(&actor_id)
+                .cloned()
+                .ok_or_else(|| ApiError::unauthorized("signer participant no longer exists"))?;
+            if !live_actor.active {
+                return Err(ApiError::conflict(
+                    "PARTICIPANT_INACTIVE",
+                    "participant is inactive",
+                ));
+            }
+            if !matches!(
+                live_actor.chain_role,
+                ChainRole::Issuer | ChainRole::ChainOwner
+            ) {
+                return Err(ApiError::forbidden(
+                    "participant cannot register HostIdentityAnchor",
+                ));
+            }
+            if live_actor.operator != actor_clone.operator()
+                || live_actor.controller_did != actor_clone.did()
+            {
+                return Err(ApiError::unauthorized(
+                    "participant identity changed; retry the signed request",
+                ));
+            }
+            if !live_state
+                .anchor_types
+                .contains(&AnchorType::HostIdentityAnchor)
+            {
+                return Err(ApiError::conflict(
+                    "ANCHOR_TYPE_NOT_REGISTERED",
+                    "anchor type not registered: HostIdentityAnchor",
+                )
+                .with_details(json!({"anchor_type": &AnchorType::HostIdentityAnchor})));
+            }
+            let live_current =
+                current_host_anchor(live_state, &host_id_for_commit).map_err(ApiError::internal)?;
+            match (&expected_for_commit, live_current.as_ref()) {
+                (None, None) => {}
+                (Some(expected), Some(current)) if &current.anchor_id == expected => {}
+                _ => {
+                    return Err(ApiError::conflict(
+                        "HOST_IDENTITY_POINTER_CHANGED",
+                        "HostIdentityAnchor current pointer changed; retry with the current anchor",
+                    ));
+                }
+            }
+            let live_now = now_unix();
+            if expected_for_commit.is_none() {
+                let mut live_authority = HostAuthorityIssuers::from_state(live_state, live_now);
+                if let Some(issuer) = service_host_binding_authority.as_deref() {
+                    live_authority.allow_service_authority(issuer);
+                }
+                for binding in &anchor_for_commit.claim.initial_authority_host_bindings {
+                    if !live_authority.allows_binding(binding) {
+                        return Err(ApiError::conflict(
+                            "HOST_IDENTITY_AUTHORITY_CHANGED",
+                            "initial HostBinding authority is no longer active",
+                        ));
+                    }
+                    if let Some(issuer) = service_host_binding_authority.as_deref()
+                        && matches!(
+                            binding.claims.subject_kind.as_str(),
+                            "service" | "participant"
+                        )
+                        && binding.claims.issuer == issuer
+                    {
+                        let binding_hash =
+                            binding.binding_hash().map_err(map_host_binding_error)?;
+                        let record = live_state
+                            .host_bindings
+                            .get(&binding_hash)
+                            .cloned()
+                            .ok_or_else(|| {
+                                ApiError::unprocessable(
+                                    "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE",
+                                    "chain-owner issued Service HostBinding record is missing",
+                                )
+                            })?;
+                        let expired = record
+                            .valid_until
+                            .is_some_and(|valid_until| valid_until <= live_now);
+                        if record.state != "active" || expired {
+                            return Err(ApiError::unprocessable(
+                                "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE",
+                                "chain-owner issued HostBinding authority record is not active",
+                            ));
+                        }
+                    }
+                    if !binding.claims.is_active_at(live_now) {
+                        return Err(ApiError::unprocessable(
+                            "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE",
+                            "initial authority HostBinding is not active",
+                        ));
+                    }
+                }
+            }
+            if !anchor_for_commit
+                .claim
+                .host_key_binding
+                .is_valid_at(live_now)
+            {
+                return Err(ApiError::unprocessable(
+                    "HOST_IDENTITY_KEY_NOT_ACTIVE",
+                    "HostKeyBinding is not active",
+                ));
+            }
+            live_state.next_anchor_seq = live_state.next_anchor_seq.saturating_add(1);
+            let anchor_id = format!("0x{:064x}", live_state.next_anchor_seq);
+            let record = AnchorRecord {
+                anchor_id: anchor_id.clone(),
+                anchor_type: AnchorType::HostIdentityAnchor,
+                submitter_id: actor_id,
+                issuer_did: host_did.clone(),
+                delegated_by_did: None,
+                payload_hash: payload_hash.clone(),
+                revoked: false,
+                created_at: live_now,
+                valid_until,
+                subject: Some(AnchorSubject::Host(host_id_for_commit.clone())),
+                public_payload: Some(public_payload.clone()),
+                service_id: None,
+            };
+            live_state.anchors.insert(anchor_id.clone(), record);
+            Ok(anchor_id)
+        },
+    )
+    .await?;
+    state.emit(event(
+        "AnchorCreated",
+        Some(anchor_id.clone()),
+        Some(actor.id()),
+        json!({
+            "anchor_type": AnchorType::HostIdentityAnchor,
+            "host_id": host_id,
+        }),
+    ));
+    let record = state
+        .state
+        .read()
+        .await
+        .anchors
+        .get(&anchor_id)
+        .cloned()
+        .ok_or_else(|| ApiError::internal("created HostIdentityAnchor record is missing"))?;
+    let (anchor_json, proof) =
+        attest_record(&signer, ANCHOR_ATTESTATION_DOMAIN, &request_nonce, &record).await?;
+    let attested = AttestedAnchor { anchor_json, proof };
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "anchor_id": anchor_id,
+            "attested_anchor": attested,
+        })),
+    ))
+}
+
+async fn get_host_identity_status(
+    State(state): ApiState,
+    Path(host_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<AttestedHostIdentityStatus>, ApiError> {
+    let nonce = attestation_nonce(&query)?;
+    let signer = require_attestation(&state)?;
+    let current = {
+        let snapshot = state.state.read().await;
+        current_host_anchor(&snapshot, &host_id).map_err(ApiError::internal)?
+    };
+    let Some(current) = current else {
+        return Err(ApiError::not_found(
+            "HOST_IDENTITY_NOT_FOUND",
+            format!("no HostIdentityAnchor for {host_id}"),
+        ));
+    };
+    let now = now_unix();
+    let status = currentness_status(&current, now).map_err(ApiError::internal)?;
+    let status_json = serde_json::to_string(&status)
+        .map_err(|error| ApiError::internal(format!("serialize HostIdentityStatus: {error}")))?;
+    let message = host_identity_status_v1(&nonce, now, &status_json);
+    let signature = signer.sign(&message).await?;
+    let proof = HostIdentityStatusProof {
+        version: 1,
+        nonce,
+        attested_at: now,
+        signer: signer.signer_did().to_string(),
+        signature: hex::encode(signature),
+    };
+    Ok(Json(AttestedHostIdentityStatus { status_json, proof }))
+}
+
 async fn revoke_anchor(
     State(state): ApiState,
     Path(anchor_id): Path<String>,
@@ -1011,6 +2158,7 @@ async fn renew_anchor(
                 if anchor.revoked {
                     return Err(ApiError::conflict("ANCHOR_REVOKED", "anchor is revoked"));
                 }
+                ensure_anchor_type_issuable(&anchor.anchor_type)?;
                 if anchor.valid_until == 0 {
                     return Err(ApiError::conflict(
                         "ANCHOR_PERMANENT",
@@ -1292,6 +2440,18 @@ async fn deactivate_participant(
                 )
             })?;
             record.active = false;
+            let now = now_unix();
+            let subject_id = participant_id.to_string();
+            for binding in state.host_bindings.values_mut() {
+                if binding.subject_kind == "participant"
+                    && binding.subject_id == subject_id
+                    && binding.state != "revoked"
+                {
+                    binding.state = "revoked".into();
+                    binding.revoked_at = Some(now);
+                    binding.updated_at = now;
+                }
+            }
             Ok(())
         },
     )
@@ -1633,6 +2793,7 @@ async fn register_anchor_type(
     .await?;
     ensure_root(&state, &actor)?;
     let request: RegisterAnchorTypeBody = parse_body(&body)?;
+    ensure_anchor_type_issuable(&request.anchor_type)?;
     let anchor_type = request.anchor_type.clone();
     commit(
         &state,
@@ -2764,6 +3925,17 @@ async fn revoke_service(
                 .chain(identity.issuer_did.iter_mut())
             {
                 binding.state = chain_sdk::ServiceDidState::Revoked;
+            }
+            let now = now_unix();
+            for binding in state.host_bindings.values_mut() {
+                if binding.subject_kind == "service"
+                    && binding.subject_id == path_service_id
+                    && binding.state != "revoked"
+                {
+                    binding.state = "revoked".into();
+                    binding.revoked_at = Some(now);
+                    binding.updated_at = now;
+                }
             }
             Ok(())
         },

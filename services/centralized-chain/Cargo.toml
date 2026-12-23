@@ -12,6 +12,12 @@ readme = "README.md"
 name = "centralized_chain_service"
 path = "src/lib.rs"
 
+[features]
+default = []
+# Forward did-sdk's test-injected Host fingerprint providers/seed store for tests.
+# Production builds must not enable this feature.
+test-host-provider = ["chain-sdk/test-host-provider"]
+
 [[bin]]
 name = "centralized-state-service"
 path = "src/main.rs"
@@ -19,6 +25,7 @@ path = "src/main.rs"
 [dependencies]
 chain-owner-sdk = { path = "../../crates/chain-owner-sdk", default-features = false, features = ["embedded"] }
 chain-sdk.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 futures-util.workspace = true
 secrecy.workspace = true
@@ -35,7 +42,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 tempfile = "3"
 reqwest.workspace = true
 tokio-tungstenite = "0.24"

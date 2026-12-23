@@ -12,7 +12,9 @@ repository = "https://github.com/metercai/chain-owner"
 
 [workspace.dependencies]
 # Consume did-sdk/keyvault through chain-sdk re-exports only.
-chain-sdk = { git = "https://github.com/metercai/chain-sdk", tag = "v0.5.1" }
+# Temporary development/CI pin for the unreleased host-centric API; release builds pin the
+# release tag instead.
+chain-sdk = { git = "https://github.com/metercai/chain-sdk", branch = "main" }
 
 async-trait = "0.1.91"
 hex = "0.4"

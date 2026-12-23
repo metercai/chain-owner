@@ -49,6 +49,8 @@ SQLite 获取单实例锁。中心化服务提供
 | participant/service attestation | ✅ 服务端；chain-sdk CS-2 已验证消费 |
 | create-anchor 幂等 | ✅ 服务端持久化 |
 | 选择性披露兼容 | ✅ `anchor_payload_hash` / `vc_hash` 与 did-sdk 对齐 |
+| 服务进程 Host main/home | ⏸️ 可选 `[host]` 配置与 `GET /host-authority`；chain-owner 自身 Service HostBinding/HostIdentityAnchor 尚未接入 |
+| Service/Participant HostBinding authority | ✅ `[host_bindings]`（需 `[host]` + G8 signer）：Service 与 Participant（Participant 仅 root）offer/issue/status/revoke、初始锚校验；dev/test 采用 A/S1（State/state_hash/snapshot/audit）；Centralized SDK 客户端已提供；生产目标 B/S2 待接 |
 | 多实例 HA | ⏭️ 未实现 |
 
 - 接口契约（v0.5.1）：

@@ -22,6 +22,33 @@ pub struct AnchorIdempotencyRecord {
     pub request_fingerprint: String,
 }
 
+/// Chain-owner issued HostBinding authority record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostBindingRecord {
+    /// Binding hash (`blake2b:<64 lowercase hex>`).
+    pub binding_hash: String,
+    /// `service` for Service HostBindings.
+    pub subject_kind: String,
+    /// ServiceID of the subject.
+    pub subject_id: String,
+    /// Bound HostID.
+    pub host_id: String,
+    /// HostBinding authority issuer DID.
+    pub issuer_did: String,
+    /// Serialized signed claims.
+    pub claims_json: String,
+    /// Optional validity end (Unix seconds).
+    pub valid_until: Option<u64>,
+    /// `active` or `revoked`.
+    pub state: String,
+    /// Creation time.
+    pub created_at: u64,
+    /// Last update time.
+    pub updated_at: u64,
+    /// Revocation time, if revoked.
+    pub revoked_at: Option<u64>,
+}
+
 /// Chain-shaped service state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
@@ -55,6 +82,9 @@ pub struct State {
     /// historical service DID bindings (M3 Self Identity supplement).
     #[serde(default)]
     pub service_binding_history: BTreeMap<String, Vec<ServiceDidBinding>>,
+    /// chain-owner issued Service HostBinding authority records (S1 dev/test storage).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_bindings: BTreeMap<String, HostBindingRecord>,
 }
 
 impl State {
@@ -125,7 +155,7 @@ impl State {
             .collect();
         business_types.sort_unstable();
 
-        serde_json::json!({
+        let mut value = serde_json::json!({
             "participants": participants,
             "anchors": anchors,
             "account_participant": self.account_participant,
@@ -139,7 +169,12 @@ impl State {
             "service_authorities": self.service_authorities,
             "service_identities": self.service_identities,
             "service_binding_history": self.service_binding_history,
-        })
+        });
+        if !self.host_bindings.is_empty() {
+            value["host_bindings"] =
+                serde_json::to_value(&self.host_bindings).unwrap_or(serde_json::Value::Null);
+        }
+        value
     }
 
     /// `sha256:<hex>` over canonical JSON.
@@ -250,6 +285,33 @@ impl State {
                 "next_anchor_seq {} does not match max anchor sequence {max_anchor_seq}",
                 self.next_anchor_seq
             ));
+        }
+        for (binding_hash, binding) in &self.host_bindings {
+            if binding.binding_hash != *binding_hash {
+                return Err(format!(
+                    "host binding map key {binding_hash} does not match record hash {}",
+                    binding.binding_hash
+                ));
+            }
+            if binding.subject_kind.is_empty() || binding.subject_id.is_empty() {
+                return Err(format!("host binding {binding_hash} has an empty subject"));
+            }
+            if binding.state != "active" && binding.state != "revoked" {
+                return Err(format!(
+                    "host binding {binding_hash} has invalid state {}",
+                    binding.state
+                ));
+            }
+            if binding.state == "revoked" && binding.revoked_at.is_none() {
+                return Err(format!(
+                    "revoked host binding {binding_hash} has no revocation time"
+                ));
+            }
+            if binding.state == "active" && binding.revoked_at.is_some() {
+                return Err(format!(
+                    "active host binding {binding_hash} has a revocation time"
+                ));
+            }
         }
         Ok(())
     }
