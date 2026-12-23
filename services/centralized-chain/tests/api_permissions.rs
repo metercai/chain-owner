@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use centralized_chain_service::{
-    AppState, GenesisParticipant, HostAuthority, ServiceConfig, router,
+    AppState, GenesisParticipant, HostAuthority, HostBindingRecord, ServiceConfig, router,
 };
 use chain_owner_sdk::governance::{
     controller_did_rotation_signing_input, operator_rotation_signing_input,
@@ -806,7 +806,8 @@ async fn issuer_rotation_within_one_service_keeps_address_ownership() {
         "issuer_did",
         "issuer",
         3,
-    );
+    )
+    .await;
     let response = post(
         &fixture,
         &fixture.owner,
@@ -1362,7 +1363,8 @@ async fn ensure_issuer_service(fixture: &Fixture, service_id: &str, epoch: u64) 
         "issuer_did",
         "issuer",
         epoch,
-    );
+    )
+    .await;
     let response = post(
         fixture,
         &fixture.owner,
@@ -2122,8 +2124,125 @@ async fn anchor_list_requires_a_subject_filter() {
     assert!(anchors.as_array().unwrap().is_empty());
 }
 
+async fn ensure_sib_host_support(fixture: &Fixture, service_id: &str) {
+    if !fixture.state.config.host_bindings.enabled {
+        return;
+    }
+    let issuer_host_seed = [0x6c; 32];
+    let issuer_host_hkb = test_host_key_binding(&issuer_host_seed, [0x6d; 32], 1, None, 1, None);
+    let now = now_unix();
+    let issuer_did = fixture
+        .state
+        .attestation
+        .as_ref()
+        .map(|signer| signer.signer_did().to_string())
+        .unwrap_or_else(|| signer_did(0x11));
+    let issuer_host = fixture
+        .state
+        .host_authority
+        .as_ref()
+        .map(|authority| authority.host_ref())
+        .unwrap_or_else(|| HostRef::from_binding(&issuer_host_hkb));
+    let mut state = fixture.state.state.write().await;
+    let has_service_binding = state.host_bindings.values().any(|record| {
+        if record.state != "active"
+            || record.subject_kind != "service"
+            || record.subject_id != service_id
+        {
+            return false;
+        }
+        serde_json::from_str::<HostBindingClaims>(&record.claims_json).is_ok_and(|claims| {
+            claims.is_active_at(now)
+                && claims.subject_kind == "service"
+                && claims.subject_id == service_id
+        })
+    });
+    if !has_service_binding {
+        let claims = HostBindingClaims {
+            issuer: issuer_did.clone(),
+            subject_kind: "service".into(),
+            subject_id: service_id.to_string(),
+            host_id: issuer_host_hkb.host_id.clone(),
+            role: None,
+            scope: None,
+            workspace: None,
+            valid_from: now.saturating_sub(60).max(1),
+            valid_until: Some(now + 3_600),
+            binding_state: HostBindingState::Active,
+            initial_host_key_binding_hash: issuer_host_hkb.binding_hash(),
+            initial_hkb_generation: issuer_host_hkb.generation,
+            issuer_host,
+        };
+        let claims_json = serde_json::to_string(&claims).unwrap();
+        let binding_hash = payload_hash(claims_json.as_bytes());
+        state.host_bindings.insert(
+            binding_hash.clone(),
+            HostBindingRecord {
+                binding_hash,
+                subject_kind: "service".into(),
+                subject_id: service_id.to_string(),
+                host_id: issuer_host_hkb.host_id.clone(),
+                issuer_did,
+                claims_json,
+                valid_until: Some(now + 3_600),
+                state: "active".into(),
+                created_at: now,
+                updated_at: now,
+                revoked_at: None,
+            },
+        );
+    }
+    let has_host_anchor = state.anchors.values().any(|anchor| {
+        anchor.anchor_type == chain_sdk::AnchorType::HostIdentityAnchor
+            && matches!(
+                anchor.subject.as_ref(),
+                Some(chain_sdk::AnchorSubject::Host(host)) if host == &issuer_host_hkb.host_id
+            )
+    });
+    if !has_host_anchor {
+        let authority_host_seed = [0x64; 32];
+        let authority_hkb =
+            test_host_key_binding(&authority_host_seed, [0x65; 32], 1, None, 1, None);
+        let authority_binding = test_host_binding(
+            &[0x66; 32],
+            &authority_hkb,
+            &authority_host_seed,
+            &issuer_host_hkb,
+            &issuer_host_seed,
+            now,
+        );
+        let body = test_initial_host_identity_anchor(
+            &issuer_host_hkb,
+            &issuer_host_seed,
+            authority_binding,
+        );
+        let public_payload = serde_json::to_value(&body).unwrap();
+        let anchor = chain_sdk::AnchorRecord {
+            anchor_id: format!("0x{}", "0".repeat(64)),
+            anchor_type: chain_sdk::AnchorType::HostIdentityAnchor,
+            submitter_id: 1,
+            issuer_did: issuer_host_hkb.host_did.clone(),
+            delegated_by_did: None,
+            payload_hash: payload_hash(public_payload.to_string().as_bytes()),
+            revoked: false,
+            created_at: now,
+            valid_until: 0,
+            subject: Some(chain_sdk::AnchorSubject::Host(
+                issuer_host_hkb.host_id.clone(),
+            )),
+            public_payload: Some(public_payload),
+            service_id: None,
+            profile: None,
+            issuer_host: None,
+            issuer_host_proof: None,
+            subject_host: None,
+        };
+        state.anchors.insert(anchor.anchor_id.clone(), anchor);
+    }
+}
+
 #[cfg(feature = "test-host-provider")]
-fn service_credential(
+async fn service_credential(
     fixture: &Fixture,
     service_id: &str,
     did: &str,
@@ -2140,10 +2259,11 @@ fn service_credential(
         &format!("binding-{epoch}"),
         epoch,
     )
+    .await
 }
 
 #[cfg(feature = "test-host-provider")]
-fn service_credential_with(
+async fn service_credential_with(
     fixture: &Fixture,
     service_id: &str,
     did: &str,
@@ -2169,9 +2289,10 @@ fn service_credential_with(
         binding_id,
         epoch,
     )
+    .await
 }
 
-fn root_service_credential(
+async fn root_service_credential(
     fixture: &Fixture,
     service_id: &str,
     did: &str,
@@ -2196,10 +2317,37 @@ fn root_service_credential(
         &format!("fixture-{role}-{epoch}"),
         epoch,
     )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-fn service_binding_credential(
+async fn service_binding_credential(
+    fixture: &Fixture,
+    authority_key: &KeyId,
+    authority: &str,
+    service_id: &str,
+    did: &str,
+    binding_target: &str,
+    roles: Vec<String>,
+    binding_id: &str,
+    epoch: u64,
+) -> Value {
+    ensure_sib_host_support(fixture, service_id).await;
+    build_service_binding_credential(
+        fixture,
+        authority_key,
+        authority,
+        service_id,
+        did,
+        binding_target,
+        roles,
+        binding_id,
+        epoch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_service_binding_credential(
     fixture: &Fixture,
     authority_key: &KeyId,
     authority: &str,
@@ -2212,16 +2360,8 @@ fn service_binding_credential(
 ) -> Value {
     roles.sort();
     roles.dedup();
-    let now = now_unix();
-    let issuer_host_seed = [0x61; 32];
-    let issuer_host_hkb = test_host_key_binding(
-        &issuer_host_seed,
-        [0x62; 32],
-        1,
-        None,
-        now.saturating_sub(60),
-        Some(now + 3_600),
-    );
+    let issuer_host_seed = [0x6c; 32];
+    let issuer_host_hkb = test_host_key_binding(&issuer_host_seed, [0x6d; 32], 1, None, 1, None);
     let claims = ServiceIdentityBindingClaims {
         binding_id: binding_id.to_string(),
         service_id: service_id.to_string(),
@@ -2413,7 +2553,8 @@ async fn ensure_fixture_service(fixture: &Fixture) {
         "issuer_did",
         "issuer",
         1,
-    );
+    )
+    .await;
     let response = post(
         fixture,
         &fixture.owner,
@@ -2616,7 +2757,8 @@ async fn service_registry_and_service_id_anchor_flow() {
         vec!["service".into()],
         "binding-role-mismatch",
         2,
-    );
+    )
+    .await;
     let response = post(
         &fixture,
         &fixture.issuer,
@@ -2640,7 +2782,8 @@ async fn service_registry_and_service_id_anchor_flow() {
         "issuer_did",
         "issuer",
         1,
-    );
+    )
+    .await;
     let response = post(
         &fixture,
         &fixture.issuer,
@@ -2928,7 +3071,7 @@ async fn register_host_authority_service(fixture: &Fixture, service_id: &str, is
         response.status()
     );
     let credential =
-        root_service_credential(fixture, service_id, issuer_did, "issuer_did", "issuer", 2);
+        root_service_credential(fixture, service_id, issuer_did, "issuer_did", "issuer", 2).await;
     let response = post(
         fixture,
         &fixture.owner,
@@ -3208,6 +3351,140 @@ async fn fixture_with_host_binding_authority() -> (tempfile::TempDir, Fixture) {
 
 #[cfg(feature = "test-host-provider")]
 #[tokio::test]
+async fn service_identity_binding_requires_service_host_and_current_host() {
+    use chain_sdk::AnchorSubject;
+
+    let (_home, fixture) = fixture_with_host_binding_authority().await;
+    let authority = fixture
+        .owner
+        .0
+        .strip_prefix("chain-account/")
+        .unwrap()
+        .to_string();
+    let issuer_host_hkb = test_host_key_binding(&[0x6c; 32], [0x6d; 32], 1, None, 1, None);
+
+    let create_service = |service_id: &'static str| {
+        let fixture = &fixture;
+        async move {
+            let response = post(
+                fixture,
+                &fixture.owner,
+                "register_service",
+                "/services",
+                json!({"service_id": service_id, "service_kind": "base_gateway"}),
+            )
+            .await;
+            assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+        }
+    };
+
+    create_service("service:sib-policy-a").await;
+    let credential = build_service_binding_credential(
+        &fixture,
+        &fixture.owner,
+        &authority,
+        "service:sib-policy-a",
+        "did:web:issuer.example.com",
+        "issuer_did",
+        vec!["issuer".into()],
+        "sib-policy-a-1",
+        2,
+    );
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_service_did",
+        "/services/service:sib-policy-a/dids",
+        json!({
+            "did": "did:web:issuer.example.com",
+            "role": "issuer",
+            "credential": credential,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "SERVICE_HOST_BINDING_REQUIRED");
+
+    ensure_sib_host_support(&fixture, "service:sib-policy-a").await;
+    let credential = build_service_binding_credential(
+        &fixture,
+        &fixture.owner,
+        &authority,
+        "service:sib-policy-a",
+        "did:web:issuer.example.com",
+        "issuer_did",
+        vec!["issuer".into()],
+        "sib-policy-a-2",
+        2,
+    );
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_service_did",
+        "/services/service:sib-policy-a/dids",
+        json!({
+            "did": "did:web:issuer.example.com",
+            "role": "issuer",
+            "credential": credential,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+
+    create_service("service:sib-policy-b").await;
+    ensure_sib_host_support(&fixture, "service:sib-policy-b").await;
+    {
+        let mut state = fixture.state.state.write().await;
+        let anchor_id = state
+            .anchors
+            .iter()
+            .find_map(|(anchor_id, anchor)| {
+                (anchor.anchor_type == chain_sdk::AnchorType::HostIdentityAnchor
+                    && matches!(
+                        anchor.subject.as_ref(),
+                        Some(AnchorSubject::Host(host)) if host == &issuer_host_hkb.host_id
+                    ))
+                .then(|| anchor_id.clone())
+            })
+            .expect("seeded SIB host anchor");
+        let record = state.anchors.get_mut(&anchor_id).unwrap();
+        let mut body: HostIdentityAnchor =
+            serde_json::from_value(record.public_payload.clone().expect("host anchor payload"))
+                .unwrap();
+        body.claim.host_key_binding.generation += 1;
+        record.public_payload = Some(serde_json::to_value(body).unwrap());
+    }
+    let credential = build_service_binding_credential(
+        &fixture,
+        &fixture.owner,
+        &authority,
+        "service:sib-policy-b",
+        "did:web:issuer.example.com",
+        "issuer_did",
+        vec!["issuer".into()],
+        "sib-policy-b-1",
+        2,
+    );
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_service_did",
+        "/services/service:sib-policy-b/dids",
+        json!({
+            "did": "did:web:issuer.example.com",
+            "role": "issuer",
+            "credential": credential,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "HOST_IDENTITY_NOT_CURRENT");
+}
+
+#[cfg(feature = "test-host-provider")]
+#[tokio::test]
 async fn service_host_binding_issuance_status_and_initial_anchor_flow() {
     let (_home, fixture) = fixture_with_host_binding_authority().await;
     register_anchor_type(&fixture, "HostIdentityAnchor").await;
@@ -3394,11 +3671,11 @@ async fn service_host_binding_survives_snapshot_and_restore() {
         .send()
         .await
         .unwrap();
-    assert!(
-        restore.status().is_success(),
-        "restore failed: {}",
-        restore.status()
-    );
+    let restore_status = restore.status();
+    if !restore_status.is_success() {
+        let restore_body = restore.text().await.unwrap();
+        panic!("restore failed: {restore_status}: {restore_body}");
+    }
     let status: Value = reqwest::get(format!(
         "{}/service-host-bindings/{binding_hash}/status",
         fixture.base

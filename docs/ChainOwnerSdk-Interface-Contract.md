@@ -627,10 +627,10 @@ contain the requested role (`issuer` or `service`); `binding_id` is single-use.
 `ServiceDidRole::Issuer` replaces the current issuer binding; `ServiceDidRole::Service`
 adds a service binding. A service identity is returned as the chain-sdk
 `ServiceIdentity`; `ServiceRegistryRecord` is the summary returned by registration.
-History and revocation are host-service concerns. The current chain-owner verifier
-checks authority role and credential format; Service active PrincipalHostBinding and
-authority Host currentness remain separate authority-policy follow-ups for the SIB
-profile.
+History and revocation are host-service concerns. The chain-owner verifier checks
+authority role and credential format; when `[host_bindings].enabled`, it also requires
+an active Service PrincipalHostBinding for the service and a current
+HostIdentityAnchor for the credential's `issuer_host` HostDID/HostKeyBinding pin.
 
 Here `service_id` is the stable Service identifier; ServiceDID/IssuerDID values are key
 expressions bound to it, while service-registry records are authority state and

@@ -29,7 +29,8 @@ use chain_owner_sdk::{BusinessType, ChainOwnerError, ChainRole, RegistrationFiel
 use chain_sdk::did_sdk::host::{
     AttestedHostIdentityStatus, HostBindingAuthoritySigner, HostBindingClaims, HostBindingError,
     HostBindingState, HostExecutionProof, HostIdentityAnchor, HostIdentityAnchorError,
-    HostIdentityStatusProof, HostRef, PrincipalHostBinding, issue_principal_host_binding,
+    HostIdentityStatusKind, HostIdentityStatusProof, HostRef, PrincipalHostBinding,
+    issue_principal_host_binding,
 };
 use chain_sdk::did_sdk::{
     AuthorityDelegationMode, AuthorityDelegationVerificationContext, DidSdkError,
@@ -3515,6 +3516,25 @@ fn active_participant_host_binding_claims(
     })
 }
 
+fn active_service_host_binding_exists(state: &ServiceState, service_id: &str, now: u64) -> bool {
+    state.host_bindings.values().any(|record| {
+        if record.state != "active"
+            || record.subject_kind != "service"
+            || record.subject_id != service_id
+            || record
+                .valid_until
+                .is_some_and(|valid_until| valid_until < now)
+        {
+            return false;
+        }
+        serde_json::from_str::<HostBindingClaims>(&record.claims_json).is_ok_and(|claims| {
+            claims.is_active_at(now)
+                && claims.subject_kind == "service"
+                && claims.subject_id == service_id
+        })
+    })
+}
+
 fn platform_authority_record_allowed(
     state: &ServiceState,
     authority: &ServiceAuthorityRecord,
@@ -3832,6 +3852,33 @@ async fn register_service_did(
         return Err(ApiError::forbidden(
             "credential authority is not root or an approved platform authority for this service",
         ));
+    }
+    if state.config.host_bindings.enabled {
+        if !active_service_host_binding_exists(&snapshot, &service_id, now) {
+            return Err(ApiError::conflict(
+                "SERVICE_HOST_BINDING_REQUIRED",
+                "service has no active Service PrincipalHostBinding",
+            ));
+        }
+        let current = current_host_anchor(&snapshot, &claims.issuer_host.host_id)
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| {
+                ApiError::conflict(
+                    "HOST_IDENTITY_REQUIRED",
+                    "credential issuer_host has no HostIdentityAnchor",
+                )
+            })?;
+        let host_status = currentness_status(&current, now).map_err(ApiError::internal)?;
+        if host_status.status != HostIdentityStatusKind::Active
+            || host_status.host_did != claims.issuer_host.host_did
+            || host_status.host_key_binding_hash != claims.issuer_host.host_key_binding_hash
+            || host_status.generation != claims.issuer_host.generation
+        {
+            return Err(ApiError::conflict(
+                "HOST_IDENTITY_NOT_CURRENT",
+                "credential issuer_host Host keys are not current",
+            ));
+        }
     }
     let expected_binding_target = match request.role {
         ServiceDidRole::Service => "service_did",

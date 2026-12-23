@@ -713,7 +713,7 @@ AddressWorkspaceBinding 的语义规则：
    - 如使用平台 authority，先由 root 通过 `approve_platform_authority` 批准；该 authority 的 operator 必须已经是 active participant，并具有 active PrincipalHostBinding，root 提交 root 签名的 AuthorityDelegation v2 `platform_record` 凭证；
    - root 或已批准的平台 authority 注册 service（例如 `svc:base`，kind `BaseGateway`）；
    - 通过 `register_service_did` 注册 Gateway 的 ServiceDID/IssuerDID 绑定，附上 `ServiceIdentityBinding` v1；`binding_id` 必须全局唯一；
-   - `ServiceIdentityBinding` 的 `authority` 是 SS58 chain account，必须等于当前操作的 operator（root 提交时可以是 root 或该 service 的已批准 authority），并带 issuer Host proof；`service_id`/`subject_did`/`binding_target`/`authority_kind`/`scope_kind`/`scope_id`/role 必须与目标请求一致；`epoch` 目前只是 advisory；issuer binding 的 DID 必须等于 Gateway 的 controller DID；
+   - `ServiceIdentityBinding` 的 `authority` 是 SS58 chain account，必须等于当前操作的 operator（root 提交时可以是 root 或该 service 的已批准 authority），并带 issuer Host proof；`service_id`/`subject_did`/`binding_target`/`authority_kind`/`scope_kind`/`scope_id`/role 必须与目标请求一致；`epoch` 目前只是 advisory；issuer binding 的 DID 必须等于 Gateway 的 controller DID；当 `[host_bindings].enabled` 时，service 必须已有 active Service PrincipalHostBinding，且 SIB 的 `issuer_host` 必须有 current HostIdentityAnchor（HostDID/HKB hash/generation 匹配）；
    - scoped anchor 需要 active issuer binding；只注册服务但不注册 issuer，创建 EmailBinding 锚会失败。
 5. **Gateway 本地引导**
    - 在 Gateway 本地生成自己的 chain-account key、participant/issuer ed25519 key 和 ServiceDID（service-did namespace）；ServiceDID 作为运行时根，issuer key 用于锚/VC；

@@ -36,6 +36,7 @@ pub use config::{
 };
 pub use error::ApiError;
 pub use host_authority::HostAuthority;
+pub use state::HostBindingRecord;
 
 /// Build the service router.
 pub fn router(state: Arc<AppState>) -> Router {

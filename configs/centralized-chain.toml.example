@@ -72,5 +72,8 @@ key_id = ""
 # the attestation signer (A) and stores records in primary State (S1). Production
 # targets are dedicated Service/governance authority keys (B) and a separate
 # authority state with snapshot v3/audit (S2); both are not implemented.
-# Default off.
+# When enabled, ServiceDID registration also requires an active Service
+# PrincipalHostBinding for the service and a current HostIdentityAnchor for the
+# SIB issuer_host. Production deployments must enable this subsystem.
+# Default off for development/test.
 enabled = false
