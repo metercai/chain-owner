@@ -377,6 +377,73 @@ async fn host_identity_anchor_requires_dedicated_registration_path() {
 }
 
 #[tokio::test]
+async fn issuer_can_create_anchor_with_host_evidence_fields() {
+    let fixture = fixture().await;
+    let register = json!({"anchor_type": {"kind": "EmailBinding"}});
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_anchor_type",
+        "/anchor-types",
+        register,
+    )
+    .await;
+    assert!(response.status().is_success());
+
+    let host_id = format!("host_{}", "11".repeat(32));
+    let host_did = "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP";
+    let host_key_binding_hash = format!("blake2b:{}", "22".repeat(32));
+    let host_ref = json!({
+        "host_id": &host_id,
+        "host_did": host_did,
+        "host_key_binding_hash": &host_key_binding_hash,
+        "generation": 1,
+    });
+    let host_proof = json!({
+        "profile": "host.execution-proof/v1",
+        "purpose": "anchor.email-binding.issue",
+        "payload_hash": format!("blake2b:{}", "33".repeat(32)),
+        "host_id": &host_id,
+        "host_did": host_did,
+        "host_key_binding_hash": &host_key_binding_hash,
+        "generation": 1,
+        "issued_at": 1_700_000_000u64,
+        "nonce": "ab".repeat(32),
+        "signature": vec![0u8; 64],
+    });
+    let subject_host = format!("host_{}", "44".repeat(32));
+    let body = json!({
+        "anchor_type": {"kind": "EmailBinding"},
+        "payload_hash": "blake2b:host-evidence",
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "bob@issuer.example.com"},
+        "service_id": DEFAULT_SERVICE_ID,
+        "profile": "anchor.email-binding/v1",
+        "issuer_host": host_ref,
+        "issuer_host_proof": host_proof,
+        "subject_host": subject_host,
+    });
+    let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let value: Value = response.json().await.unwrap();
+    let anchor_id = value["anchor_id"].as_str().unwrap();
+
+    let anchor: Value = reqwest::get(format!("{}/anchors/{anchor_id}", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(anchor["profile"], "anchor.email-binding/v1");
+    assert_eq!(anchor["issuer_host"]["host_id"], host_id);
+    assert_eq!(
+        anchor["issuer_host_proof"]["purpose"],
+        "anchor.email-binding.issue"
+    );
+    assert_eq!(anchor["subject_host"], subject_host);
+}
+
+#[tokio::test]
 async fn address_fact_anchors_have_one_service_owner() {
     let fixture = fixture().await;
     register_anchor_type(&fixture, "EmailBinding").await;
