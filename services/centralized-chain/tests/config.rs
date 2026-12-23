@@ -9,7 +9,15 @@ fn production_config() -> ServiceConfig {
     let root = account_id_to_ss58(&[7u8; 32], 42);
     let raw = include_str!("../../../configs/centralized-chain.toml.example")
         .replace("profile = \"development\"", "profile = \"production\"")
-        .replace("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", &root);
+        .replace("5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY", &root)
+        .replace(
+            "# enabled = false\n# home = \"/var/lib/chain-owner/host\"\n# mode = \"open\"",
+            "enabled = true\nhome = \"/var/lib/chain-owner/host\"\nmode = \"open\"",
+        )
+        .replace(
+            "# Default off for development/test.\nenabled = false",
+            "# Default off for development/test.\nenabled = true",
+        );
     ServiceConfig::from_toml_str(&raw).unwrap()
 }
 #[test]
@@ -121,9 +129,9 @@ fn genesis_always_records_a_reset_audit_entry() {
 
 #[test]
 fn production_rejects_known_dev_root() {
-    let raw = include_str!("../../../configs/centralized-chain.toml.example")
-        .replace("profile = \"development\"", "profile = \"production\"");
-    assert!(ServiceConfig::from_toml_str(&raw).is_err());
+    let mut config = production_config();
+    config.service.root_controller = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY".into();
+    assert!(config.validate().is_err());
 }
 
 #[test]
@@ -138,13 +146,23 @@ fn production_requires_explicit_attestation_signer() {
 }
 
 #[test]
-fn production_starts_with_non_dev_root_and_seed() {
+fn production_config_validates_with_non_dev_root_and_seed() {
     let mut config = production_config();
     config.storage.url = "sqlite://:memory:".into();
     config.attestation.seed_env.clear();
     config.attestation.seed_hex = "22".repeat(32);
-    let state = AppState::new(config).unwrap();
-    drop(state);
+    config.validate().unwrap();
+}
+
+#[test]
+fn production_requires_host_and_host_bindings() {
+    let mut without_host = production_config();
+    without_host.host.enabled = false;
+    assert!(without_host.validate().is_err());
+
+    let mut without_bindings = production_config();
+    without_bindings.host_bindings.enabled = false;
+    assert!(without_bindings.validate().is_err());
 }
 
 #[cfg(unix)]

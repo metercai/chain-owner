@@ -886,8 +886,8 @@ the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind` and
   least one active Service PrincipalHostBinding (`409 SERVICE_HOST_BINDING_REQUIRED`
   otherwise), and the credential `issuer_host` must name a current HostIdentityAnchor
   whose HostDID/HostKeyBinding hash/generation match the credential (`409
-  HOST_IDENTITY_REQUIRED` or `409 HOST_IDENTITY_NOT_CURRENT`). Production deployments must
-  enable host bindings; development profiles may leave them disabled.
+  HOST_IDENTITY_REQUIRED` or `409 HOST_IDENTITY_NOT_CURRENT`). The production
+  profile requires both [host].enabled and [host_bindings].enabled.
 - An active duplicate DID binding is 409 `DID_ALREADY_BOUND`. Revoking a service DID
   revokes one active binding and records it in history; if none is active the route
   returns 404 `SERVICE_BINDING_NOT_FOUND`. Service revocation marks the service and

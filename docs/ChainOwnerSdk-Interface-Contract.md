@@ -631,6 +631,7 @@ History and revocation are host-service concerns. The chain-owner verifier check
 authority role and credential format; when `[host_bindings].enabled`, it also requires
 an active Service PrincipalHostBinding for the service and a current
 HostIdentityAnchor for the credential's `issuer_host` HostDID/HostKeyBinding pin.
+The production profile requires `[host].enabled` and `[host_bindings].enabled`.
 
 Here `service_id` is the stable Service identifier; ServiceDID/IssuerDID values are key
 expressions bound to it, while service-registry records are authority state and

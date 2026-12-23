@@ -345,6 +345,16 @@ impl ServiceConfig {
             ));
         }
         if self.service.profile == "production" {
+            if !self.host.enabled {
+                return Err(crate::error::ApiError::config(
+                    "production profile requires host.enabled = true",
+                ));
+            }
+            if !self.host_bindings.enabled {
+                return Err(crate::error::ApiError::config(
+                    "production profile requires host_bindings.enabled = true",
+                ));
+            }
             if KNOWN_DEV_ROOTS.contains(&self.service.root_controller.as_str()) {
                 return Err(crate::error::ApiError::config(
                     "production profile rejects known development root_controller keys",

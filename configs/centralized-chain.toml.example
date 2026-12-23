@@ -74,6 +74,6 @@ key_id = ""
 # authority state with snapshot v3/audit (S2); both are not implemented.
 # When enabled, ServiceDID registration also requires an active Service
 # PrincipalHostBinding for the service and a current HostIdentityAnchor for the
-# SIB issuer_host. Production deployments must enable this subsystem.
+# SIB issuer_host. The production profile requires this subsystem (and [host]).
 # Default off for development/test.
 enabled = false
