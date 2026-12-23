@@ -270,7 +270,7 @@ target DID. Reads are public unless noted.
 |---|---|---|---|---|
 | GET | `/anchors` | Public | Query: `subject` (required); optional `anchor_type` or `type`, `submitter_id`, `issuer_did` | JSON array of live, subject-scoped anchor views |
 | GET | `/anchors/{anchor_id}` | Public | — | `AnchorRecord`; 404 |
-| POST | `/anchors` | Issuer or ChainOwner | `{anchor_type, payload_hash, valid_until, issuer_did?, subject?, public_payload?, service_id?, idempotency_key?}`; `service_id` required for scoped types | 201 `{anchor_id}`; 200 on idempotent replay |
+| POST | `/anchors` | Issuer or ChainOwner | `{anchor_type, payload_hash, valid_until, issuer_did?, subject?, public_payload?, service_id?, idempotency_key?, profile?, issuer_host?, issuer_host_proof?, subject_host?}`; `service_id` required for scoped types | 201 `{anchor_id}`; 200 on idempotent replay |
 | GET | `/anchors/{anchor_id}/attested?nonce=<...>` | Public | — | `AttestedAnchor`; 400 without nonce; 503 without signer |
 | POST | `/anchors/{anchor_id}/revoke` | Issuer/ChainOwner who is submitter or any ChainOwner | `{}` | 200 |
 | POST | `/anchors/{anchor_id}/renew` | Issuer/ChainOwner who is submitter or any ChainOwner | `{valid_until}` or `{new_valid_until}` | 200 |
@@ -316,7 +316,11 @@ Create-anchor idempotency:
   chain-sdk send a stable 64-hex key.
 - The scope is `(participant_id, idempotency_key)`. The fingerprint covers the effective
   `issuer_did`, `anchor_type`, `payload_hash`, `valid_until`, `subject`,
-  `public_payload` and `service_id`.
+  `public_payload`, `service_id`, `profile`, `issuer_host`, `issuer_host_proof` and
+  `subject_host`.
+- The optional host fields allow host-grounded core Anchor profiles to store the issuer Host
+  evidence in the Anchor record. Chain-owner does not decide the Host proof's trust; the fields are
+  G8-covered and clients verify them with did-sdk `verify_hosted_anchor_claim`.
 - The first valid request creates one anchor, increments `next_anchor_seq`, appends an
   `AnchorCreated` event/audit entry and returns 201 `{anchor_id}`. A repeat with the
   same key and fingerprint returns 200 `{anchor_id}` with no new anchor, sequence
