@@ -11,7 +11,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chain_owner_sdk::authority::PlatformAuthorityDelegation;
 use chain_owner_sdk::governance::{
     build_delegated_anchor_record, build_participant_record, delegated_anchor_payload_hash,
     validate_delegated_anchor,
@@ -27,11 +26,13 @@ use chain_owner_sdk::wire::{
     RegisterServiceAuthorityBody, RegisterServiceBody, RegisterServiceDidBody, UpdateOperatorBody,
 };
 use chain_owner_sdk::{BusinessType, ChainOwnerError, ChainRole, RegistrationFields};
-use chain_sdk::did_sdk::DidSdkError;
 use chain_sdk::did_sdk::host::{
     AttestedHostIdentityStatus, HostBindingAuthoritySigner, HostBindingClaims, HostBindingError,
     HostBindingState, HostExecutionProof, HostIdentityAnchor, HostIdentityAnchorError,
     HostIdentityStatusProof, HostRef, PrincipalHostBinding, issue_principal_host_binding,
+};
+use chain_sdk::did_sdk::{
+    AuthorityDelegationMode, AuthorityDelegationVerificationContext, DidSdkError,
 };
 use chain_sdk::keyvault_core::signing_input::host_identity_status_v1;
 use chain_sdk::{
@@ -3475,19 +3476,75 @@ fn service_scope_kind(kind: ServiceKind) -> &'static str {
     }
 }
 
+fn authority_delegation_service_kind(value: &str) -> Option<ServiceKind> {
+    match value {
+        "base_gateway" => Some(ServiceKind::BaseGateway),
+        "advanced_platform" => Some(ServiceKind::AdvancedPlatform),
+        "chain_owner" => Some(ServiceKind::ChainOwner),
+        _ => None,
+    }
+}
+
+fn active_participant_host_binding_claims(
+    state: &ServiceState,
+    participant_id: u32,
+    now: u64,
+) -> Option<HostBindingClaims> {
+    state.host_bindings.values().find_map(|record| {
+        if record.state != "active"
+            || record.subject_kind != "participant"
+            || record.subject_id != participant_id.to_string()
+        {
+            return None;
+        }
+        if record
+            .valid_until
+            .is_some_and(|valid_until| valid_until < now)
+        {
+            return None;
+        }
+        let claims: HostBindingClaims = serde_json::from_str(&record.claims_json).ok()?;
+        if claims.is_active_at(now)
+            && claims.subject_kind == "participant"
+            && claims.subject_id == participant_id.to_string()
+        {
+            Some(claims)
+        } else {
+            None
+        }
+    })
+}
+
+fn platform_authority_record_allowed(
+    state: &ServiceState,
+    authority: &ServiceAuthorityRecord,
+    service_kind: ServiceKind,
+    service_id: &str,
+    now: u64,
+) -> bool {
+    let claims = &authority.authority_delegation.claims;
+    authority.active
+        && authority.service_kind == service_kind
+        && authority.scope_id == service_id
+        && claims.delegate == authority.operator
+        && state.account_participant.get(&authority.operator)
+            == Some(&claims.delegate_participant_id)
+        && active_participant_host_binding_claims(state, claims.delegate_participant_id, now)
+            .is_some()
+}
+
 fn platform_authority_allowed(
     state: &ServiceState,
     actor: &Actor,
     service_kind: ServiceKind,
     service_id: &str,
 ) -> bool {
+    let now = now_unix();
     state
         .service_authorities
         .get(actor.operator())
         .is_some_and(|authority| {
-            authority.active
-                && authority.service_kind == service_kind
-                && authority.scope_id == service_id
+            platform_authority_record_allowed(state, authority, service_kind, service_id, now)
         })
 }
 
@@ -3521,24 +3578,54 @@ async fn approve_platform_authority(
     .await?;
     ensure_root(&state, &actor)?;
     let request: RegisterServiceAuthorityBody = parse_body(&body)?;
-    chain_sdk::keyvault_core::crypto::ss58_to_account_id(&request.operator)
-        .map_err(|error| ApiError::invalid(format!("invalid operator SS58: {error}")))?;
-    let delegation = PlatformAuthorityDelegation::new(
-        state.config.service.root_controller.clone(),
-        request.operator.clone(),
-        request.service_kind,
-        request.scope_id.clone(),
-        request.authority_signature.clone(),
-    );
-    delegation.verify_signature()?;
+    let credential = request.credential;
+    credential.verify_proofs().map_err(|error| {
+        ApiError::unprocessable("INVALID_AUTHORITY_DELEGATION", error.to_string())
+    })?;
+    if credential.claims.delegation_mode != AuthorityDelegationMode::PlatformRecord {
+        return Err(ApiError::unprocessable(
+            "INVALID_AUTHORITY_DELEGATION",
+            "platform authority approval requires platform_record mode",
+        ));
+    }
+    if credential.claims.issuer != state.config.service.root_controller {
+        return Err(ApiError::unprocessable(
+            "INVALID_AUTHORITY_DELEGATION",
+            "credential issuer is not the configured root authority",
+        ));
+    }
+    let service_kind = credential
+        .claims
+        .service_kind
+        .as_deref()
+        .and_then(authority_delegation_service_kind)
+        .ok_or_else(|| {
+            ApiError::unprocessable(
+                "INVALID_AUTHORITY_DELEGATION",
+                "platform_record credential service_kind is invalid",
+            )
+        })?;
+    let scope_id = credential.claims.scope_id.clone().ok_or_else(|| {
+        ApiError::unprocessable(
+            "INVALID_AUTHORITY_DELEGATION",
+            "platform_record credential is missing scope_id",
+        )
+    })?;
+    let operator = credential.claims.delegate.clone();
     let snapshot = state.snapshot().await;
     let participant_id = snapshot
         .account_participant
-        .get(&request.operator)
+        .get(&operator)
         .copied()
         .ok_or_else(|| {
             ApiError::not_found("PARTICIPANT_NOT_FOUND", "authority operator not registered")
         })?;
+    if participant_id != credential.claims.delegate_participant_id {
+        return Err(ApiError::unprocessable(
+            "INVALID_AUTHORITY_DELEGATION",
+            "delegate_participant_id does not match the delegate participant mapping",
+        ));
+    }
     if !snapshot
         .participants
         .get(&participant_id)
@@ -3549,9 +3636,24 @@ async fn approve_platform_authority(
             "authority operator is inactive",
         ));
     }
-    let operator = request.operator.clone();
-    let service_kind = request.service_kind;
-    let scope_id = request.scope_id.clone();
+    let now = now_unix();
+    let host_binding = active_participant_host_binding_claims(&snapshot, participant_id, now)
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "PARTICIPANT_HOST_BINDING_REQUIRED",
+                "delegate participant has no active PrincipalHostBinding",
+            )
+        })?;
+    credential
+        .verify_with_context(&AuthorityDelegationVerificationContext {
+            now,
+            authority_record_active: true,
+            delegate_operator: &operator,
+            active_host_binding: Some(&host_binding),
+        })
+        .map_err(|error| {
+            ApiError::unprocessable("INVALID_AUTHORITY_DELEGATION", error.to_string())
+        })?;
     let record = commit(
         &state,
         &actor,
@@ -3564,7 +3666,7 @@ async fn approve_platform_authority(
                 service_kind,
                 scope_id: scope_id.clone(),
                 active: true,
-                platform_authority_delegation: delegation,
+                authority_delegation: credential,
             };
             state
                 .service_authorities
@@ -3577,7 +3679,7 @@ async fn approve_platform_authority(
         "ServiceAuthorityApproved",
         None,
         Some(participant_id),
-        json!({"operator": request.operator, "service_kind": request.service_kind, "scope_id": request.scope_id}),
+        json!({"operator": record.operator, "service_kind": record.service_kind, "scope_id": record.scope_id}),
     ));
     Ok((StatusCode::CREATED, Json(record)))
 }
@@ -3682,7 +3784,8 @@ async fn register_service_did(
     credential
         .verify_signature()
         .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
-    if !credential.is_valid_at(now_unix()) {
+    let now = now_unix();
+    if !credential.is_valid_at(now) {
         return Err(ApiError::unprocessable(
             "INVALID_SERVICE_BINDING",
             "credential is expired or not yet valid",
@@ -3706,15 +3809,20 @@ async fn register_service_did(
         ));
     }
     let root = is_root_actor(&state, &actor);
+    let now = now_unix();
     let credential_authority_allowed = if root {
         credential.authority == actor.operator()
             || snapshot
                 .service_authorities
                 .get(&credential.authority)
                 .is_some_and(|authority| {
-                    authority.active
-                        && authority.service_kind == identity.service_kind
-                        && authority.scope_id == service_id
+                    platform_authority_record_allowed(
+                        &snapshot,
+                        authority,
+                        identity.service_kind,
+                        &service_id,
+                        now,
+                    )
                 })
     } else {
         credential.authority == actor.operator()

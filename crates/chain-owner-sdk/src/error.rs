@@ -22,9 +22,9 @@ pub enum ChainOwnerError {
     #[error("did:web resolution failed: {0}")]
     DidWebResolution(String),
 
-    /// A root-signed platform-authority delegation is invalid.
-    #[error("Invalid platform authority delegation: {0}")]
-    InvalidPlatformAuthorityDelegation(String),
+    /// A root-signed AuthorityDelegation v2 credential is invalid.
+    #[error("Invalid authority delegation: {0}")]
+    InvalidAuthorityDelegation(String),
 
     /// New operator signature is missing or invalid.
     #[error("Invalid operator signature: {0}")]

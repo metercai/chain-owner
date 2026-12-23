@@ -1,5 +1,6 @@
 //! HTTP wire DTOs shared by the client and the centralized service.
 
+use chain_sdk::did_sdk::AuthorityDelegation;
 use chain_sdk::did_sdk::host::{HostBindingClaims, HostExecutionProof};
 use chain_sdk::{
     AnchorType, BusinessType, ChainRole, SelfIdentityBinding, ServiceDidRole, ServiceKind,
@@ -116,14 +117,8 @@ pub struct ServiceErrorBody {
 /// `POST /service-authorities` body.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterServiceAuthorityBody {
-    /// Approved SS58 chain-account operator.
-    pub operator: String,
-    /// Service kind.
-    pub service_kind: ServiceKind,
-    /// Scope ID.
-    pub scope_id: String,
-    /// Hex-encoded root signature over PlatformAuthorityDelegation-v1.
-    pub authority_signature: String,
+    /// Root-signed AuthorityDelegation v2 platform_record credential.
+    pub credential: AuthorityDelegation,
 }
 
 /// `POST /services` body.

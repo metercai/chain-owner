@@ -49,7 +49,7 @@ pub use error::ChainOwnerError;
 pub use keys::OwnerKeys;
 pub use sdk::{ChainOwnerSdk, ServiceRegistryAdmin};
 pub use types::{
-    AnchorRecord, AnchorType, BusinessType, ChainRole, DelegatedAnchorRequest,
+    AnchorRecord, AnchorType, AuthorityDelegation, BusinessType, ChainRole, DelegatedAnchorRequest,
     ForceUpdateControllerDidRequest, GovernanceProof, HostBindingStatus, OwnerIdentity,
     ParticipantRecord, ProofPurpose, RegisterParticipantRequest, RegistrationChallenge,
     RegistrationFields, ServiceAuthorityRecord, ServiceHostBindingStatus, ServiceRegistryRecord,

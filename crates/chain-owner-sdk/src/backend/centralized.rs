@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use chain_sdk::did_sdk::AuthorityDelegation;
 use chain_sdk::did_sdk::host::{HostBindingClaims, HostExecutionProof, PrincipalHostBinding};
 use chain_sdk::keyvault_core::KeyVault;
 use chain_sdk::{
@@ -184,9 +185,7 @@ fn map_code(status: u16, error: &ServiceErrorBody, participant_id: Option<u32>) 
         "INVALID_DID_SIGNATURE" => ChainOwnerError::InvalidDidSignature(message),
         "INVALID_OPERATOR_SIGNATURE" => ChainOwnerError::InvalidOperatorSignature(message),
         "INVALID_DELEGATION_SIGNATURE" => ChainOwnerError::InvalidDelegationSignature(message),
-        "INVALID_AUTHORITY_DELEGATION" => {
-            ChainOwnerError::InvalidPlatformAuthorityDelegation(message)
-        }
+        "INVALID_AUTHORITY_DELEGATION" => ChainOwnerError::InvalidAuthorityDelegation(message),
         "ISSUER_NOT_AUTHORIZED" => ChainOwnerError::IssuerNotAuthorizedForVcType(message),
         "PARTICIPANT_ALREADY_EXISTS" | "DID_ALREADY_BOUND" | "OPERATOR_ALREADY_BOUND" => {
             ChainOwnerError::ParticipantAlreadyExists(message.clone(), message)
@@ -422,16 +421,10 @@ impl ChainOwnerSdk for CentralizedChainOwnerSdk {
 impl ServiceRegistryAdmin for CentralizedChainOwnerSdk {
     async fn approve_platform_authority(
         &self,
-        operator: &str,
-        service_kind: ServiceKind,
-        scope_id: &str,
-        authority_signature: &[u8],
+        credential: &AuthorityDelegation,
     ) -> Result<ServiceAuthorityRecord, ChainOwnerError> {
         let body = RegisterServiceAuthorityBody {
-            operator: operator.to_string(),
-            service_kind,
-            scope_id: scope_id.to_string(),
-            authority_signature: encode_signature_hex(authority_signature),
+            credential: credential.clone(),
         };
         let response = self
             .signed_post("approve_platform_authority", "/service-authorities", &body)

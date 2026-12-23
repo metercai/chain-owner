@@ -125,7 +125,7 @@ impl From<chain_owner_sdk::ChainOwnerError> for ApiError {
                 "DID_WEB_RESOLUTION_FAILED",
                 message,
             ),
-            E::InvalidPlatformAuthorityDelegation(message) => {
+            E::InvalidAuthorityDelegation(message) => {
                 Self::unprocessable("INVALID_AUTHORITY_DELEGATION", message)
             }
             E::InvalidOperatorSignature(message) => {

@@ -228,7 +228,7 @@ Proof：对精确字节的密码学证据；不等于 Credential
 |---|---|---|---|
 | **Anchor Credential（锚）** | 公开、最小披露；由权威注册表保存并可经证明读取 | 承诺的 payload hash、issuer、subject/scope、类型、生命周期/撤销 | EmailBinding、KeyEncryption、DomainControl、IssuedVc |
 | **VC（Verifiable Credential）** | 由持有者/其宿主保存，按需出示；可含隐私内容和选择性披露 | issuer proof、credentialSubject、claims、可选 expiration/credentialStatus | EmailBindingVC、服务/SD VC、host-profile VC |
-| **非 W3C Credential** | 由相应 authority/store 保存或交付；使用 provider 定义的格式与验证 | 服务/参与方绑定、平台授权、Host 许可等 | `SelfIdentityBinding-v1`、`PlatformAuthorityDelegation-v1`、HostLicense |
+| **非 W3C Credential** | 由相应 authority/store 保存或交付；使用 provider 定义的格式与验证 | 服务/参与方绑定、平台授权、Host 许可等 | `SelfIdentityBinding-v1`、AuthorityDelegation v2、HostLicense |
 
 - **“事实”不是与 Credential 并列的独立信任对象。** 旧文档中的“事实”是 Credential 的声明内容（claim/preimage）；保留“事实锚”作为 anchor type 的领域称呼，但它的对象类别是 Anchor Credential。被承诺的声明内容与承载它的 Credential 仍然必须区分。
 - **Anchor 的公开性**指只公开最小必要字段和承诺；不代表承诺前的完整声明可以公开。
@@ -257,7 +257,7 @@ Proof：对精确字节的密码学证据；不等于 Credential
 - **principal 归属规则**：W3C `credentialSubject.id` 若为 DID，它是 Key 表达；使用该凭证的业务语义若声称“关于某 Principal”，必须通过稳定 Principal 字段（如 email、service_id、host_id）、anchor/registry 绑定或等效的可核证据明确该 Principal。仅有一个 DID 不能自动证明 Accountable Principal；验证方必须检查归属，不能把“密钥签名有效”当作“主体归属已证明”。
 - **profile 级责任**：每一种具体 `credential_type` 必须有自己的 profile 约定，声明 subject Principal 的稳定字段、issuer Principal/Role 及其权限证据、anchor/status 与验证责任。host-profile、服务/SD、self-asserted 都是通用机制，不等于具体 profile；没有 profile 的通用 VC 不得仅凭 VC type、issuer proof 或 `credentialSubject.id` 当作 Principal 归属证据。当前落地的具体 profile 只有 EmailBindingVC，其余具体 type 需要逐项补充规范。
 - **验证边界**：did-sdk 的基础 `verify_vc` 只做格式、issuer proof、有效期等检查，不查询 issuer 注册表或 credentialStatus；授权、服务状态、anchor/status 和业务策略由相应服务/宿主显式检查。
-- **非 W3C 凭证**：`SelfIdentityBinding-v1` 用于服务注册表的 ServiceDID/IssuerDID 绑定；`PlatformAuthorityDelegation-v1` 用于链主 root 对平台 authority 的委托；它们是 Credential，但由 provider/服务验证，不进入 W3C VC 钱包。HostLicense 是 Host 的 Credential，属于 Advanced standalone 范围，见 §3.3。
+- **非 W3C 凭证**：`SelfIdentityBinding-v1` 用于服务注册表的 ServiceDID/IssuerDID 绑定；AuthorityDelegation v2 用于链主 root 对平台 authority 的委托；它们是 Credential，但由 provider/服务验证，不进入 W3C VC 钱包。HostLicense 是 Host 的 Credential，属于 Advanced standalone 范围，见 §3.3。
 
 #### 1.3.4 Proof（证明）
 
@@ -484,7 +484,7 @@ AIMail
 - 生产环境优先 `Centralized` 服务，Mock 的 service registry 是进程内、不可持久化、无生产 authority 检查的。
 - Embedded 规则引擎必须由 host 注入已认证的 actor、持久化/事务、`consume_proof` 和 did:web resolver；缺一不可。
 - 治理 proof 有 ±300 秒时间窗，服务会持久化消费以拒绝重放；注意当前注册 signing input 尚未覆盖 timestamp（D7 C，属于已知限制）。
-- 平台 authority 的 `PlatformAuthorityDelegation-v1` 没有内置过期时间；当前 centralized service 只有 `approve_platform_authority`（写入 active=true），**没有公开的 deactivate/inactive 写入路由**。停用其 operator participant 也不等于清除已批准的 authority record。不要把“active 状态”当作已有产品化撤销能力；生产审批应最小化、定期复审，并为撤销准备服务升级/受控 DB 运维或新的治理接口。另请使用 chain-sdk 的 attested `service_identity_for_verification` 做授权/活跃性检查，`ServiceRegistryAdmin::service_identity()` 是 discovery 读取，不能作为安全验收输入。
+- 平台 authority 的 AuthorityDelegation v2 `platform_record` 没有内置过期时间；当前 centralized service 只有 `approve_platform_authority`（写入 active=true），**没有公开的 deactivate/inactive 写入路由**。审批要求 delegate participant 有 active PrincipalHostBinding，后续使用也要求该 HostBinding 仍 active；撤销 HostBinding 会禁用该 authority 的平台操作，但不会清除 authority record。停用其 operator participant 也不等于清除已批准的 authority record。不要把“active 状态”当作已有产品化撤销能力；生产审批应最小化、定期复审，并为撤销准备服务升级/受控 DB 运维或新的治理接口。另请使用 chain-sdk 的 attested `service_identity_for_verification` 做授权/活跃性检查，`ServiceRegistryAdmin::service_identity()` 是 discovery 读取，不能作为安全验收输入。
 
 ### 2.5 chain-owner 服务：权威与证明源
 
@@ -710,7 +710,7 @@ AddressWorkspaceBinding 的语义规则：
    - 为 Gateway 授权其所需 domain（或通过受控治理流程更新）。
 4. **注册服务与 issuer binding**
    - 注册 AnchorType（EmailBinding、KeyEncryption、DomainControl、需要时 IssuedVc）；
-   - 如使用平台 authority，先由 root 通过 `approve_platform_authority` 批准；该 authority 的 operator 必须已经是 active participant，root 提交 root 签名的 `PlatformAuthorityDelegation-v1`；
+   - 如使用平台 authority，先由 root 通过 `approve_platform_authority` 批准；该 authority 的 operator 必须已经是 active participant，并具有 active PrincipalHostBinding，root 提交 root 签名的 AuthorityDelegation v2 `platform_record` 凭证；
    - root 或已批准的平台 authority 注册 service（例如 `svc:base`，kind `BaseGateway`）；
    - 通过 `register_service_did` 注册 Gateway 的 ServiceDID/IssuerDID 绑定，附上 authority 签名的 `SelfIdentityBinding`；`binding_id` 必须全局唯一；
    - `SelfIdentityBinding` 的 authority 是 SS58 chain account，必须等于当前操作的 operator（root 提交时可以是 root 或该 service 的已批准 authority）；`service_id`/`subject_did`/`subject_kind`/`scope_kind`/`scope_id`/role 必须与目标请求一致；`epoch` 目前只是 advisory；issuer binding 的 DID 必须等于 Gateway 的 controller DID；
@@ -809,7 +809,7 @@ AIMail (did-sdk)                      Gateway (chain-sdk + did-sdk)             
 | 更新授权域 | root | root 权限 | 新 scoped anchor 受新域限制 | 既有锚仍在 |
 | 轮换 operator | root-only（服务配置里 root operator 的轮换会被拒绝，改 root 需 out-of-band 配置/身份变更） | new operator signature | 旧 operator 失效 | 服务配置需更新 |
 | 轮换 controller DID | self（chain-sdk `update_controller_did`，只能改自己）或 root（chain-owner-sdk `force_update_controller_did`） | new-controller proof | controller 绑定变化 | 必须同步更新 service issuer binding（旧 binding 被替换/记录）；旧 issuer 的锚/VC 需要单独处理 |
-| 批准/撤销平台 authority | root | root 签名的 PlatformAuthorityDelegation-v1 | 记录 active=true；当前没有公开的 deactivate/inactive 路由，operator 停用也不清除该记录 | 已发锚不自动变化；新服务/服务 DID 注册仍受 authority 记录和 operator 活跃性影响 |
+| 批准/撤销平台 authority | root | root 签名的 AuthorityDelegation v2（`platform_record`） | 记录 active=true；要求 participant active 且有 active PrincipalHostBinding，使用期也检查 HostBinding；当前没有公开的 deactivate/inactive 路由 | 已发锚不自动变化；HostBinding 撤销/过期会禁用该 authority 的平台操作 |
 | 注册/撤销服务或 issuer binding | root/平台 authority | authority signature、SelfIdentityBinding、binding_id | 新 scoped anchor/服务授权受阻 | 既有事实锚仍在；可通过撤销锚传播 |
 | 委托锚定 | root | did-sdk `DelegationAuthorization` | 代为提交 IssuedVc 锚，记录 delegated_by | 仅影响该锚 |
 | 撤销锚 | Issuer/ChainOwner（submitter 或 ChainOwner） | revoke 请求 | 状态/证明读取显示 revoked | AIMail resolver 返回 Revoked → R2 拒绝 |

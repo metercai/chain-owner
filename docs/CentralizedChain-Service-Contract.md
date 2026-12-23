@@ -121,9 +121,11 @@ only missing state. The genesis participant operator/DID indexes are built with 
 participants.
 
 The state hash includes `anchor_idempotency` and the root-signed
-`ServiceAuthorityRecord.platform_authority_delegation` credential. There is no old
+`ServiceAuthorityRecord.authority_delegation` AuthorityDelegation v2 credential. There is no old
 state-hash migration in this pre-release: a state document whose stored shape/hash
-predates these fields fails startup fail-closed until it is reset/migrated explicitly.
+predates these fields (including the old `PlatformAuthorityDelegation-v1`
+`platform_authority_delegation` service-authority shape) fails startup fail-closed until it is
+reset/migrated explicitly.
 
 The admin token is read from the environment variable named by
 `[service].admin_token_env` (default `CENTRALIZED_ADMIN_TOKEN`). If it is unset or
@@ -465,7 +467,7 @@ the governance proofs above; replay returns 422 `PROOF_REPLAY`.
 
 | Method | Path | Permission | Request | Response |
 |---|---|---|---|---|
-| POST | `/service-authorities` | root | `{operator, service_kind, scope_id, authority_signature}` | 201 `ServiceAuthorityRecord` |
+| POST | `/service-authorities` | root | `{credential: AuthorityDelegation}` (`platform_record`) | 201 `ServiceAuthorityRecord` |
 | GET | `/service-authorities/{operator}` | Public | — | `ServiceAuthorityRecord`; 404 |
 | POST | `/services` | root, or approved platform authority for that kind/service | `{service_id, service_kind}` | 201 `ServiceRegistryRecord`; 409 if it exists |
 | GET | `/services/{service_id}` | Public | — | chain-sdk `ServiceIdentity`; 404 |
@@ -848,13 +850,17 @@ the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind`,
 `ServiceDidRole` and `SelfIdentityBinding`.
 
 - `POST /service-authorities` approves a platform authority keyed by operator SS58.
-  The operator must already resolve to an active participant. `authority_signature`
-  is the root controller's sr25519 signature (lowercase hex) over the versioned
-  `PlatformAuthorityDelegation-v1` credential containing the root authority,
-  operator, service kind and scope id. The service verifies the signature, stores the
-  signed credential in the `ServiceAuthorityRecord`, and returns it from both POST and
-  GET. An empty/invalid signature is 422 `INVALID_AUTHORITY_DELEGATION`. Version 1 has
-  no embedded expiry; the record's `active` state is the online revocation mechanism.
+  The operator must already resolve to an active participant with a matching
+  `delegate_participant_id` and an active participant `PrincipalHostBinding`. The
+  request carries a root-signed `AuthorityDelegation` v2 `platform_record` credential
+  whose issuer equals the configured root; `service_kind` is one of the chain-sdk
+  snake_case values `base_gateway`, `advanced_platform` or `chain_owner`. The service verifies the credential proofs,
+  participant mapping, participant HostBinding and AD B currentness context, stores the
+  full credential in the `ServiceAuthorityRecord`, and returns it from POST and GET.
+  Invalid credentials are 422 `INVALID_AUTHORITY_DELEGATION`; a missing active binding
+  is 409 `PARTICIPANT_HOST_BINDING_REQUIRED`. `platform_record` has no embedded expiry;
+  the record's `active` state is the online revocation mechanism, and platform-authority
+  use additionally requires an active participant HostBinding.
 - An active authority is scoped by its `service_kind` and `scope_id`. Root may perform
   all service-registry operations. A platform authority may register a service only
   for its matching kind and service id, and may register/revoke service DIDs only for

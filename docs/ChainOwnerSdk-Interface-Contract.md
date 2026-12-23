@@ -111,10 +111,7 @@ rules in-process; it does not make HTTP calls to its own governance routes.
 pub trait ServiceRegistryAdmin: Send + Sync {
     async fn approve_platform_authority(
         &self,
-        operator: &str,
-        service_kind: chain_sdk::ServiceKind,
-        scope_id: &str,
-        authority_signature: &[u8],
+        credential: &chain_sdk::did_sdk::AuthorityDelegation,
     ) -> Result<ServiceAuthorityRecord, ChainOwnerError>;
 
     async fn register_service(
@@ -382,16 +379,7 @@ pub struct ServiceAuthorityRecord {
     pub service_kind: ServiceKind,
     pub scope_id: String,
     pub active: bool,
-    pub platform_authority_delegation: PlatformAuthorityDelegation,
-}
-
-pub struct PlatformAuthorityDelegation {
-    pub version: u8,
-    pub authority: String,
-    pub operator: String,
-    pub service_kind: ServiceKind,
-    pub scope_id: String,
-    pub signature: String,
+    pub authority_delegation: chain_sdk::did_sdk::AuthorityDelegation,
 }
 
 pub struct ServiceRegistryRecord {
@@ -486,7 +474,7 @@ The default clock-skew constant is `DEFAULT_MAX_CLOCK_SKEW_SECS = 300`.
 | `InvalidDidSignature(String)` | DID proof/signature failure |
 | `InvalidOperatorSignature(String)` | Operator proof/signature failure |
 | `InvalidDelegationSignature(String)` | Delegation authorization failure |
-| `InvalidPlatformAuthorityDelegation(String)` | Root-signed platform authority delegation failure |
+| `InvalidAuthorityDelegation(String)` | AuthorityDelegation v2 root/proof/mode/participant failure |
 | `IssuerNotAuthorizedForVcType(String)` | Delegated VC type rejected by `IssuerPolicy` |
 | `ParticipantAlreadyExists(String, String)` | DID or operator already bound |
 | `KeyNamespaceViolation(String)` | Key used through the wrong namespace |
@@ -609,18 +597,23 @@ controller DID.
 ### 4.4 Service-registry authority
 
 `ServiceRegistryAdmin` governs ServiceIDs and their ServiceDID/IssuerDID bindings.
-Root approves a platform authority by its SS58 operator identity; the authority is
-scoped by `service_kind` and `scope_id`. The caller supplies `authority_signature`, a
-root sr25519 signature over the `PlatformAuthorityDelegation-v1` credential exposed by
-`chain_owner_sdk::authority::PlatformAuthorityDelegation`: the signing input is
-`PlatformAuthorityDelegation-v1\n` plus canonical JSON of `{version, authority,
-operator, service_kind, scope_id}`. The validators store the signed credential in
-`ServiceAuthorityRecord::platform_authority_delegation`. Version 1 has no expiry; the
-record active state is the online revocation mechanism. The centralized service
-enforces the signature and root or scoped platform-authority permission for these
-operations. The Mock backend maintains an in-memory registry without
-root/platform-authority position checks, but its approval path verifies the same root
-delegation signature; its `register_service_did` still verifies the supplied
+Root approves a platform authority with an `AuthorityDelegation` v2 `platform_record`
+credential. The claims name the root/governance SS58 issuer, the delegate operator SS58,
+the stable `delegate_participant_id`, `service_kind`, `scope_id` and the issuer Host;
+chain-owner interprets `service_kind` as the snake_case chain-sdk `ServiceKind`
+(`base_gateway`, `advanced_platform`, `chain_owner`).
+The centralized service verifies the credential proofs, requires the issuer to equal the
+configured root, requires the delegate participant mapping to match
+`delegate_participant_id`, requires an active participant `PrincipalHostBinding`, and
+checks the AD B currentness context. It stores the full credential in
+`ServiceAuthorityRecord::authority_delegation`. Platform-authority use also requires an
+active participant PrincipalHostBinding; revoking that binding disables the authority's
+scoped platform operations even though the authority record remains active.
+The `platform_record` mode has no embedded expiry; the record active state is the online
+revocation mechanism and there is no public deactivate route. The Mock backend maintains
+an in-memory registry; approval verifies the credential proofs, root issuer and
+`platform_record` mode but does not enforce participant/HostBinding state. Its
+`register_service_did` still verifies the supplied
 `SelfIdentityBinding` signature and time validity, requires the requested role in the
 credential roles, and consumes `binding_id` process-locally. The centralized service
 consumes `binding_id` durably and globally across all services and restarts.
@@ -704,8 +697,7 @@ In Centralized mode:
 
 - `did_signature`, `new_operator_signature`, `new_did_signature` and
   `authorization_signature` are lowercase hexadecimal strings of raw proof bytes;
-  `authority_signature` is the lowercase hex sr25519 signature over
-  `PlatformAuthorityDelegation-v1`;
+  `approve_platform_authority` sends the full `AuthorityDelegation` v2 credential object;
 - `DelegatedAnchorRequest.authorization_signature` is the hex of
   `DelegationAuthorization::to_bytes()`;
 - raw signatures/envelopes remain bytes in the Rust API;

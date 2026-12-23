@@ -7,16 +7,20 @@
 )]
 
 use std::sync::Arc;
+
+#[cfg(feature = "test-host-provider")]
+use async_trait::async_trait;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use centralized_chain_service::{
     AppState, GenesisParticipant, HostAuthority, ServiceConfig, router,
 };
-use chain_owner_sdk::authority::PlatformAuthorityDelegation;
 use chain_owner_sdk::governance::{
     controller_did_rotation_signing_input, operator_rotation_signing_input,
 };
 use chain_owner_sdk::proof::{build_controller_did_proof, build_operator_rotation_proof};
+#[cfg(feature = "test-host-provider")]
+use chain_sdk::ServiceKind;
 use chain_sdk::did_sdk::anchor::TrustAnchorStore;
 use chain_sdk::did_sdk::host::proof::payload_hash;
 use chain_sdk::did_sdk::host::{
@@ -28,6 +32,11 @@ use chain_sdk::did_sdk::host::{
     HostKeyBinding, HostRef, PrincipalHostBinding, derive_host_id, host_did_from_seed,
     verify_host_identity_status_proof,
 };
+#[cfg(feature = "test-host-provider")]
+use chain_sdk::did_sdk::{
+    AuthorityDelegationAuthoritySigner, AuthorityDelegationClaims, AuthorityDelegationMode,
+    DidSdkError, issue_authority_delegation,
+};
 use chain_sdk::keyvault_core::crypto::{
     decode_did_key_pubkey, ed25519::sign_with_seed, ed25519::verify, ed25519_dalek::SigningKey,
     encode_did_key,
@@ -35,7 +44,7 @@ use chain_sdk::keyvault_core::crypto::{
 use chain_sdk::keyvault_core::{
     KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
 };
-use chain_sdk::{AttestedAnchor, BusinessType, ChainRole, SelfIdentityBinding, ServiceKind};
+use chain_sdk::{AttestedAnchor, BusinessType, ChainRole, SelfIdentityBinding};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -2108,6 +2117,7 @@ async fn anchor_list_requires_a_subject_filter() {
     assert!(anchors.as_array().unwrap().is_empty());
 }
 
+#[cfg(feature = "test-host-provider")]
 fn service_credential(
     fixture: &Fixture,
     service_id: &str,
@@ -2127,6 +2137,7 @@ fn service_credential(
     )
 }
 
+#[cfg(feature = "test-host-provider")]
 fn service_credential_with(
     fixture: &Fixture,
     service_id: &str,
@@ -2224,39 +2235,107 @@ fn root_service_credential(
     serde_json::to_value(binding).unwrap()
 }
 
-fn platform_authority_signature(
+#[cfg(feature = "test-host-provider")]
+struct RootDelegationSigner {
+    vault: Arc<MemoryKeystore>,
+    key: KeyId,
+    issuer: String,
+}
+
+#[cfg(feature = "test-host-provider")]
+#[async_trait]
+impl AuthorityDelegationAuthoritySigner for RootDelegationSigner {
+    fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
+    async fn sign_authority_delegation_claims(
+        &self,
+        signing_input: &[u8],
+    ) -> Result<Vec<u8>, DidSdkError> {
+        self.vault
+            .sign(&self.key, signing_input)
+            .await
+            .map(|signature| signature.0)
+            .map_err(|error| DidSdkError::SigningFailed(error.to_string()))
+    }
+}
+
+#[cfg(feature = "test-host-provider")]
+async fn platform_authority_credential(
     fixture: &Fixture,
     operator: &str,
     service_kind: ServiceKind,
     scope_id: &str,
-) -> String {
+) -> Value {
     let authority = fixture
         .owner
         .0
         .strip_prefix("chain-account/")
         .unwrap()
         .to_string();
-    let delegation = PlatformAuthorityDelegation::new(
-        authority,
-        operator.to_string(),
-        service_kind,
-        scope_id.to_string(),
-        "",
+    let participant_id = {
+        let state = fixture.state.state.read().await;
+        *state
+            .account_participant
+            .get(operator)
+            .expect("operator participant mapping")
+    };
+    let host_authority = fixture
+        .state
+        .host_authority
+        .as_ref()
+        .expect("host-enabled fixture");
+    let host_context = host_authority.context();
+    let signer = RootDelegationSigner {
+        vault: fixture.vault.clone(),
+        key: fixture.owner.clone(),
+        issuer: authority.clone(),
+    };
+    let service_kind = serde_json::to_value(service_kind)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let credential = issue_authority_delegation(
+        host_context,
+        &signer,
+        AuthorityDelegationClaims {
+            issuer: authority,
+            delegate: operator.to_string(),
+            delegate_participant_id: participant_id,
+            delegation_mode: AuthorityDelegationMode::PlatformRecord,
+            service_kind: Some(service_kind),
+            scope_id: Some(scope_id.to_string()),
+            delegation_id: None,
+            service_id: None,
+            valid_from: None,
+            valid_until: None,
+            epoch: None,
+            issuer_host: host_context.host_ref(),
+        },
+    )
+    .await
+    .unwrap();
+    serde_json::to_value(credential).unwrap()
+}
+
+#[cfg(feature = "test-host-provider")]
+async fn ensure_participant_host_binding(
+    fixture: &Fixture,
+    participant_id: u32,
+) -> PrincipalHostBinding {
+    let now = now_unix();
+    let target_seed = [0x52; 32];
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x53; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
     );
-    let input = delegation.signing_input().unwrap();
-    let signature = futures_executor::block_on(async {
-        fixture
-            .vault
-            .sign_checked(
-                &fixture.owner,
-                &input,
-                KeyNamespace::ChainAccount,
-                KeyAlgorithm::Sr25519,
-            )
-            .await
-            .unwrap()
-    });
-    hex::encode(signature.0)
+    issue_participant_host_binding_for(fixture, participant_id, &target_hkb, &target_seed).await
 }
 
 async fn ensure_fixture_service(fixture: &Fixture) {
@@ -2316,82 +2395,167 @@ async fn ensure_fixture_service(fixture: &Fixture) {
     );
 }
 
+#[cfg(feature = "test-host-provider")]
 #[tokio::test]
 async fn platform_authority_requires_root_signed_delegation() {
-    let fixture = fixture().await;
+    let (_home, fixture) = fixture_with_host_binding_authority().await;
     let issuer_ss58 = fixture.issuer.0.strip_prefix("chain-account/").unwrap();
-    let body = json!({
-        "operator": issuer_ss58,
-        "service_kind": "base_gateway",
-        "scope_id": "service:base",
-        "authority_signature": ""
-    });
+    let owner_ss58 = fixture.owner.0.strip_prefix("chain-account/").unwrap();
+    let credential = platform_authority_credential(
+        &fixture,
+        issuer_ss58,
+        ServiceKind::BaseGateway,
+        "service:base",
+    )
+    .await;
+    let mut invalid = credential.clone();
+    invalid["claims"]["service_kind"] = json!("advanced_platform");
     let response = post(
         &fixture,
         &fixture.owner,
         "approve_platform_authority",
         "/service-authorities",
-        body.clone(),
+        json!({"credential": invalid}),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
     let error: Value = response.json().await.unwrap();
     assert_eq!(error["code"], "INVALID_AUTHORITY_DELEGATION");
 
-    let signature = platform_authority_signature(
-        &fixture,
-        issuer_ss58,
-        ServiceKind::BaseGateway,
-        "service:base",
-    );
     let response = post(
         &fixture,
         &fixture.owner,
         "approve_platform_authority",
         "/service-authorities",
-        json!({
-            "operator": issuer_ss58,
-            "service_kind": "base_gateway",
-            "scope_id": "service:base",
-            "authority_signature": signature
-        }),
+        json!({"credential": credential.clone()}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "PARTICIPANT_HOST_BINDING_REQUIRED");
+
+    ensure_participant_host_binding(&fixture, 1).await;
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "approve_platform_authority",
+        "/service-authorities",
+        json!({"credential": credential}),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
     let record: Value = response.json().await.unwrap();
-    assert_eq!(record["platform_authority_delegation"]["version"], 1);
     assert_eq!(
-        record["platform_authority_delegation"]["operator"],
+        record["authority_delegation"]["profile"],
+        "credential.authority-delegation/v2"
+    );
+    assert_eq!(
+        record["authority_delegation"]["claims"]["issuer"],
+        serde_json::json!(owner_ss58)
+    );
+    assert_eq!(
+        record["authority_delegation"]["claims"]["delegate"],
         serde_json::json!(issuer_ss58)
     );
     assert_eq!(
-        record["platform_authority_delegation"]["scope_id"],
+        record["authority_delegation"]["claims"]["delegation_mode"],
+        "platform_record"
+    );
+    assert_eq!(
+        record["authority_delegation"]["claims"]["scope_id"],
         "service:base"
     );
 }
 
+#[cfg(feature = "test-host-provider")]
 #[tokio::test]
-async fn service_registry_and_service_id_anchor_flow() {
-    let fixture = fixture().await;
+async fn platform_authority_use_requires_active_participant_host_binding() {
+    let (_home, fixture) = fixture_with_host_binding_authority().await;
     let issuer_ss58 = fixture.issuer.0.strip_prefix("chain-account/").unwrap();
-    let signature = platform_authority_signature(
+    let binding = ensure_participant_host_binding(&fixture, 1).await;
+    let credential = platform_authority_credential(
         &fixture,
         issuer_ss58,
         ServiceKind::BaseGateway,
         "service:base",
+    )
+    .await;
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "approve_platform_authority",
+        "/service-authorities",
+        json!({"credential": credential}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "register_service",
+        "/services",
+        json!({"service_id": "service:base", "service_kind": "base_gateway"}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+
+    let binding_hash = binding.binding_hash().unwrap();
+    let revoke = post(
+        &fixture,
+        &fixture.owner,
+        "revoke_participant_host_binding",
+        &format!("/participant-host-bindings/{binding_hash}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(revoke.status(), reqwest::StatusCode::OK);
+
+    let now = now_unix();
+    let target_seed = [0x54; 32];
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x55; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
     );
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "offer_service_host_binding",
+        "/service-host-bindings/offer",
+        json!({
+            "service_id": "service:base",
+            "host_id": target_hkb.host_id,
+            "initial_host_key_binding_hash": target_hkb.binding_hash(),
+            "initial_hkb_generation": target_hkb.generation,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
+#[cfg(feature = "test-host-provider")]
+#[tokio::test]
+async fn service_registry_and_service_id_anchor_flow() {
+    let (_home, fixture) = fixture_with_host_binding_authority().await;
+    let issuer_ss58 = fixture.issuer.0.strip_prefix("chain-account/").unwrap();
+    ensure_participant_host_binding(&fixture, 1).await;
+    let credential = platform_authority_credential(
+        &fixture,
+        issuer_ss58,
+        ServiceKind::BaseGateway,
+        "service:base",
+    )
+    .await;
 
     let response = post(
         &fixture,
         &fixture.owner,
         "approve_platform_authority",
         "/service-authorities",
-        json!({
-            "operator": issuer_ss58,
-            "service_kind": "base_gateway",
-            "scope_id": "service:base",
-            "authority_signature": signature
-        }),
+        json!({"credential": credential}),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);

@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::authority::PlatformAuthorityDelegation;
+pub use crate::authority::AuthorityDelegation;
 pub use chain_sdk::{
     AnchorRecord, AnchorType, BusinessType, ChainRole, ParticipantRecord, ServiceDidBinding,
     ServiceDidRole, ServiceIdentity, ServiceKind,
@@ -197,8 +197,8 @@ pub struct ServiceAuthorityRecord {
     pub scope_id: String,
     /// Whether this authority is active.
     pub active: bool,
-    /// Root/governance-signed offline delegation credential.
-    pub platform_authority_delegation: PlatformAuthorityDelegation,
+    /// Root/governance-signed AuthorityDelegation v2 credential.
+    pub authority_delegation: AuthorityDelegation,
 }
 
 /// Service registry summary record.

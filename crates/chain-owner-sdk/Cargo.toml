@@ -23,6 +23,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+chain-sdk = { workspace = true, features = ["test-host-provider"] }
 wiremock.workspace = true
 
 [features]

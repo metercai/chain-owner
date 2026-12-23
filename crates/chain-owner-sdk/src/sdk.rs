@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chain_sdk::did_sdk::AuthorityDelegation;
 use chain_sdk::did_sdk::host::{HostBindingClaims, HostExecutionProof, PrincipalHostBinding};
 use chain_sdk::{
     AnchorType, AssertionPurpose, BusinessType, ChainRole, ChainSdk, Ed25519Signature,
@@ -16,16 +17,15 @@ use crate::types::{
 /// Service registry governance interface (D7).
 #[async_trait]
 pub trait ServiceRegistryAdmin: Send + Sync {
-    /// Approve a platform authority under root/governance.
+    /// Approve a platform authority under root/governance using an
+    /// AuthorityDelegation v2 `platform_record` credential.
     ///
-    /// `authority_signature` is the root sr25519 signature over the
-    /// `PlatformAuthorityDelegation-v1` credential for these fields.
+    /// Centralized backends verify the credential proofs, root issuer, participant mapping,
+    /// active participant HostBinding and mode/currentness inputs. Mock backends verify the
+    /// credential proofs and root issuer only.
     async fn approve_platform_authority(
         &self,
-        operator: &str,
-        service_kind: chain_sdk::ServiceKind,
-        scope_id: &str,
-        authority_signature: &[u8],
+        credential: &AuthorityDelegation,
     ) -> Result<ServiceAuthorityRecord, ChainOwnerError>;
 
     /// Register a ServiceID.

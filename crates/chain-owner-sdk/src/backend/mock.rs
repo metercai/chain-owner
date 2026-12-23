@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use chain_sdk::did_sdk::{AuthorityDelegation, AuthorityDelegationMode};
 use chain_sdk::keyvault_core::KeyVault;
 use chain_sdk::{
     AnchorType, AssertionPurpose, BusinessType, ChainRole, ChainSdk, ChainSdkError,
@@ -13,7 +14,6 @@ use chain_sdk::{
     ServiceIdentityState, ServiceKind,
 };
 
-use crate::authority::PlatformAuthorityDelegation;
 use crate::config::{ChainOwnerConfig, IssuerPolicy};
 use crate::did_web::{ControllerDidResolver, verify_controller_signer_binding};
 use crate::error::ChainOwnerError;
@@ -545,32 +545,53 @@ const _: fn() = || {
 impl ServiceRegistryAdmin for MockChainOwnerSdk {
     async fn approve_platform_authority(
         &self,
-        operator: &str,
-        service_kind: ServiceKind,
-        scope_id: &str,
-        authority_signature: &[u8],
+        credential: &AuthorityDelegation,
     ) -> Result<ServiceAuthorityRecord, ChainOwnerError> {
-        let delegation = PlatformAuthorityDelegation::new(
-            self.owner.operator.clone(),
-            operator.to_string(),
-            service_kind,
-            scope_id.to_string(),
-            hex::encode(authority_signature),
-        );
-        delegation.verify_signature()?;
+        credential
+            .verify_proofs()
+            .map_err(|error| ChainOwnerError::InvalidAuthorityDelegation(error.to_string()))?;
+        if credential.claims.issuer != self.owner.operator {
+            return Err(ChainOwnerError::InvalidAuthorityDelegation(
+                "credential issuer is not the configured root authority".into(),
+            ));
+        }
+        if credential.claims.delegation_mode != AuthorityDelegationMode::PlatformRecord {
+            return Err(ChainOwnerError::InvalidAuthorityDelegation(
+                "platform authority approval requires platform_record mode".into(),
+            ));
+        }
+        let service_kind = credential.claims.service_kind.as_deref().ok_or_else(|| {
+            ChainOwnerError::InvalidAuthorityDelegation(
+                "platform_record credential is missing service_kind".into(),
+            )
+        })?;
+        let service_kind: ServiceKind = serde_json::from_value(serde_json::Value::String(
+            service_kind.to_string(),
+        ))
+        .map_err(|error| {
+            ChainOwnerError::InvalidAuthorityDelegation(format!(
+                "invalid service_kind in credential: {error}"
+            ))
+        })?;
+        let scope_id = credential.claims.scope_id.clone().ok_or_else(|| {
+            ChainOwnerError::InvalidAuthorityDelegation(
+                "platform_record credential is missing scope_id".into(),
+            )
+        })?;
+        let operator = credential.claims.delegate.clone();
         let record = ServiceAuthorityRecord {
-            authority_id: operator.to_string(),
-            operator: operator.to_string(),
+            authority_id: operator.clone(),
+            operator: operator.clone(),
             service_kind,
-            scope_id: scope_id.to_string(),
+            scope_id,
             active: true,
-            platform_authority_delegation: delegation,
+            authority_delegation: credential.clone(),
         };
         self.service_registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .authorities
-            .insert(operator.to_string(), record.clone());
+            .insert(operator, record.clone());
         Ok(record)
     }
 
