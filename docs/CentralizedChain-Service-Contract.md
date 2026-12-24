@@ -482,12 +482,21 @@ the governance proofs above; replay returns 422 `PROOF_REPLAY`.
 | GET | `/services/{service_id}/attested?nonce=<nonce>` | Public | — | `{service_json, proof}`; 404/503 |
 | POST | `/services/{service_id}/dids` | root, or approved platform authority for that service | `{did, role, credential}` | 201 `{"registered":true}` |
 | POST | `/services/{service_id}/dids/{did}/revoke` | root, or approved platform authority for that service | `{}` | 200 |
+| POST | `/platform/service-dids` | Admin bearer token | `{service_id, did, role, claims, authority_proof}` | 201 `{"registered":true}` |
 | POST | `/services/{service_id}/revoke` | root | `{}` | 200 |
 | GET | `/services/{service_id}/history` | Public | — | `Vec<ServiceDidBinding>` (empty if no history) |
 
 `credential` is the JSON form of the did-sdk `ServiceIdentityBinding` v1 Provider
 credential; the service verifies its authority/Host proof signatures and validity
 window. Service-registry semantics are in §9.
+
+`/platform/service-dids` is the post-admin bootstrap path: the caller supplies
+`ServiceIdentityBindingClaims` (including `issuer_host` = the chain-owner HostRef) and the
+authority-signed proof; the chain-owner process signs the `issuer_host_proof` with its own
+Host and registers the SIB as the root participant. It exists because the Host home is
+exclusive to the chain-owner process; no external helper can produce the Host proof. The
+registration uses the same service/did/authority/Host-currentness checks as
+`/services/{service_id}/dids`.
 
 ### 4.7 Administration and Observability
 
