@@ -160,6 +160,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/services/{service_id}", get(get_service))
         .route("/services/{service_id}/attested", get(get_service_attested))
         .route("/services/{service_id}/dids", post(register_service_did))
+        .route("/platform/service-dids", post(issue_platform_service_did))
         .route(
             "/services/{service_id}/dids/{did}/revoke",
             post(revoke_service_did),
