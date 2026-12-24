@@ -77,7 +77,7 @@ The binary loads configuration from `--config <path>`, or from `CENTRALIZED_CONF
 | `[snapshot]` | `include_audit` |
 | `[attestation]` | signer configuration (`seed_hex`, `seed_env`, `key_vault_path`, `key_id`, password fields) (§7) |
 | `[host]` | optional process Host main/home (`enabled`, `home`, `mode = open|initialize`) |
-| `[host_bindings]` | `enabled` — chain-owner Service/Participant HostBinding authority; requires `[host].enabled` |
+| `[host_bindings]` | `enabled`, `own_service_id` — chain-owner Service/Participant HostBinding authority; requires `[host].enabled` |
 
 The root **authority** is the role of the active `ChainOwner` participant whose operator equals
 `[service].root_controller`. It must be present as an active `ChainOwner` in the
@@ -110,6 +110,14 @@ The test/dev-only Cargo feature `test-host-provider` forwards
 offer/issue/status/revoke surface. It requires `[host].enabled`, a loaded Host identity and a
 configured attestation signer; startup fails closed otherwise. The authority issuer is the
 attestation signer DID.
+
+`[host_bindings].own_service_id` names the chain-owner's own `ChainOwner` ServiceID. When set,
+startup first ensures that ServiceIdentity exists (active) and then self-issues the chain-owner
+process Host's own Service HostBinding and initial `HostIdentityAnchor` before serving. This is
+required because the did-sdk Host main lock makes the `[host]` home exclusive to the chain-owner
+process: no external helper can produce this Host's acceptance or HIA signature. The root
+participant authorizes the audit commits; the self-enrollment is idempotent through the current
+`HostIdentityAnchor`. The resulting chain-owner Host is the platform Host for later SIB issuance.
 
 On startup the service verifies the persisted audit chain/head, recomputes the stored
 state hash, checks the state/audit hash linkage and validates root/index/sequence
@@ -566,6 +574,10 @@ State commit. Multiple active bindings per participant are allowed (1..N Hosts).
 same `state.host_bindings` S1 storage, state hash, snapshot and audit path. Deactivating a
 participant revokes its active Participant HostBindings; status reports `revoked` when the
 participant is inactive.
+
+The chain-owner's own Host is enrolled under its own `ChainOwner` ServiceID by the startup
+self-enrollment above; it is a normal active Service HostBinding and HostIdentityAnchor, so the
+same SIB policy applies to it and to other Services.
 
 `HostIdentityAnchor` initial-authority validation in this service accepts the chain-owner
 HostBinding authority for active Service and active Participant subjects. For bindings issued by
