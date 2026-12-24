@@ -93,6 +93,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(get_host_binding_status),
         )
         .route(
+            "/participants/{participant_id}/active-host-binding",
+            get(get_active_participant_host_binding),
+        )
+        .route(
             "/participant-host-bindings/{binding_hash}/revoke",
             post(revoke_participant_host_binding),
         )
@@ -2257,6 +2261,25 @@ async fn register_host_identity_anchor(
             "attested_anchor": attested,
         })),
     ))
+}
+
+/// `GET /participants/{participant_id}/active-host-binding` — public claims of the participant's
+/// active Participant PrincipalHostBinding, used by authority/profile verifiers that need the
+/// verified HostBinding claims (for example did-sdk AuthorityDelegation currentness).
+async fn get_active_participant_host_binding(
+    State(state): ApiState,
+    Path(participant_id): Path<u32>,
+) -> Result<Json<Value>, ApiError> {
+    let snapshot = state.snapshot().await;
+    let now = now_unix();
+    let claims = active_participant_host_binding_claims(&snapshot, participant_id, now)
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "PARTICIPANT_HOST_BINDING_NOT_FOUND",
+                "participant has no active PrincipalHostBinding",
+            )
+        })?;
+    Ok(Json(json!({"claims": claims})))
 }
 
 async fn get_host_identity_status(
