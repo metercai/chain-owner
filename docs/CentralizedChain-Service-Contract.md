@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.5.1)
+# Centralized Chain Service Contract (v0.6.0)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.5.1; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.6.0; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.5.1; `chain-owner-sdk` v0.5.1; `did-sdk` v0.6.0 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.6.0; `chain-owner-sdk` v0.6.0; `did-sdk` v0.7.0 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 | Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) is authoritative for the cross-contract concepts of Principal, Key, Role, Credential, Anchor, VC and Proof. This contract remains authoritative for the centralized service interface. |
@@ -51,11 +51,11 @@ Layer ownership:
   permissions, persistence, audit, events, snapshots and process shape.
 - `chain-sdk` owns client-facing SDK behavior and its client wire compatibility.
 
-chain-owner v0.5.1 pins chain-sdk v0.5.1 / did-sdk v0.6.0. The service's wire routes,
-anchor/participant/service record formats, attestation payloads, snapshot format and
-governance behavior are unchanged by the 0.5.x dependency updates. The chain-sdk
-stable-ServiceID change applies to local ServiceDID/IssuerDID self-identity lifecycle
-APIs, which this service does not manage.
+chain-owner v0.6.0 pins chain-sdk v0.6.0 / did-sdk v0.7.0. The 0.6.0 line adds the platform SIB
+bootstrap, Service/Participant HostBinding routes and the chain-owner own Service Host
+self-enrollment; anchor/participant/service record formats, attestation payloads and snapshot
+format remain compatible with the 0.5.x line. The chain-sdk stable-ServiceID change applies to
+local ServiceDID/IssuerDID self-identity lifecycle APIs, which this service does not manage.
 
 Service state is in one running process. Multi-instance operation, leader election
 and HA are not implemented. The service signs anchor, participant and service-registry
@@ -355,6 +355,7 @@ check as creation.
 | GET | `/participants` | Public | — | `Vec<ParticipantRecord>` |
 | GET | `/participants/{participant_id}` | Public | — | `ParticipantRecord`; 404 |
 | GET | `/participants/by-did/{did}` | Public | — | `ParticipantRecord`; 404 |
+| GET | `/participants/{participant_id}/active-host-binding` | Public | — | `{claims}` (active Participant PrincipalHostBinding claims); 404 |
 | GET | `/participants/by-operator/{operator}` | Public | — | `ParticipantRecord`; 404 |
 | GET | `/participants/{participant_id}/attested?nonce=<nonce>` | Public | — | `{participant_json, proof}`; 404/503 |
 | GET | `/participants/by-did/{did}/attested?nonce=<nonce>` | Public | — | `{participant_json, proof}`; 404/503 |
@@ -775,7 +776,7 @@ has no trust-root configuration or rotation endpoint.
 
 The same signer and trust root are used for anchor, participant and service
 attestations; the distinct domain prefixes prevent cross-record replay. chain-sdk
-`v0.5.1` consumes the participant/service attestations (CS-2) for its verified
+`v0.6.0` consumes the participant/service attestations (CS-2) for its verified
 participant and service-registry reads; the unsigned reads remain discovery/admin only.
 
 ## 8. State, Persistence, Audit and Snapshots
@@ -929,7 +930,7 @@ the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind` and
   chain-sdk as a library.
 - Single-instance SQLite; no HA, multi-instance coordination or external chain process.
 - Anchor, participant and service attestation are available when a signer is
-  configured; chain-sdk `v0.5.1` consumes participant/service attestation in its
+  configured; chain-sdk `v0.6.0` consumes participant/service attestation in its
   verification paths. Create-anchor idempotency is implemented in the service and
   chain-sdk may send stable keys. There is no event replay and no server-side
   attestation nonce cache.

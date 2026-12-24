@@ -15,13 +15,14 @@ centralized-chain-service
                     └── keyvault-core（模块）
 ```
 
-当前版本 **v0.5.1**（final tag），依赖 `chain-sdk` **v0.5.1**（final tag）与 `did-sdk`
-**v0.6.0**（final tag）；`did-sdk`（含 `keyvault-core` 模块）只通过 `chain-sdk` 的
+当前版本 **v0.6.0**（final tag），依赖 `chain-sdk` **v0.6.0**（final tag）与 `did-sdk`
+**v0.7.0**（final tag）；`did-sdk`（含 `keyvault-core` 模块）只通过 `chain-sdk` 的
 re-export 消费。仓库内不直接依赖 `did-sdk`。
 
 > **0.5.1 patch:** CI 从 `Cargo.toml` 锁定的 chain-sdk tag checkout 共享 m3 fixtures，
 > 不再依赖 workspace 之外的 sibling 路径；依赖 `chain-sdk` v0.5.1（`mini_cli`
 > request-auth v2 修复）。无 API/锚结构变化。
+> **0.6.0:** 平台 SIB bootstrap（`/platform/service-dids`）、chain-owner 自有 Service HostBinding/HIA、HostBinding/currentness 校验、`/participants/{id}/active-host-binding` 端点、AuthorityDelegation v2 / ServiceIdentityBinding v1 支持。
 
 > **0.5.0 breaking changes:** 依赖升级到 `chain-sdk` v0.5.0 / `did-sdk` v0.6.0。
 > did-sdk 的 `SelfIdentity.self_id` 改为稳定 ServiceID（旧 ID=DID 本地 state 不兼容），
@@ -53,7 +54,7 @@ SQLite 获取单实例锁。中心化服务提供
 | Service/Participant HostBinding authority | ✅ `[host_bindings]`（需 `[host]` + G8 signer）：Service 与 Participant（Participant 仅 root）offer/issue/status/revoke、初始锚校验；dev/test 采用 A/S1（State/state_hash/snapshot/audit）；Centralized SDK 客户端已提供；生产目标 B/S2 待接 |
 | 多实例 HA | ⏭️ 未实现 |
 
-- 接口契约（v0.5.1）：
+- 接口契约（v0.6.0）：
   [`docs/ChainOwnerSdk-Interface-Contract.md`](docs/ChainOwnerSdk-Interface-Contract.md)、
   [`docs/CentralizedChain-Service-Contract.md`](docs/CentralizedChain-Service-Contract.md)
 - 跨 SDK / 服务的总体可信模型与规约：

@@ -36,4 +36,4 @@ if grep -RIn --include='*.rs' 'PRIVATE KEY' crates services >/dev/null 2>&1; the
   exit 1
 fi
 
-echo "[OK] v0.5.1 contracts"
+echo "[OK] v0.6.0 contracts"
