@@ -2,7 +2,9 @@
 
 use std::error::Error;
 
-use centralized_chain_service::{AppState, HostAuthority, ServiceConfig, router};
+use centralized_chain_service::{
+    AppState, HostAuthority, ServiceConfig, ensure_own_service_host, router,
+};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -25,6 +27,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     let state = AppState::new_with_host_authority(config, host_authority)?;
+    ensure_own_service_host(&state).await?;
     let listener = TcpListener::bind(&listen).await?;
     tracing::info!(%listen, "centralized-state-service listening");
     axum::serve(listener, router(state)).await?;

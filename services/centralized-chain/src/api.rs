@@ -30,7 +30,7 @@ use chain_sdk::did_sdk::host::{
     AttestedHostIdentityStatus, HostBindingAuthoritySigner, HostBindingClaims, HostBindingError,
     HostBindingState, HostExecutionProof, HostIdentityAnchor, HostIdentityAnchorError,
     HostIdentityStatusKind, HostIdentityStatusProof, HostRef, PrincipalHostBinding,
-    issue_principal_host_binding,
+    accept_principal_host_binding, issue_principal_host_binding,
 };
 use chain_sdk::did_sdk::{
     AuthorityDelegationMode, AuthorityDelegationVerificationContext, DidSdkError,
@@ -1800,6 +1800,192 @@ async fn create_anchor(
         StatusCode::OK
     };
     Ok((status, Json(json!({ "anchor_id": anchor_id }))))
+}
+
+/// Self-issue the chain-owner's own Service HostBinding + initial HostIdentityAnchor.
+///
+/// The chain-owner process exclusively owns its `[host]` home (the did-sdk Host main lock), so
+/// its own Host proof can only be produced here. Runs after the process Host is loaded and before
+/// serving; idempotent through the current HostIdentityAnchor.
+pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiError> {
+    if !state.config.host_bindings.enabled {
+        return Ok(());
+    }
+    let own_service_id = state.config.host_bindings.own_service_id.trim().to_string();
+    if own_service_id.is_empty() {
+        return Ok(());
+    }
+    let (host, signer) = require_host_binding_authority(state)?;
+    let snapshot = state.snapshot().await;
+    let root = snapshot
+        .participants
+        .values()
+        .find(|participant| {
+            participant.active
+                && participant.chain_role == ChainRole::ChainOwner
+                && participant.operator == state.config.service.root_controller
+        })
+        .cloned()
+        .ok_or_else(|| ApiError::config("chain-owner root participant is missing"))?;
+    let actor = Actor { participant: root };
+
+    if !snapshot.service_identities.contains_key(&own_service_id) {
+        let service_id = own_service_id.clone();
+        commit(
+            state,
+            &actor,
+            "register_service",
+            json!({"service_id": &service_id, "service_kind": "chain_owner"}),
+            move |live| {
+                if live.service_identities.contains_key(&service_id) {
+                    return Ok(());
+                }
+                live.service_identities.insert(
+                    service_id.clone(),
+                    ServiceIdentity {
+                        service_id: service_id.clone(),
+                        service_kind: ServiceKind::ChainOwner,
+                        service_dids: Vec::new(),
+                        issuer_did: None,
+                        state: ServiceIdentityState::Active,
+                    },
+                );
+                Ok(())
+            },
+        )
+        .await?;
+    }
+
+    let hkb = host.context().current_host_key_binding();
+    let host_id = hkb.host_id.clone();
+    let snapshot = state.snapshot().await;
+    if current_host_anchor(&snapshot, &host_id)
+        .map_err(ApiError::internal)?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let claims = HostBindingClaims {
+        issuer: signer.signer_did().to_string(),
+        subject_kind: "service".into(),
+        subject_id: own_service_id.clone(),
+        host_id: host_id.clone(),
+        role: None,
+        scope: None,
+        workspace: None,
+        valid_from: now_unix().max(1),
+        valid_until: None,
+        binding_state: HostBindingState::Active,
+        initial_host_key_binding_hash: hkb.binding_hash(),
+        initial_hkb_generation: hkb.generation,
+        issuer_host: host.host_ref(),
+    };
+    claims.validate().map_err(map_host_binding_error)?;
+    let acceptance =
+        accept_principal_host_binding(host.context(), &claims).map_err(map_host_binding_error)?;
+    let authority_signer = AttestationHostBindingSigner {
+        signer: signer.clone(),
+    };
+    let binding =
+        issue_principal_host_binding(host.context(), &authority_signer, claims, acceptance)
+            .await
+            .map_err(map_host_binding_error)?;
+    let binding_hash = binding.binding_hash().map_err(map_host_binding_error)?;
+    let claims_json = serde_json::to_string(&binding.claims)
+        .map_err(|error| ApiError::internal(format!("serialize HostBinding claims: {error}")))?;
+    let anchor = host
+        .context()
+        .sign_initial_host_identity_anchor(vec![binding.clone()])
+        .map_err(map_host_identity_anchor_error)?;
+    let now = now_unix();
+    let mut authority = HostAuthorityIssuers::from_state(&snapshot, now);
+    authority.allow_service_authority(signer.signer_did());
+    let authority = ChainOwnerHostBindingAuthority::new(authority);
+    anchor
+        .verify_initial(&authority)
+        .await
+        .map_err(map_host_identity_anchor_error)?;
+    let host_did = anchor.claim.host_key_binding.host_did.clone();
+    let payload_hash = anchor
+        .claim
+        .claim_hash()
+        .map_err(map_host_identity_anchor_error)?;
+    let public_payload = serde_json::to_value(&anchor)
+        .map_err(|error| ApiError::internal(format!("serialize HostIdentityAnchor: {error}")))?;
+    let valid_until = anchor.claim.host_key_binding.valid_until.unwrap_or(0);
+    let actor_id = actor.id();
+    let service_id_for_commit = own_service_id;
+    commit(
+        state,
+        &actor,
+        "ensure_own_service_host",
+        json!({
+            "service_id": &service_id_for_commit,
+            "host_id": &host_id,
+            "host_did": &host_did,
+            "binding_hash": &binding_hash,
+        }),
+        move |live| {
+            if !live
+                .service_identities
+                .get(&service_id_for_commit)
+                .is_some_and(|identity| identity.state == ServiceIdentityState::Active)
+            {
+                return Err(ApiError::conflict(
+                    "SERVICE_NOT_ACTIVE",
+                    "chain-owner own service is not active",
+                ));
+            }
+            if current_host_anchor(live, &host_id)
+                .map_err(ApiError::internal)?
+                .is_some()
+            {
+                return Ok(());
+            }
+            live.host_bindings.insert(
+                binding_hash.clone(),
+                HostBindingRecord {
+                    binding_hash: binding_hash.clone(),
+                    subject_kind: "service".into(),
+                    subject_id: service_id_for_commit.clone(),
+                    host_id: host_id.clone(),
+                    issuer_did: binding.claims.issuer.clone(),
+                    claims_json: claims_json.clone(),
+                    valid_until: binding.claims.valid_until,
+                    state: "active".into(),
+                    created_at: now,
+                    updated_at: now,
+                    revoked_at: None,
+                },
+            );
+            live.next_anchor_seq = live.next_anchor_seq.saturating_add(1);
+            let anchor_id = format!("0x{:064x}", live.next_anchor_seq);
+            live.anchors.insert(
+                anchor_id,
+                AnchorRecord {
+                    anchor_id: format!("0x{:064x}", live.next_anchor_seq),
+                    anchor_type: AnchorType::HostIdentityAnchor,
+                    submitter_id: actor_id,
+                    issuer_did: host_did.clone(),
+                    delegated_by_did: None,
+                    payload_hash: payload_hash.clone(),
+                    revoked: false,
+                    created_at: now,
+                    valid_until,
+                    subject: Some(AnchorSubject::Host(host_id.clone())),
+                    public_payload: Some(public_payload.clone()),
+                    service_id: None,
+                    profile: None,
+                    issuer_host: None,
+                    issuer_host_proof: None,
+                    subject_host: None,
+                },
+            );
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 fn map_host_identity_anchor_error(error: HostIdentityAnchorError) -> ApiError {

@@ -87,11 +87,15 @@ pub struct HostSection {
 }
 
 /// `[host_bindings]` — chain-owner service-issued HostBinding authority.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct HostBindingsSection {
     /// Enable Service HostBinding offer/issue/status handling by this service.
     pub enabled: bool,
+    /// The chain-owner's own ServiceID. When set, the process self-issues its own
+    /// Service HostBinding and initial HostIdentityAnchor at startup (its Host home is
+    /// exclusive to this process, so the Host proof can only be produced here).
+    pub own_service_id: String,
 }
 
 /// `[storage]`.
