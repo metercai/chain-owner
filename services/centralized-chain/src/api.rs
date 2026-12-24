@@ -34,6 +34,8 @@ use chain_sdk::did_sdk::host::{
 };
 use chain_sdk::did_sdk::{
     AuthorityDelegationMode, AuthorityDelegationVerificationContext, DidSdkError,
+    ProviderAuthorityProof, SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE,
+    SERVICE_IDENTITY_BINDING_PROFILE, ServiceIdentityBinding, ServiceIdentityBindingClaims,
 };
 use chain_sdk::keyvault_core::signing_input::host_identity_status_v1;
 use chain_sdk::{
@@ -3986,6 +3988,16 @@ async fn register_service_did(
     )
     .await?;
     let request: RegisterServiceDidBody = parse_body(&body)?;
+    register_service_did_with_actor(&state, &actor, &service_id, request).await
+}
+
+async fn register_service_did_with_actor(
+    state: &Arc<AppState>,
+    actor: &Actor,
+    service_id: &str,
+    request: RegisterServiceDidBody,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let service_id = service_id.to_string();
     let credential = request.credential.clone();
     credential
         .verify_proofs()
@@ -4014,7 +4026,7 @@ async fn register_service_did(
             format!("service {service_id} is not active"),
         ));
     }
-    let root = is_root_actor(&state, &actor);
+    let root = is_root_actor(state, actor);
     let claims = &credential.claims;
     let credential_authority_allowed = if root {
         claims.authority == actor.operator()
@@ -4032,7 +4044,7 @@ async fn register_service_did(
                 })
     } else {
         claims.authority == actor.operator()
-            && platform_authority_allowed(&snapshot, &actor, identity.service_kind, &service_id)
+            && platform_authority_allowed(&snapshot, actor, identity.service_kind, &service_id)
     };
     if !credential_authority_allowed {
         return Err(ApiError::forbidden(
@@ -4123,8 +4135,8 @@ async fn register_service_did(
     };
     let binding_id = claims.binding_id.clone();
     commit_with_binding_id(
-        &state,
-        &actor,
+        state,
+        actor,
         "register_service_did",
         json!({"service_id": service_id, "did": did, "role": role, "binding_id": binding_id}),
         &binding_id,
@@ -4189,6 +4201,75 @@ async fn register_service_did(
         json!({"service_id": event_service_id, "did": event_did, "role": role}),
     ));
     Ok((StatusCode::CREATED, Json(json!({"registered": true}))))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlatformServiceDidIssueRequest {
+    service_id: String,
+    did: String,
+    role: ServiceDidRole,
+    claims: ServiceIdentityBindingClaims,
+    authority_proof: ProviderAuthorityProof,
+}
+
+/// Platform-admin SIB bootstrap: the chain-owner process signs the issuer Host proof with its
+/// own Host (which no external helper can open) and registers the ServiceIdentityBinding as the
+/// root participant. The caller supplies the root-authority proof over the claims and must set
+/// `claims.issuer_host` to this chain-owner HostRef.
+async fn issue_platform_service_did(
+    State(state): ApiState,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    require_admin(&state, &headers)?;
+    let request: PlatformServiceDidIssueRequest = parse_body(&body)?;
+    let host = state.host_authority.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "HOST_AUTHORITY_UNAVAILABLE",
+            "chain-owner Host identity is not configured",
+        )
+    })?;
+    if request.claims.issuer_host != host.host_ref() {
+        return Err(ApiError::unprocessable(
+            "INVALID_SERVICE_BINDING",
+            "credential issuer_host must be the chain-owner HostRef",
+        ));
+    }
+    let signing_input = request
+        .claims
+        .signing_input()
+        .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
+    let issuer_host_proof = host
+        .context()
+        .sign_execution(SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE, &signing_input)
+        .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
+    let credential = ServiceIdentityBinding {
+        profile: SERVICE_IDENTITY_BINDING_PROFILE.to_string(),
+        claims: request.claims,
+        authority_proof: request.authority_proof,
+        issuer_host_proof,
+    };
+    let snapshot = state.snapshot().await;
+    let root = snapshot
+        .participants
+        .values()
+        .find(|participant| {
+            participant.active
+                && participant.chain_role == ChainRole::ChainOwner
+                && participant.operator == state.config.service.root_controller
+        })
+        .cloned()
+        .ok_or_else(|| ApiError::config("chain-owner root participant is missing"))?;
+    let actor = Actor { participant: root };
+    let service_id = request.service_id;
+    let request = RegisterServiceDidBody {
+        did: request.did,
+        role: request.role,
+        credential,
+    };
+    register_service_did_with_actor(&state, &actor, &service_id, request).await
 }
 
 async fn revoke_service_did(
