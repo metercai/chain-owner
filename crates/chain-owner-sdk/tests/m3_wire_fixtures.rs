@@ -46,7 +46,7 @@ fn fixture(name: &str) -> String {
 #[test]
 fn shared_anchor_and_attestation_fixtures_decode_to_the_same_types() {
     let record: AnchorRecord = serde_json::from_str(&fixture("anchor_record.json")).unwrap();
-    assert_eq!(record.anchor_type, AnchorType::KeyEncryption);
+    assert_eq!(record.anchor_type, AnchorType::EmailBinding);
     assert_eq!(
         record.subject,
         Some(AnchorSubject::Email("alice@example.com".into()))
@@ -54,7 +54,7 @@ fn shared_anchor_and_attestation_fixtures_decode_to_the_same_types() {
     let attested: AttestedAnchor = serde_json::from_str(&fixture("attested_anchor.json")).unwrap();
     assert_eq!(
         format!(
-            "AnchorAttestation-v1\n{}\n{}\n{}",
+            "AnchorProof-v1\n{}\n{}\n{}",
             attested.proof.nonce, attested.proof.attested_at, attested.anchor_json
         ),
         fixture("attested_anchor_input.txt").trim_end()

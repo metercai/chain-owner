@@ -528,7 +528,7 @@ async fn issuer_can_create_anchor_with_host_evidence_fields() {
         "valid_until": 0,
         "subject": {"kind": "Email", "value": "bob@issuer.example.com"},
         "service_id": DEFAULT_SERVICE_ID,
-        "profile": "anchor.email-binding/v1",
+        "profile": "anchor.email-binding/v2",
         "issuer_host": host_ref,
         "issuer_host_proof": host_proof,
         "subject_host": subject_host,
@@ -544,7 +544,7 @@ async fn issuer_can_create_anchor_with_host_evidence_fields() {
         .json()
         .await
         .unwrap();
-    assert_eq!(anchor["profile"], "anchor.email-binding/v1");
+    assert_eq!(anchor["profile"], "anchor.email-binding/v2");
     assert_eq!(anchor["issuer_host"]["host_id"], host_id);
     assert_eq!(
         anchor["issuer_host_proof"]["purpose"],
@@ -557,7 +557,6 @@ async fn issuer_can_create_anchor_with_host_evidence_fields() {
 async fn address_fact_anchors_have_one_service_owner() {
     let fixture = fixture().await;
     register_anchor_type(&fixture, "EmailBinding").await;
-    register_anchor_type(&fixture, "KeyEncryption").await;
     ensure_issuer_service(&fixture, SECOND_SERVICE_ID, 2).await;
 
     let response = post(
@@ -582,7 +581,7 @@ async fn address_fact_anchors_have_one_service_owner() {
         "create_anchor",
         "/anchors",
         address_anchor_body(
-            "KeyEncryption",
+            "EmailBinding",
             DEFAULT_SERVICE_ID,
             "alice@issuer.example.com",
             0,
@@ -1559,10 +1558,6 @@ async fn scoped_anchor_requires_service_id() {
             json!({"kind": "Email", "value": "alice@issuer.example.com"}),
         ),
         (
-            "KeyEncryption",
-            json!({"kind": "Email", "value": "alice@issuer.example.com"}),
-        ),
-        (
             "DomainControl",
             json!({"kind": "Domain", "value": "issuer.example.com"}),
         ),
@@ -1940,11 +1935,11 @@ async fn startup_rejects_a_tampered_audit_chain() {
 }
 
 #[tokio::test]
-async fn key_encryption_anchor_persists_subject_and_public_payload() {
+async fn email_binding_anchor_persists_subject_and_public_payload() {
     let fixture = fixture().await;
-    register_anchor_type(&fixture, "KeyEncryption").await;
+    register_anchor_type(&fixture, "EmailBinding").await;
     let body = json!({
-        "anchor_type": {"kind": "KeyEncryption"},
+        "anchor_type": {"kind": "EmailBinding"},
         "payload_hash": "blake2b:aa",
         "valid_until": 0,
         "subject": {"kind": "Email", "value": "alice@issuer.example.com"},
@@ -2002,7 +1997,7 @@ async fn anchor_attestation_proofs_are_nonce_bound() {
     assert_eq!(attested.proof.signer, expected_did);
 
     let input = format!(
-        "AnchorAttestation-v1\n{}\n{}\n{}",
+        "AnchorProof-v1\n{}\n{}\n{}",
         attested.proof.nonce, attested.proof.attested_at, attested.anchor_json
     );
     let public = decode_did_key_pubkey(&attested.proof.signer).unwrap();
@@ -2043,7 +2038,7 @@ async fn participant_attestation_is_domain_separated_and_current() {
 
     // The same proof bytes must not verify under another record domain.
     let wrong_domain_input = format!(
-        "AnchorAttestation-v1\n{}\n{}\n{}",
+        "AnchorProof-v1\n{}\n{}\n{}",
         body["proof"]["nonce"].as_str().unwrap(),
         body["proof"]["attested_at"].as_u64().unwrap(),
         participant_json
@@ -3570,7 +3565,7 @@ async fn host_identity_anchor_rejects_invalid_authority_proof() {
 
 #[cfg(feature = "test-host-provider")]
 async fn fixture_with_host_binding_authority() -> (tempfile::TempDir, Fixture) {
-    use chain_sdk::did_sdk::host::{HostFingerprintProvider, MemoryHostSeedStore};
+    use chain_sdk::did_sdk::host::HostFingerprintProvider;
 
     struct FixedProvider;
 
@@ -3585,11 +3580,25 @@ async fn fixture_with_host_binding_authority() -> (tempfile::TempDir, Fixture) {
     }
 
     let home = tempfile::tempdir().unwrap();
+    let store_config = chain_sdk::did_sdk::DidSdkConfig {
+        store_root: home.path().join("store"),
+        store_scope: chain_sdk::did_sdk::StoreScope::for_host_home(home.path()).unwrap(),
+        password_file: home.path().join("store.password"),
+        ..chain_sdk::did_sdk::DidSdkConfig::default()
+    };
+    let store = store_config.open_store().unwrap();
     let providers: Vec<Arc<dyn HostFingerprintProvider>> = vec![Arc::new(FixedProvider)];
-    let runtime = chain_sdk::HostRuntime::initialize_main_with_providers(
+    let trust_roots_path = home.path().join("trust-roots.json");
+    std::fs::write(
+        &trust_roots_path,
+        r#"["did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP"]"#,
+    )
+    .unwrap();
+    let runtime = chain_sdk::HostRuntime::initialize_main_with_providers_and_trust_roots(
         home.path(),
         providers,
-        Arc::new(MemoryHostSeedStore::new()),
+        &store,
+        chain_sdk::did_sdk::TrustRootSource::File(trust_roots_path),
     )
     .await
     .unwrap();

@@ -219,10 +219,10 @@ async fn authorized_embedded_enforces_root_while_rules_stay_low_level() {
         policy.clone(),
         Arc::new(FixedActor(0)),
     );
-    root.register_anchor_type(AnchorType::KeyEncryption)
+    root.register_anchor_type(AnchorType::HostIdentityAnchor)
         .await
         .unwrap();
-    assert!(state.has_anchor_type(AnchorType::KeyEncryption));
+    assert!(state.has_anchor_type(AnchorType::HostIdentityAnchor));
 
     let non_root = AuthorizedEmbedded::new(state.clone(), owner, policy, Arc::new(FixedActor(1)));
     assert!(matches!(

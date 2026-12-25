@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use chain_sdk::did_sdk::host::HostRef;
+use chain_sdk::did_sdk::{DidSdkConfig, StoreScope, TrustRootSource};
 use chain_sdk::{HostContext, HostRuntime};
 
 use crate::config::{HostMode, HostSection};
@@ -34,8 +35,35 @@ impl HostAuthority {
                 "host.home is required when [host].enabled = true",
             ));
         }
+        let defaults = DidSdkConfig::default();
+        let store_config = DidSdkConfig {
+            store_root: if config.store_root.as_os_str().is_empty() {
+                config.home.join("store")
+            } else {
+                config.store_root.clone()
+            },
+            store_scope: StoreScope::for_host_home(&config.home).map_err(|error| {
+                ApiError::config(format!(
+                    "derive chain-owner Host store scope from {}: {error}",
+                    config.home.display()
+                ))
+            })?,
+            password_env: if config.store_password_env.trim().is_empty() {
+                defaults.password_env.clone()
+            } else {
+                config.store_password_env.trim().to_string()
+            },
+            password_file: config.home.join("store.password"),
+            ..defaults
+        };
+        let store = store_config.open_store().map_err(|error| {
+            ApiError::config(format!(
+                "open chain-owner Host store at {}: {error}",
+                store_config.store_root.display()
+            ))
+        })?;
         let runtime = match config.mode {
-            HostMode::Open => HostRuntime::open_main(&config.home)
+            HostMode::Open => HostRuntime::open_main_with_store(&config.home, &store)
                 .await
                 .map_err(|error| {
                     ApiError::config(format!(
@@ -44,14 +72,23 @@ impl HostAuthority {
                     ))
                 })?,
             HostMode::Initialize => {
-                HostRuntime::initialize_main(&config.home)
-                    .await
-                    .map_err(|error| {
-                        ApiError::config(format!(
-                            "initialize chain-owner Host identity at {}: {error}",
-                            config.home.display()
-                        ))
-                    })?
+                let trust_roots = if config.trust_roots_file.as_os_str().is_empty() {
+                    TrustRootSource::Compiled
+                } else {
+                    TrustRootSource::File(config.trust_roots_file.clone())
+                };
+                HostRuntime::initialize_main_with_store_and_trust_roots(
+                    &config.home,
+                    &store,
+                    trust_roots,
+                )
+                .await
+                .map_err(|error| {
+                    ApiError::config(format!(
+                        "initialize chain-owner Host identity at {}: {error}",
+                        config.home.display()
+                    ))
+                })?
             }
         };
         Ok(Some(Arc::new(Self::new(runtime.context()))))

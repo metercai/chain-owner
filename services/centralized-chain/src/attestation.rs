@@ -23,7 +23,7 @@ enum SigningKeyBackend {
     },
 }
 
-/// Signing key used for `AnchorAttestation-v1` proofs.
+/// Signing key used for `AnchorProof-v1` proofs.
 #[derive(Clone)]
 pub struct AttestationSigner {
     key: SigningKeyBackend,
@@ -121,6 +121,9 @@ impl AttestationSigner {
         let public = match public {
             PublicKey::Ed25519(bytes) => bytes,
             PublicKey::Sr25519(_) => {
+                return Err(ApiError::config("attestation key must be Ed25519"));
+            }
+            PublicKey::X25519(_) => {
                 return Err(ApiError::config("attestation key must be Ed25519"));
             }
         };

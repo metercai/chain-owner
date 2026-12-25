@@ -59,9 +59,25 @@ key_id = ""
 # home must already exist and is never auto-created. Use mode = "initialize"
 # only for the explicit first boot, then switch to "open"; existing-state boot
 # never implicitly re-creates a Host.
+#
+# HostState and HostSeed live in the did-ddk Host-scope store, not in the host
+# home. store_root defaults to <home>/store. The store password is read from
+# store_password_env (default DID_SDK_STORE_PASSWORD), then <home>/store.password;
+# the development default allows did-sdk to generate that password file on the
+# explicit initialize boot.
 # enabled = false
 # home = "/var/lib/chain-owner/host"
 # mode = "open"                           # open | initialize
+# store_root = "/var/lib/chain-owner/host/store"
+# store_password_env = "DID_SDK_STORE_PASSWORD"
+#
+# First Host initialization (mode = "initialize") also provisions the single
+# host-trust-roots document from this JSON array of Ed25519 did:key signer DIDs.
+# Leave empty to use did-sdk's compiled bundle (which may be empty outside test
+# builds, so initialization then fails closed). An explicit file never falls
+# back to the bundle. After a successful initialize only the store document is
+# read: "open" ignores this file, and the file may then be deleted.
+# trust_roots_file = "/etc/chain-owner/trust-roots.json"
 
 [host_bindings]
 # Service and Participant HostBinding issuance by the chain-owner authority

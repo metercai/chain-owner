@@ -76,7 +76,7 @@ The binary loads configuration from `--config <path>`, or from `CENTRALIZED_CONF
 | `[events]` | `buffer` |
 | `[snapshot]` | `include_audit` |
 | `[attestation]` | signer configuration (`seed_hex`, `seed_env`, `key_vault_path`, `key_id`, password fields) (§7) |
-| `[host]` | optional process Host main/home (`enabled`, `home`, `mode = open|initialize`) |
+| `[host]` | optional process Host main/home (`enabled`, `home`, `mode = open|initialize`, `store_root`, `store_password_env`, `trust_roots_file`) |
 | `[host_bindings]` | `enabled`, `own_service_id` — chain-owner Service/Participant HostBinding authority; requires `[host].enabled` |
 
 The root **authority** is the role of the active `ChainOwner` participant whose operator equals
@@ -102,6 +102,18 @@ and fails if another service instance holds it; in-memory databases skip this lo
 explicit existing directory and is never inferred or auto-created. `mode = "initialize"` is a
 one-time first-boot operation and fails if Host state or a seed already exists; subsequent boots
 use `mode = "open"`. Missing/corrupt Host state fails closed and never silently re-creates a Host.
+HostState and HostSeed live in the did-ddk Host-scope store rooted at `[host].store_root`
+(default `<home>/store`), scoped by `StoreScope::for_host_home(home)`. The store password is
+resolved from `[host].store_password_env` (default `DID_SDK_STORE_PASSWORD`) and then
+`<home>/store.password`; the development default allows did-sdk to generate that password file.
+On `mode = "initialize"`, optional `[host].trust_roots_file` supplies the Host's single
+`host-trust-roots` document as a JSON array of Ed25519 `did:key` signer DIDs
+(`TrustRootSource::File`). An empty setting uses did-sdk's compiled bundle
+(`TrustRootSource::Compiled`), which may be empty outside test builds and then fails closed.
+An explicit file never falls back to the compiled bundle: a missing, unreadable, invalid or
+empty file fails initialization. After the first successful write only the Host-scope store
+document is read; `mode = "open"` ignores `trust_roots_file`, and changing roots later goes
+through did-sdk's `replace_trust_roots`, not through this configuration.
 The runtime uses did-sdk's production provider chain and does not expose raw hardware identifiers.
 The test/dev-only Cargo feature `test-host-provider` forwards
 `chain-sdk/test-host-provider` for injected Host providers; production builds must not enable it.
@@ -307,8 +319,8 @@ endpoint and is rejected by the generic `POST /anchors` path. Removed anchor typ
 issuable: registration, creation and renewal of those types are rejected with 422
 `ANCHOR_TYPE_UNSUPPORTED`; historical records remain readable but read-only.
 
-For `EmailBinding` and `KeyEncryption` anchors, the service enforces address ownership
-across services. All live anchors (not revoked and not expired) for the same
+For `EmailBinding` anchors, the service enforces address ownership across services.
+All live anchors (not revoked and not expired) for the same
 case-insensitive, trimmed Email subject must carry the same `service_id`. Creation and
 renewal run this check inside the state commit lock; a different `service_id` returns
 409 `ADDRESS_ISSUER_CONFLICT` without writing an anchor, advancing the anchor sequence,
@@ -423,7 +435,7 @@ not change the set. Types are chain-sdk `AnchorType`/`BusinessType` values.
 public read route for either type set.
 
 Anchor types follow did-sdk's owner-approved profile classification. `EmailBinding`,
-`KeyEncryption`, `DomainControl`, and `HostIdentityAnchor` are core; `IssuedVc` is an explicit
+`DomainControl`, and `HostIdentityAnchor` are core; `IssuedVc` is an explicit
 extension (still registerable in the development/test build); `DidDocument`, `Warrant`,
 `Delegation`, `OrgMembership`, `GatewayAccess`, and `Custom` are removed. `POST /anchor-types`
 rejects removed types with 422 `ANCHOR_TYPE_UNSUPPORTED`; removed types remain decodable for
@@ -633,8 +645,8 @@ valid signature), and role failures are 403.
 
 `subject` is a typed object, `{"kind":"Email","value":"..."}`,
 `{"kind":"Domain","value":"..."}` or `{"kind":"Host","value":"<host_id>"}`. For
-`EmailBinding` and `KeyEncryption` anchors the
-subject is required and must be an Email; for `DomainControl` it is required and must
+`EmailBinding` anchors the subject is required and must be an Email; for
+`DomainControl` it is required and must
 be a Domain. The subject's domain (the part after `@` for Email, or the Domain value)
 must case-insensitively match one of the signer's `authorized_domains`; an empty list
 authorizes no scoped anchors. A missing/wrong subject is 400; an unauthorized domain is
@@ -646,14 +658,14 @@ validated against VC content.
 `public_payload` is optional opaque JSON stored on the anchor and returned by reads;
 the service does not parse or validate its contents.
 
-`service_id` is required for `EmailBinding`, `KeyEncryption`, and `DomainControl`
-anchors; omitting it is 400 `INVALID_ARGUMENT`. It is optional for other anchor
+`service_id` is required for `EmailBinding` and `DomainControl` anchors; omitting it
+is 400 `INVALID_ARGUMENT`. It is optional for other anchor
 types. When supplied, the service requires an existing, active service and an active
 issuer binding whose DID equals the signer's controller DID; otherwise it returns
 403. The request signature still authenticates the signer. The `issuer_did` body field
 is optional and, when present, must equal the signer's controller DID.
 
-The shared `service_id` across live EmailBinding/KeyEncryption anchors is the
+The shared `service_id` across live EmailBinding anchors is the
 chain-owner-enforced address ownership rule described in §4.1. This is intentionally
 not a host-side issuer allowlist: `authorized_domains` remains a creation-time
 authorization prerequisite, while the service-ownership check prevents two services
@@ -748,7 +760,7 @@ The anchor response shape is:
 All three use the same proof object and a domain-separated signed message:
 
 ```text
-AnchorAttestation-v1
+AnchorProof-v1
 {nonce}
 {attested_at}
 {anchor_json}
@@ -775,7 +787,9 @@ missing signer returns 503 `ATTESTATION_UNAVAILABLE` and never an unsigned recor
 Malformed nonces return 400. The signer DID is also returned by `/health` as
 `attestation_signer`; clients must pin it out-of-band and update the pin explicitly
 when rotating the signer. `/health` is discovery data, not a trust root. The service
-has no trust-root configuration or rotation endpoint.
+has no anchor-attestation trust-root configuration or rotation endpoint (the optional
+`[host].trust_roots_file` only bootstraps the did-sdk Host's own AnchorProof
+trust-roots document at first Host initialization; see §2).
 
 The same signer and trust root are used for anchor, participant and service
 attestations; the distinct domain prefixes prevent cross-record replay. chain-sdk

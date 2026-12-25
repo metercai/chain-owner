@@ -17,11 +17,12 @@ use chain_owner_sdk::{
     ServiceRegistryRecord, build_mock_chain_owner_sdk_with_state_and_controller_resolver,
 };
 use chain_sdk::config::ChainSdkMode;
-use chain_sdk::did_sdk::host::{HostFingerprintProvider, MemoryHostSeedStore};
+use chain_sdk::did_sdk::host::HostFingerprintProvider;
 use chain_sdk::did_sdk::{
     AuthorityDelegationAuthoritySigner, AuthorityDelegationClaims, AuthorityDelegationMode,
-    DidSdkError, ServiceIdentityBinding, ServiceIdentityBindingAuthoritySigner,
-    ServiceIdentityBindingClaims, issue_authority_delegation, issue_service_identity_binding,
+    DidSdkConfig, DidSdkError, ServiceIdentityBinding, ServiceIdentityBindingAuthoritySigner,
+    ServiceIdentityBindingClaims, StoreScope, TrustRootSource, issue_authority_delegation,
+    issue_service_identity_binding,
 };
 use chain_sdk::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore};
 use chain_sdk::{
@@ -224,11 +225,25 @@ async fn mock_service_registry_admin_flow() {
 
     let host_home = temp_vc_path().with_extension("host");
     std::fs::create_dir_all(&host_home).unwrap();
+    let host_store_config = DidSdkConfig {
+        store_root: host_home.join("store"),
+        store_scope: StoreScope::for_host_home(&host_home).unwrap(),
+        password_file: host_home.join("store.password"),
+        ..DidSdkConfig::default()
+    };
+    let host_store = host_store_config.open_store().unwrap();
     let providers: Vec<Arc<dyn HostFingerprintProvider>> = vec![Arc::new(FixedProvider)];
-    let host = HostRuntime::initialize_main_with_providers(
+    let trust_roots_path = host_home.join("trust-roots.json");
+    std::fs::write(
+        &trust_roots_path,
+        r#"["did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP"]"#,
+    )
+    .unwrap();
+    let host = HostRuntime::initialize_main_with_providers_and_trust_roots(
         &host_home,
         providers,
-        Arc::new(MemoryHostSeedStore::new()),
+        &host_store,
+        TrustRootSource::File(trust_roots_path),
     )
     .await
     .unwrap();

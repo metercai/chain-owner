@@ -84,6 +84,15 @@ pub struct HostSection {
     pub home: PathBuf,
     /// Explicit open/initialize mode.
     pub mode: HostMode,
+    /// Optional unified did-sdk Host store root. Defaults to `<home>/store`.
+    pub store_root: PathBuf,
+    /// Optional environment variable holding the Host store password. Defaults to
+    /// did-sdk's `DID_SDK_STORE_PASSWORD`.
+    pub store_password_env: String,
+    /// Optional dedicated JSON file of AnchorProof trust-root did:keys used only when
+    /// `mode = "initialize"`. Empty uses did-sdk's compiled bundle; `mode = "open"`
+    /// reads the Host trust-roots document from the store only.
+    pub trust_roots_file: PathBuf,
 }
 
 /// `[host_bindings]` — chain-owner service-issued HostBinding authority.

@@ -28,10 +28,10 @@ use chain_owner_sdk::wire::{
 };
 use chain_owner_sdk::{BusinessType, ChainOwnerError, ChainRole, RegistrationFields};
 use chain_sdk::did_sdk::host::{
-    AttestedHostIdentityStatus, HostBindingAuthoritySigner, HostBindingClaims, HostBindingError,
-    HostBindingState, HostExecutionProof, HostIdentityAnchor, HostIdentityAnchorError,
-    HostIdentityStatusKind, HostIdentityStatusProof, HostRef, PrincipalHostBinding,
-    accept_principal_host_binding, issue_principal_host_binding,
+    AttestedHostIdentityStatus, HOST_IDENTITY_ANCHOR_PROFILE, HostBindingAuthoritySigner,
+    HostBindingClaims, HostBindingError, HostBindingState, HostExecutionProof, HostIdentityAnchor,
+    HostIdentityAnchorError, HostIdentityStatusKind, HostIdentityStatusProof, HostRef,
+    PrincipalHostBinding, accept_principal_host_binding, issue_principal_host_binding,
 };
 use chain_sdk::did_sdk::{
     AuthorityDelegationMode, AuthorityDelegationVerificationContext, DidSdkError,
@@ -238,7 +238,7 @@ fn parse_body<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
         .map_err(|error| ApiError::invalid(format!("invalid body: {error}")))
 }
 
-const ANCHOR_ATTESTATION_DOMAIN: &str = "AnchorAttestation-v1";
+const ANCHOR_ATTESTATION_DOMAIN: &str = "AnchorProof-v1";
 const PARTICIPANT_ATTESTATION_DOMAIN: &str = "ParticipantAttestation-v1";
 const SERVICE_ATTESTATION_DOMAIN: &str = "ServiceAttestation-v1";
 const MAX_ATTESTATION_NONCE_BYTES: usize = 256;
@@ -1462,7 +1462,7 @@ fn validate_subject(
     subject: Option<&AnchorSubject>,
 ) -> Result<(), ApiError> {
     let required_kind = match anchor_type {
-        AnchorType::EmailBinding | AnchorType::KeyEncryption => Some("Email"),
+        AnchorType::EmailBinding => Some("Email"),
         AnchorType::DomainControl => Some("Domain"),
         _ => None,
     };
@@ -1508,7 +1508,7 @@ fn validate_subject(
 fn requires_service_id(anchor_type: &AnchorType) -> bool {
     matches!(
         anchor_type,
-        AnchorType::EmailBinding | AnchorType::KeyEncryption | AnchorType::DomainControl
+        AnchorType::EmailBinding | AnchorType::DomainControl
     )
 }
 
@@ -1525,8 +1525,8 @@ fn ensure_anchor_type_issuable(anchor_type: &AnchorType) -> Result<(), ApiError>
     Ok(())
 }
 
-/// Active address fact anchors (EmailBinding/KeyEncryption) for one canonical
-/// email must all be owned by the same logical service.
+/// Active EmailBinding anchors for one canonical email must all be owned by the
+/// same logical service.
 ///
 /// The check is performed inside the state commit lock so two services cannot
 /// race an address onto the chain. Revoked and expired anchors never block a
@@ -1540,10 +1540,7 @@ fn ensure_unique_address_owner(
     exclude_anchor_id: Option<&str>,
     now: u64,
 ) -> Result<(), ApiError> {
-    if !matches!(
-        anchor_type,
-        AnchorType::EmailBinding | AnchorType::KeyEncryption
-    ) {
+    if !matches!(anchor_type, AnchorType::EmailBinding) {
         return Ok(());
     }
     let Some(AnchorSubject::Email(email)) = subject else {
@@ -1557,10 +1554,7 @@ fn ensure_unique_address_owner(
         if exclude_anchor_id == Some(existing.anchor_id.as_str()) {
             continue;
         }
-        if !matches!(
-            existing.anchor_type,
-            AnchorType::EmailBinding | AnchorType::KeyEncryption
-        ) {
+        if !matches!(existing.anchor_type, AnchorType::EmailBinding) {
             continue;
         }
         if existing.revoked || (existing.valid_until != 0 && existing.valid_until <= now) {
@@ -1987,7 +1981,7 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
                     subject: Some(AnchorSubject::Host(host_id.clone())),
                     public_payload: Some(public_payload.clone()),
                     service_id: None,
-                    profile: None,
+                    profile: Some(HOST_IDENTITY_ANCHOR_PROFILE.into()),
                     issuer_host: None,
                     issuer_host_proof: None,
                     subject_host: None,
@@ -2286,7 +2280,7 @@ async fn register_host_identity_anchor(
                 subject: Some(AnchorSubject::Host(host_id_for_commit.clone())),
                 public_payload: Some(public_payload.clone()),
                 service_id: None,
-                profile: None,
+                profile: Some(HOST_IDENTITY_ANCHOR_PROFILE.into()),
                 issuer_host: None,
                 issuer_host_proof: None,
                 subject_host: None,

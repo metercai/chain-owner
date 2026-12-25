@@ -107,7 +107,7 @@ chain-owner-sdk  ──依赖──▶  chain-sdk  ──依赖──▶  did-sd
 2. **ServiceID 是主体标识；ServiceDID/IssuerDID 是 Key 表达**：ServiceDID 是运行时根，IssuerDID/controller DID 是发行/控制角色的当前密钥。
 3. **Principal ≠ Key**：DID、SS58 或 `host_did` 这类字段可能携带的是当前密钥，不是稳定 Principal ID；稳定 ID 与可轮换 Key 必须区分。
 4. **Anchor 与 VC 都是 Credential，但形态不同**：Anchor 公开、最小披露、带公开生命周期；VC 由持有者保存、可丰富、可选择性披露。
-5. **事实锚与凭证锚都是 Anchor Credential**：前者对应事实类声明（EmailBinding、KeyEncryption、DomainControl），后者对应 `IssuedVc`（“某张 VC 被承诺”）；两者不是 VC 本体。
+5. **事实锚与凭证锚都是 Anchor Credential**：前者对应事实类声明（EmailBinding、DomainControl），后者对应 `IssuedVc`（“某张 VC 被承诺”）；两者不是 VC 本体。
 6. **Anchor ≠ Proof**：G8 attestation 是对记录/Anchor 的 Proof；VC 中的 issuer proof 是 VC 的 Proof，不是另一张凭据。
 7. **凭证锚不是 VC 本体**：EmailBindingVC 没有顶层 `anchor_id`，其 `credentialStatus.anchorId` 指向 EmailBinding 事实锚；带 `IssuedVc` 锚的 VC 才在顶层引用凭证锚。
 8. **Registry/authority 状态与 Gateway control-plane binding 不是 Credential**：participant/service/registry 记录是权威状态；AddressWorkspaceBinding 是 Gateway 控制面的绑定状态。
@@ -163,7 +163,7 @@ Proof：对精确字节的密码学证据；不等于 Credential
 
 | Principal 类 | 稳定标识 | 典型 Key / 密钥表达 | 归属与问责证据 |
 |---|---|---|---|
-| **Address**（邮件地址/Agent 地址） | `email` | 地址的 mail-signing / api-access / key-encryption 密钥（did:key 等）；由宿主 KeyVault 代为保管 | Gateway 的 EmailBinding 锚与 EmailBindingVC；Gateway 的 AddressWorkspaceBinding；地址作用域策略 |
+| **Address**（邮件地址/Agent 地址） | `email` | 地址的 mail-signing 签名身份（一个 did:key）与 key-agreement 子钥（由同一 seed 域分离派生）；由宿主 KeyVault 代为保管 | Gateway 的 EmailBinding 锚与 EmailBindingVC；Gateway 的 AddressWorkspaceBinding；地址作用域策略 |
 | **Host**（宿主/运行实例） | `HostID`（did-sdk `SelfIdentity.self_id`），由 canonical host home + machine fingerprint 派生 | 当前 HostDID（`active_did`）及其他本地命名空间密钥；不含 ServiceDID | 本地 SelfIdentity state、Gateway 的 host 成员/AddressWorkspaceBinding、可选 HostLicense |
 | **Service**（逻辑服务） | `ServiceID`（注册服务；chain-owner 自身是其部署下的权威服务） | ServiceDID（运行时根）、IssuerDID/controller key 等；由 `service_id` + binding 约束 | chain-owner 服务注册表、ServiceDID/IssuerDID binding（ServiceIdentityBinding v1）、服务 kind/state/authority |
 | **Participant**（治理参与者） | `participant_id` | controller DID（锚/断言 issuer）与 operator SS58（链写操作）；按角色分开 | chain-owner 参与者记录与注册/轮换 proof |
@@ -212,7 +212,7 @@ Proof：对精确字节的密码学证据；不等于 Credential
 **角色成立的典型约束（当前作为支撑的链主治理模型）**：
 
 - chain-owner 只承认注册表里的 Participant 及其 Role，以及已登记的 service issuer binding；一个服务即使能生成 did:key，也不自动成为可签发特定作用域 Anchor/VC 的 issuer。
-- scoped anchor（EmailBinding/KeyEncryption/DomainControl）要求服务有 active issuer binding，且该 binding 的 DID 等于签名者/服务 controller 的 `controller_did`；不能只换 issuer key 而不同时更新 participant/controller 和服务注册表。
+- scoped anchor（EmailBinding/DomainControl）要求服务有 active issuer binding，且该 binding 的 DID 等于签名者/服务 controller 的 `controller_did`；不能只换 issuer key 而不同时更新 participant/controller 和服务注册表。
 - ServiceDID、IssuerDID/controller DID、operator、participant controller 的轮换影响不同：ServiceDID 是运行时根，轮换会影响运行时派生 key；IssuerDID/controller 会影响发行/断言与 binding；operator 影响链写认证；participant controller/operator 的变更需要相应治理 proof。任何一类轮换都不自动修复既有 Anchor/VC 的授权或状态。
 - Role/authority 的成立需要当期记录和 scope（participant active、chain role、service active、issuer binding active/valid、domain 授权）与 Proof/绑定分别检查；历史签发记录不自动等于当前授权。
 
@@ -226,7 +226,7 @@ Proof：对精确字节的密码学证据；不等于 Credential
 
 | 形态 | 公开范围与保存者 | 典型内容 | 例子 |
 |---|---|---|---|
-| **Anchor Credential（锚）** | 公开、最小披露；由权威注册表保存并可经证明读取 | 承诺的 payload hash、issuer、subject/scope、类型、生命周期/撤销 | EmailBinding、KeyEncryption、DomainControl、IssuedVc |
+| **Anchor Credential（锚）** | 公开、最小披露；由权威注册表保存并可经证明读取 | 承诺的 payload hash、issuer、subject/scope、类型、生命周期/撤销 | EmailBinding、DomainControl、IssuedVc |
 | **VC（Verifiable Credential）** | 由持有者/其宿主保存，按需出示；可含隐私内容和选择性披露 | issuer proof、credentialSubject、claims、可选 expiration/credentialStatus | EmailBindingVC、服务/SD VC、host-profile VC |
 | **非 W3C Credential** | 由相应 authority/store 保存或交付；使用 provider 定义的格式与验证 | 服务/参与方绑定、平台授权、Host 许可等 | `ServiceIdentityBinding` v1、AuthorityDelegation v2、HostLicense |
 
@@ -239,7 +239,7 @@ Proof：对精确字节的密码学证据；不等于 Credential
 
 **Anchor 是公开的、最小披露的 Credential。**它主要证明某个 issuer/主体对某个声明或版本作出过承诺，以及该承诺当前是否有效（存在、未撤销、未过期等）。它通常按 anchor type 注册，保存在 chain-owner 或相应权威注册表中，并由服务侧的 issuer 授权、subject/domain 规则和生命周期规则约束。
 
-- **事实类 Anchor**：如 EmailBinding、KeyEncryption、DomainControl，承诺事实 preimage 的 hash、subject、issuer、service_id 等；不携带完整 VC 或完整原像。
+- **事实类 Anchor**：如 EmailBinding、DomainControl，承诺事实 preimage 的 hash、subject、issuer、service_id 等；不携带完整 VC 或完整原像。
 - **凭证类 Anchor（IssuedVc）**：承诺“某张 VC 的 hash 存在”，供带顶层 `anchor_id` 的 VC/选择性披露流程使用；它不是 VC 本体。
 - **同一类型**：事实锚与凭证锚都是 Anchor Credential；两者差异是声明领域，不是“一个是 Credential、另一个不是”。
 - **当前有效性**：Anchor 的存在、类型、issuer/subject/scope、payload hash、service_id、有效期、撤销/续期等由 chain-owner 记录约束；记录必须经 G8 Proof 认证并在验证方本地检查。仅凭“有 anchor id”不构成有效性。
@@ -549,7 +549,7 @@ Gateway 的 chain-sdk 会通过 HTTP/WS 访问 chain-owner；AIMail 信任 chain
 **它是“谁有权、什么被承诺、谁签了证明”的权威源。**
 
 - 维护参与者记录：`participant_id`、controller DID、operator、chain role、authorized domains；
-- 维护锚类型和锚记录：事实锚（EmailBinding/KeyEncryption/DomainControl）/凭证锚（IssuedVc）等；
+- 维护锚类型和锚记录：事实锚（EmailBinding/DomainControl）/凭证锚（IssuedVc）等；
 - 维护服务注册表：service_id、service_kind、ServiceDID/IssuerDID binding、authority、历史；
 - 用 G8 signer 对 anchor/participant/service 记录签名；
 - 用 root operator 和 chain-owner-sdk 规则做治理，用 chain-sdk 兼容线协议对外服务；
@@ -564,7 +564,7 @@ Gateway 的 chain-sdk 会通过 HTTP/WS 访问 chain-owner；AIMail 信任 chain
 
 - 运行 chain-sdk `Issuer`，与 chain-owner 通信；使用 `chain-account` operator 和 controller/participant/issuer key；
 - gateway 的 `ServiceDID` 是其运行时根，用于 DB/seal/code/admin/system key；它与 issuer DID 分开；
-- 在自身 service_id/授权域内创建 EmailBinding/KeyEncryption/DomainControl 事实锚；
+- 在自身 service_id/授权域内创建 EmailBinding/DomainControl 事实锚；
 - 用 did-sdk host-profile 签发 EmailBindingVC，issuer proof 由 chain-sdk participant assertion signer 提供；
 - 把 VC 内联交付给 AIMail；自身不保存 VC body；
 - 提供公开 anchor 查询/attested anchor 端点供客户端验证状态；
@@ -588,7 +588,7 @@ Gateway 的 chain-sdk 会通过 HTTP/WS 访问 chain-owner；AIMail 信任 chain
 
 #### 3.3.1 AIMail 的主体与密钥映射
 
-- **Address** 的稳定标识是 `email`；地址的 mail-signing、api-access、key-encryption key 是 Key 表达，通常由承载体执行动作的 **Host** 保管。没有独立的 Agent/人类 Principal；人/代理通过 Address/Host/Service 的主体关系行动。
+- **Address** 的稳定标识是 `email`；地址的 mail-signing 与 key-agreement 密钥是 Key 表达，通常由承载体执行动作的 **Host** 保管。没有独立的 Agent/人类 Principal；人/代理通过 Address/Host/Service 的主体关系行动。
 - **Host** 的稳定标识是 `HostID`（did-sdk `SelfIdentity.self_id`），当前签名 key 是 **HostDID**（`active_did`）。Profile-host 适配器以 profile home 为 host home；Hermes/DeerFlow 以 gateway 实例为一个 Host，multiplex 的 profile/thread 是 workspace，不产生新的 HostID。HostID 不等于 ServiceID，也不是链上参与者身份。
 - **Service** 是逻辑服务。Gateway 的链上治理与发行身份通过 ServiceID/ServiceDID/IssuerDID 及 chain-owner 服务绑定建立；Gateway Host 的 HostID 是另一个属性，当前只在 Host 身份和 Advanced standalone 的 HostLicense 中使用。base Gateway 的业务身份仍是 ServiceID，而不是 HostID。
 - **`system_id`（GatewaySystemId）** 是 Gateway 中地址的系统/域作用域/命名空间，用于分组和域策略；不是 Principal。**`host_did`** 在当前 AIMail Host 协议中承载当前 **HostDID**（Key 表达），稳定的主体字段是 `host_id`；两者必须同时出现。旧文档若把 `AgentSystemId`/`asid_…` 派生身份定义成稳定主体，必须按本模型修正。
@@ -610,7 +610,7 @@ AddressWorkspaceBinding 的语义规则：
 - Gateway 对发送与拉取要求存在 active AddressWorkspaceBinding；owner session 发起的 unbind 由 Gateway 权威 release 后转为 unbound；unbind 不自动撤销 Address key/EmailBindingVC，重新绑定需要安全员发放激活码并由 owner session 执行。
 - manager/安全员是 Gateway 控制面的 **Role**，负责申请激活码并发起安全员变更；不是新的 Principal，也不需要 ChainOwner 安全员签名或 GuardianCredential。
 
-**全局唯一性（chain-owner 责任）**：ChainOwner 只看 EmailBinding/KeyEncryption/DomainControl 等确认的 key 事实锚和 service issuer binding；AddressWorkspaceBinding 不写入链主。同一个 Address 的活跃地址事实锚只能由一个逻辑 Gateway Service/issuer 归属，这个全局唯一性由 chain-owner 在锚状态事务内保障；AIMail 不要求宿主维护 issuer allowlist。逻辑服务的身份/issuer 轮换在同一个 ServiceID 下进行；跨 Service 的归属变更需要旧归属失效/撤销后再建立新归属。具体唯一键、轮换和迁移规则见 §3.3.5。
+**全局唯一性（chain-owner 责任）**：ChainOwner 只看 EmailBinding/DomainControl 等确认的 key 事实锚和 service issuer binding；AddressWorkspaceBinding 不写入链主。同一个 Address 的活跃地址事实锚只能由一个逻辑 Gateway Service/issuer 归属，这个全局唯一性由 chain-owner 在锚状态事务内保障；AIMail 不要求宿主维护 issuer allowlist。逻辑服务的身份/issuer 轮换在同一个 ServiceID 下进行；跨 Service 的归属变更需要旧归属失效/撤销后再建立新归属。具体唯一键、轮换和迁移规则见 §3.3.5。
 
 #### 3.3.3 Host 身份与 HostLicense
 
@@ -639,10 +639,10 @@ AddressWorkspaceBinding 的语义规则：
   - `credentialStatus.anchorId`、anchor issuer、anchor payload hash、撤销/过期等；
   - 本地有匹配 VC 时，只允许 `Valid`；`Expired/Revoked/Invalid/Unknown` 阻止签名，缺 resolver 时 `Unknown` 同样 fail-closed；
   - 邮件内容签名（包括 sealed-failure receipt）要求匹配且当前 `Valid` 的 EmailBindingVC；`Missing`、`Expired`、`Revoked`、`Invalid`、`Unknown` 均 fail-closed，缺 resolver 时也是 `Unknown`；
-  - `activation`、`key-encryption-publish`、`did-binding` 等取得 VC 前完成入网/key 证明的签名可以使用 `Missing`，但不得被当作邮件签名或凭证有效性的替代。
+  - `activation`、`did-binding` 等取得 VC 前完成入网/key 证明的签名可以使用 `Missing`，但不得被当作邮件签名或凭证有效性的替代。
 
 - **chain-owner 地址归属全局唯一性（已实现）**：`create_anchor` 与 `renew_anchor` 都在
-  状态提交锁内扫描同一 canonical email 的 active EmailBinding/KeyEncryption 事实锚；
+  状态提交锁内扫描同一 canonical email 的 active EmailBinding 事实锚；
   若存在不同 ServiceID 的 active 锚，返回 `409 ADDRESS_ISSUER_CONFLICT`，不写入锚、
   不推进序号、不写审计。同一 ServiceID 的多个 active 锚/issuer 轮换允许；
   revoked 或已过期锚不阻塞新归属；已过期旧锚不能在其他 Service 取得归属后通过 renew
@@ -709,7 +709,7 @@ AddressWorkspaceBinding 的语义规则：
    - root 调用 `register_participant`，设置 controller DID、operator、chain role、authorized_domains；business_types 仅记录，不用于授权；
    - 为 Gateway 授权其所需 domain（或通过受控治理流程更新）。
 4. **注册服务与 issuer binding**
-   - 注册 AnchorType（EmailBinding、KeyEncryption、DomainControl、需要时 IssuedVc）；
+   - 注册 AnchorType（EmailBinding、DomainControl、需要时 IssuedVc）；
    - 如使用平台 authority，先由 root 通过 `approve_platform_authority` 批准；该 authority 的 operator 必须已经是 active participant，并具有 active PrincipalHostBinding，root 提交 root 签名的 AuthorityDelegation v2 `platform_record` 凭证；
    - root 或已批准的平台 authority 注册 service（例如 `svc:base`，kind `BaseGateway`）；
    - 通过 `register_service_did` 注册 Gateway 的 ServiceDID/IssuerDID 绑定，附上 `ServiceIdentityBinding` v1；`binding_id` 必须全局唯一；

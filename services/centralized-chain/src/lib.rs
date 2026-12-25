@@ -129,11 +129,26 @@ mod tests {
 enabled = true
 home = "/tmp/chain-owner-host"
 mode = "open"
+store_root = "/tmp/chain-owner-host-store"
+store_password_env = "CHAIN_OWNER_TEST_STORE_PASSWORD"
+trust_roots_file = "/tmp/chain-owner-trust-roots.json"
 "#,
         )
         .expect("parse [host]");
         assert!(parsed.host.enabled);
         assert_eq!(parsed.host.mode, HostMode::Open);
+        assert_eq!(
+            parsed.host.store_root,
+            std::path::PathBuf::from("/tmp/chain-owner-host-store")
+        );
+        assert_eq!(
+            parsed.host.store_password_env,
+            "CHAIN_OWNER_TEST_STORE_PASSWORD"
+        );
+        assert_eq!(
+            parsed.host.trust_roots_file,
+            std::path::PathBuf::from("/tmp/chain-owner-trust-roots.json")
+        );
     }
 
     #[test]
@@ -173,14 +188,52 @@ mode = "open"
             enabled: true,
             home: std::path::PathBuf::new(),
             mode: HostMode::Open,
+            ..HostSection::default()
         };
         assert!(HostAuthority::from_config(&enabled).await.is_err());
+
+        let directory = tempfile::tempdir().unwrap();
+        let missing_home = directory.path().join("missing-host");
+        let enabled = HostSection {
+            enabled: true,
+            home: missing_home.clone(),
+            ..HostSection::default()
+        };
+        assert!(HostAuthority::from_config(&enabled).await.is_err());
+        assert!(!missing_home.exists(), "Host open must not create the home");
+    }
+
+    #[tokio::test]
+    async fn host_initialize_missing_trust_roots_file_fails_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = HostSection {
+            enabled: true,
+            home: directory.path().to_path_buf(),
+            mode: HostMode::Initialize,
+            trust_roots_file: directory.path().join("missing-trust-roots.json"),
+            ..HostSection::default()
+        };
+        let error = HostAuthority::from_config(&config).await.err().unwrap();
+        assert!(error.message.contains("trust-roots"), "{}", error.message);
+
+        let store_config = chain_sdk::did_sdk::DidSdkConfig {
+            store_root: directory.path().join("store"),
+            store_scope: chain_sdk::did_sdk::StoreScope::for_host_home(directory.path()).unwrap(),
+            password_file: directory.path().join("store.password"),
+            ..chain_sdk::did_sdk::DidSdkConfig::default()
+        };
+        let store = store_config.open_store().unwrap();
+        assert!(
+            !chain_sdk::did_sdk::host_initialized(directory.path(), &store)
+                .await
+                .unwrap()
+        );
     }
 
     #[cfg(feature = "test-host-provider")]
     #[tokio::test]
     async fn host_authority_endpoint_reports_the_chain_owner_host_ref() {
-        use chain_sdk::did_sdk::host::{HostFingerprintProvider, MemoryHostSeedStore};
+        use chain_sdk::did_sdk::host::HostFingerprintProvider;
 
         struct FixedProvider;
 
@@ -195,11 +248,25 @@ mode = "open"
         }
 
         let directory = tempfile::tempdir().unwrap();
+        let store_config = chain_sdk::did_sdk::DidSdkConfig {
+            store_root: directory.path().join("store"),
+            store_scope: chain_sdk::did_sdk::StoreScope::for_host_home(directory.path()).unwrap(),
+            password_file: directory.path().join("store.password"),
+            ..chain_sdk::did_sdk::DidSdkConfig::default()
+        };
+        let store = store_config.open_store().unwrap();
         let providers: Vec<Arc<dyn HostFingerprintProvider>> = vec![Arc::new(FixedProvider)];
-        let runtime = chain_sdk::HostRuntime::initialize_main_with_providers(
+        let trust_roots_path = directory.path().join("trust-roots.json");
+        std::fs::write(
+            &trust_roots_path,
+            r#"["did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP"]"#,
+        )
+        .unwrap();
+        let runtime = chain_sdk::HostRuntime::initialize_main_with_providers_and_trust_roots(
             directory.path(),
             providers,
-            Arc::new(MemoryHostSeedStore::new()),
+            &store,
+            chain_sdk::did_sdk::TrustRootSource::File(trust_roots_path),
         )
         .await
         .unwrap();
