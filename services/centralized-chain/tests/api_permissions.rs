@@ -3409,14 +3409,20 @@ async fn host_identity_anchor_registration_currentness_and_rotation() {
     let attested_anchor: chain_sdk::AttestedAnchor =
         serde_json::from_value(created["attested_anchor"].clone()).unwrap();
     {
-        use chain_sdk::did_sdk::{AnchorEvidence, AnchorProofV1Verifier, AnchorProofVerifier, Expectation};
+        use chain_sdk::did_sdk::{
+            AnchorEvidence, AnchorProofV1Verifier, AnchorProofVerifier, Expectation,
+        };
         let roots = chain_sdk::did_sdk::AnchorProofRoots::from_dids([signer_did(0x11)]).unwrap();
         let evidence = AnchorEvidence {
             anchor_json: attested_anchor.anchor_json.clone(),
             proof: attested_anchor.proof.clone(),
         };
         AnchorProofV1Verifier
-            .verify(&evidence, &Expectation::new(anchor_id.clone(), attested_anchor.proof.nonce.clone()), &roots)
+            .verify(
+                &evidence,
+                &Expectation::new(anchor_id.clone(), attested_anchor.proof.nonce.clone()),
+                &roots,
+            )
             .unwrap();
     }
 
@@ -4519,6 +4525,4 @@ async fn retired_anchor_types_reject_new_issuance() {
         .await;
         assert!(create.status().is_client_error());
     }
-
-
 }
