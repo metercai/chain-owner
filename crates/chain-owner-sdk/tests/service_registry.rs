@@ -500,9 +500,8 @@ async fn mock_service_registry_admin_flow() {
     let unsupported = sdk
         .offer_service_host_binding(
             SERVICE_ID,
-            &format!("host_{}", "0".repeat(64)),
+            "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
             &format!("blake2b:{}", "1".repeat(64)),
-            1,
         )
         .await
         .unwrap_err();
@@ -510,9 +509,8 @@ async fn mock_service_registry_admin_flow() {
     let unsupported_participant = sdk
         .offer_participant_host_binding(
             1,
-            &format!("host_{}", "0".repeat(64)),
+            "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP",
             &format!("blake2b:{}", "1".repeat(64)),
-            1,
         )
         .await
         .unwrap_err();

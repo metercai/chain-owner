@@ -66,12 +66,6 @@ pub struct ChainOwnerConfig {
     pub require_finalized_node: bool,
     /// `get_anchor` TTL cache.
     pub cache_ttl_secs: u64,
-    /// Pinned G8 attestation signer (`did:key`) for verified chain-sdk reads.
-    ///
-    /// The root is used by the wrapped chain-sdk for anchor attestation
-    /// verification. It must be configured out-of-band; `/health` is discovery
-    /// only and must never be used to learn a trust root.
-    pub attestation_trust_root: Option<String>,
     /// Delegated-anchor issuer policy.
     pub policy: IssuerPolicy,
     /// Resolved keystore password (never serialized/logged).
@@ -98,7 +92,6 @@ impl Default for ChainOwnerConfig {
             chain_endpoint: "ws://127.0.0.1:9944".into(),
             require_finalized_node: true,
             cache_ttl_secs: 300,
-            attestation_trust_root: None,
             policy: IssuerPolicy::default(),
             resolved_password: None,
         }
@@ -164,7 +157,6 @@ impl ChainOwnerConfig {
             chain_endpoint: self.chain_endpoint.clone(),
             require_finalized_node: self.require_finalized_node,
             cache_ttl_secs: self.cache_ttl_secs,
-            attestation_trust_root: self.attestation_trust_root.clone(),
             resolved_password: self.resolved_password.clone(),
             ..Default::default()
         }
@@ -213,9 +205,6 @@ impl ChainOwnerConfig {
         if let Some(chain_sdk) = section.chain_sdk {
             if let Some(value) = chain_sdk.cache_ttl_secs {
                 self.cache_ttl_secs = value;
-            }
-            if let Some(value) = chain_sdk.attestation_trust_root {
-                self.attestation_trust_root = Some(value);
             }
             if let Some(did) = chain_sdk.did {
                 if let Some(value) = did.vc_storage_path {
@@ -294,9 +283,6 @@ impl ChainOwnerConfig {
         if let Some(value) = env_parse::<u64>("CHAIN_OWNER_CACHE_TTL_SECS")? {
             self.cache_ttl_secs = value;
         }
-        if let Some(value) = env_string("CHAIN_OWNER_ATTESTATION_TRUST_ROOT") {
-            self.attestation_trust_root = Some(value);
-        }
         Ok(())
     }
 
@@ -314,18 +300,6 @@ impl ChainOwnerConfig {
             return Err(ChainOwnerError::ConfigError(
                 "key_vault.keys.operator and participant_did are required".into(),
             ));
-        }
-        if let Some(root) = self.attestation_trust_root.as_deref() {
-            if root.trim().is_empty() {
-                return Err(ChainOwnerError::ConfigError(
-                    "attestation_trust_root must not be empty".into(),
-                ));
-            }
-            chain_sdk::keyvault_core::crypto::decode_did_key_pubkey(root).map_err(|error| {
-                ChainOwnerError::ConfigError(format!(
-                    "invalid attestation_trust_root {root}: {error}"
-                ))
-            })?;
         }
         match self.mode {
             ChainSdkMode::Centralized if self.centralized_endpoint.trim().is_empty() => Err(
@@ -460,7 +434,6 @@ struct FileKeys {
 #[derive(Debug, Default, Deserialize)]
 struct FileChainSdk {
     cache_ttl_secs: Option<u64>,
-    attestation_trust_root: Option<String>,
     did: Option<FileDid>,
     mock: Option<FileMock>,
 }
@@ -604,43 +577,5 @@ allowed_vc_types = ["EmailBindingVC"]
     fn default_policy_allows_all() {
         let policy = IssuerPolicy::default();
         assert!(policy.allows("did:key:z", "AnyVC"));
-    }
-
-    #[test]
-    fn parses_attestation_trust_root_and_passes_it_through() {
-        let signer =
-            chain_sdk::keyvault_core::crypto::ed25519_dalek::SigningKey::from_bytes(&[0x33; 32]);
-        let root =
-            chain_sdk::keyvault_core::crypto::encode_did_key(&signer.verifying_key().to_bytes());
-        let raw = sample().replace(
-            "[chain_owner_sdk.chain_sdk]\ncache_ttl_secs = 120",
-            &format!(
-                "[chain_owner_sdk.chain_sdk]\ncache_ttl_secs = 120\nattestation_trust_root = \"{root}\""
-            ),
-        );
-        let config = ChainOwnerConfig::from_toml_str(&raw).unwrap();
-        assert_eq!(
-            config.attestation_trust_root.as_deref(),
-            Some(root.as_str())
-        );
-        assert_eq!(
-            config
-                .to_chain_sdk_config()
-                .attestation_trust_root
-                .as_deref(),
-            Some(root.as_str())
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_attestation_trust_root() {
-        let raw = sample().replace(
-            "[chain_owner_sdk.chain_sdk]\ncache_ttl_secs = 120",
-            "[chain_owner_sdk.chain_sdk]\ncache_ttl_secs = 120\nattestation_trust_root = \"did:key:not-a-key\"",
-        );
-        assert!(matches!(
-            ChainOwnerConfig::from_toml_str(&raw),
-            Err(ChainOwnerError::ConfigError(_))
-        ));
     }
 }

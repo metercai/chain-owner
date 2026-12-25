@@ -21,7 +21,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         tracing::info!(
             operation = "host_identity_loaded",
             host_id = %authority.context().host_id(),
-            generation = authority.context().current_generation(),
+            host_key_binding_hash = %authority.context().current_host_key_binding().binding_hash(),
             mode = ?config.host.mode,
             "chain-owner Host identity loaded"
         );

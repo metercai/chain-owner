@@ -567,7 +567,6 @@ struct ServiceHostBindingOfferRequest {
     service_id: String,
     host_id: String,
     initial_host_key_binding_hash: String,
-    initial_hkb_generation: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -583,7 +582,6 @@ struct ParticipantHostBindingOfferRequest {
     participant_id: u32,
     host_id: String,
     initial_host_key_binding_hash: String,
-    initial_hkb_generation: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -839,7 +837,6 @@ async fn offer_service_host_binding(
         valid_until: None,
         binding_state: HostBindingState::Active,
         initial_host_key_binding_hash: request.initial_host_key_binding_hash,
-        initial_hkb_generation: request.initial_hkb_generation,
         issuer_host: host.host_ref(),
     };
     claims.validate().map_err(map_host_binding_error)?;
@@ -897,7 +894,6 @@ async fn issue_service_host_binding(
         "host_id": &binding.claims.host_id,
         "issuer": &binding.claims.issuer,
         "initial_host_key_binding_hash": &binding.claims.initial_host_key_binding_hash,
-        "initial_hkb_generation": binding.claims.initial_hkb_generation,
     });
     let app_state = state.clone();
     let live_actor = actor.clone();
@@ -1125,7 +1121,6 @@ async fn offer_participant_host_binding(
         valid_until: None,
         binding_state: HostBindingState::Active,
         initial_host_key_binding_hash: request.initial_host_key_binding_hash,
-        initial_hkb_generation: request.initial_hkb_generation,
         issuer_host: host.host_ref(),
     };
     claims.validate().map_err(map_host_binding_error)?;
@@ -1184,7 +1179,6 @@ async fn issue_participant_host_binding(
         "host_id": &binding.claims.host_id,
         "issuer": &binding.claims.issuer,
         "initial_host_key_binding_hash": &binding.claims.initial_host_key_binding_hash,
-        "initial_hkb_generation": binding.claims.initial_hkb_generation,
     });
     let app_state = state.clone();
     let live_actor = actor.clone();
@@ -1883,7 +1877,6 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
         valid_until: None,
         binding_state: HostBindingState::Active,
         initial_host_key_binding_hash: hkb.binding_hash(),
-        initial_hkb_generation: hkb.generation,
         issuer_host: host.host_ref(),
     };
     claims.validate().map_err(map_host_binding_error)?;
@@ -1911,7 +1904,6 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
         .verify_initial(&authority)
         .await
         .map_err(map_host_identity_anchor_error)?;
-    let host_did = anchor.claim.host_key_binding.host_did.clone();
     let payload_hash = anchor
         .claim
         .claim_hash()
@@ -1928,7 +1920,6 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
         json!({
             "service_id": &service_id_for_commit,
             "host_id": &host_id,
-            "host_did": &host_did,
             "binding_hash": &binding_hash,
         }),
         move |live| {
@@ -1972,7 +1963,7 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
                     anchor_id: format!("0x{:064x}", live.next_anchor_seq),
                     anchor_type: AnchorType::HostIdentityAnchor,
                     submitter_id: actor_id,
-                    issuer_did: host_did.clone(),
+                    issuer_did: host_id.clone(),
                     delegated_by_did: None,
                     payload_hash: payload_hash.clone(),
                     revoked: false,
@@ -1995,13 +1986,7 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
 }
 
 fn map_host_identity_anchor_error(error: HostIdentityAnchorError) -> ApiError {
-    match error {
-        HostIdentityAnchorError::PreviousAnchorMismatch { .. }
-        | HostIdentityAnchorError::HostKeyBindingContinuity(_) => {
-            ApiError::conflict("HOST_IDENTITY_CONFLICT", error.to_string())
-        }
-        _ => ApiError::unprocessable("INVALID_HOST_IDENTITY_ANCHOR", error.to_string()),
-    }
+    ApiError::unprocessable("INVALID_HOST_IDENTITY_ANCHOR", error.to_string())
 }
 
 /// Derive did:key HostBinding authorities from active ServiceID issuer role bindings.
@@ -2098,26 +2083,24 @@ async fn register_host_identity_anchor(
         authority.allow_issuer_did_key(*service_kind, issuer_did.clone());
     }
     let authority = ChainOwnerHostBindingAuthority::new(authority);
-    let expected_previous_anchor_id = if let Some(current) = current.as_ref() {
-        anchor
-            .verify_update(&current.anchor_id, &current.body.claim.host_key_binding)
-            .map_err(map_host_identity_anchor_error)?;
-        Some(current.anchor_id.clone())
-    } else {
-        anchor
-            .verify_initial(&authority)
-            .await
-            .map_err(map_host_identity_anchor_error)?;
-        for binding in &anchor.claim.initial_authority_host_bindings {
-            if !binding.claims.is_active_at(now) {
-                return Err(ApiError::unprocessable(
-                    "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE",
-                    "initial authority HostBinding is not active at the request time",
-                ));
-            }
+    if current.is_some() {
+        return Err(ApiError::conflict(
+            "HOST_IDENTITY_ALREADY_REGISTERED",
+            "HostID already has a HostIdentityAnchor; v8 HostID is its key and cannot rotate",
+        ));
+    }
+    anchor
+        .verify_initial(&authority)
+        .await
+        .map_err(map_host_identity_anchor_error)?;
+    for binding in &anchor.claim.initial_authority_host_bindings {
+        if !binding.claims.is_active_at(now) {
+            return Err(ApiError::unprocessable(
+                "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE",
+                "initial authority HostBinding is not active at the request time",
+            ));
         }
-        None
-    };
+    }
     if !anchor.claim.host_key_binding.is_valid_at(now) {
         return Err(ApiError::unprocessable(
             "HOST_IDENTITY_KEY_NOT_ACTIVE",
@@ -2131,21 +2114,15 @@ async fn register_host_identity_anchor(
     let public_payload = serde_json::to_value(&anchor)
         .map_err(|error| ApiError::internal(format!("serialize HostIdentityAnchor: {error}")))?;
     let valid_until = anchor.claim.host_key_binding.valid_until.unwrap_or(0);
-    let generation = anchor.claim.host_key_binding.generation;
-    let host_did = anchor.claim.host_key_binding.host_did.clone();
     let host_key_binding_hash = anchor.claim.host_key_binding.binding_hash();
     let anchor_for_commit = anchor.clone();
     let host_id_for_commit = host_id.clone();
-    let expected_for_commit = expected_previous_anchor_id.clone();
     let actor_clone = actor.clone();
     let actor_id = actor.id();
     let audit_params = json!({
         "anchor_type": &AnchorType::HostIdentityAnchor,
         "host_id": &host_id,
-        "host_did": &host_did,
         "host_key_binding_hash": &host_key_binding_hash,
-        "generation": generation,
-        "previous_anchor_id": &expected_previous_anchor_id,
         "payload_hash": &payload_hash,
     });
     let anchor_id = commit(
@@ -2190,20 +2167,17 @@ async fn register_host_identity_anchor(
                 )
                 .with_details(json!({"anchor_type": &AnchorType::HostIdentityAnchor})));
             }
-            let live_current =
-                current_host_anchor(live_state, &host_id_for_commit).map_err(ApiError::internal)?;
-            match (&expected_for_commit, live_current.as_ref()) {
-                (None, None) => {}
-                (Some(expected), Some(current)) if &current.anchor_id == expected => {}
-                _ => {
-                    return Err(ApiError::conflict(
-                        "HOST_IDENTITY_POINTER_CHANGED",
-                        "HostIdentityAnchor current pointer changed; retry with the current anchor",
-                    ));
-                }
+            if current_host_anchor(live_state, &host_id_for_commit)
+                .map_err(ApiError::internal)?
+                .is_some()
+            {
+                return Err(ApiError::conflict(
+                    "HOST_IDENTITY_ALREADY_REGISTERED",
+                    "HostID already has a HostIdentityAnchor; v8 HostID is its key and cannot rotate",
+                ));
             }
             let live_now = now_unix();
-            if expected_for_commit.is_none() {
+            {
                 let mut live_authority = HostAuthorityIssuers::from_state(live_state, live_now);
                 if let Some(issuer) = service_host_binding_authority.as_deref() {
                     live_authority.allow_service_authority(issuer);
@@ -2271,7 +2245,7 @@ async fn register_host_identity_anchor(
                 anchor_id: anchor_id.clone(),
                 anchor_type: AnchorType::HostIdentityAnchor,
                 submitter_id: actor_id,
-                issuer_did: host_did.clone(),
+                issuer_did: host_id_for_commit.clone(),
                 delegated_by_did: None,
                 payload_hash: payload_hash.clone(),
                 revoked: false,
@@ -4174,9 +4148,7 @@ async fn register_service_role_binding_with_actor(
             })?;
         let host_status = currentness_status(&current, now).map_err(ApiError::internal)?;
         if host_status.status != HostIdentityStatusKind::Active
-            || host_status.host_did != claims.issuer_host.host_did
             || host_status.host_key_binding_hash != claims.issuer_host.host_key_binding_hash
-            || host_status.generation != claims.issuer_host.generation
         {
             return Err(ApiError::conflict(
                 "HOST_IDENTITY_NOT_CURRENT",

@@ -158,10 +158,8 @@ fn verify_request(request: &wiremock::Request, public: &[u8; 32], op: &str) -> s
 
 fn sample_host_ref() -> HostRef {
     HostRef {
-        host_id: format!("host_{}", "0".repeat(64)),
-        host_did: "did:key:test-host".into(),
+        host_id: "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP".into(),
         host_key_binding_hash: format!("blake2b:{}", "1".repeat(64)),
-        generation: 1,
     }
 }
 
@@ -178,7 +176,6 @@ fn sample_host_binding_claims(host_ref: &HostRef) -> HostBindingClaims {
         valid_until: None,
         binding_state: HostBindingState::Active,
         initial_host_key_binding_hash: format!("blake2b:{}", "2".repeat(64)),
-        initial_hkb_generation: 1,
         issuer_host: host_ref.clone(),
     }
 }
@@ -189,9 +186,7 @@ fn sample_host_proof(host_ref: &HostRef, purpose: &str) -> HostExecutionProof {
         purpose: purpose.into(),
         payload_hash: format!("blake2b:{}", "3".repeat(64)),
         host_id: host_ref.host_id.clone(),
-        host_did: host_ref.host_did.clone(),
         host_key_binding_hash: host_ref.host_key_binding_hash.clone(),
-        generation: host_ref.generation,
         issued_at: 1_700_000_000,
         nonce: "4".repeat(64),
         signature: Vec::new(),
@@ -437,7 +432,6 @@ async fn service_host_binding_authority_requests_are_signed_and_parsed() {
             "service:base",
             &claims.host_id,
             &claims.initial_host_key_binding_hash,
-            claims.initial_hkb_generation,
         )
         .await
         .unwrap();
@@ -468,7 +462,7 @@ async fn service_host_binding_authority_requests_are_signed_and_parsed() {
     let body = verify_request(offer_request, &public, "offer_service_host_binding");
     assert_eq!(body["service_id"], "service:base");
     assert_eq!(body["host_id"], claims.host_id);
-    assert_eq!(body["initial_hkb_generation"], 1);
+    assert!(body.get("initial_hkb_generation").is_none());
     let issue_request = requests
         .iter()
         .find(|request| request.url.path() == "/service-host-bindings")
@@ -549,7 +543,6 @@ async fn participant_host_binding_authority_requests_are_signed_and_parsed() {
             1,
             &claims.host_id,
             &claims.initial_host_key_binding_hash,
-            claims.initial_hkb_generation,
         )
         .await
         .unwrap();
@@ -580,7 +573,7 @@ async fn participant_host_binding_authority_requests_are_signed_and_parsed() {
     let body = verify_request(offer_request, &public, "offer_participant_host_binding");
     assert_eq!(body["participant_id"], 1);
     assert_eq!(body["host_id"], claims.host_id);
-    assert_eq!(body["initial_hkb_generation"], 1);
+    assert!(body.get("initial_hkb_generation").is_none());
     let issue_request = requests
         .iter()
         .find(|request| request.url.path() == "/participant-host-bindings")

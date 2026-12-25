@@ -187,9 +187,7 @@ pub fn currentness_status(
     let status = HostIdentityStatus {
         profile: HOST_IDENTITY_STATUS_PROFILE.into(),
         host_id: binding.host_id.clone(),
-        host_did: binding.host_did.clone(),
         host_key_binding_hash: binding.binding_hash(),
-        generation: binding.generation,
         current_anchor_id: current.anchor_id.clone(),
         status,
         issued_at: now,

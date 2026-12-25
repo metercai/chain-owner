@@ -30,8 +30,7 @@ use chain_sdk::did_sdk::host::{
     HOST_KEY_BINDING_PROFILE, HOST_PRINCIPAL_BINDING_PROFILE, HOST_ROOT_SCHEME,
     HostBindingAuthorityProof, HostBindingClaims, HostBindingState, HostExecutionProof,
     HostIdentityAnchor, HostIdentityAnchorClaim, HostIdentityStatus, HostIdentityStatusKind,
-    HostKeyBinding, HostRef, PrincipalHostBinding, derive_host_id, host_did_from_seed,
-    verify_host_identity_status_proof,
+    HostKeyBinding, HostRef, PrincipalHostBinding, verify_host_identity_status_proof,
 };
 #[cfg(feature = "test-host-provider")]
 use chain_sdk::did_sdk::{
@@ -499,28 +498,24 @@ async fn issuer_can_create_anchor_with_host_evidence_fields() {
     .await;
     assert!(response.status().is_success());
 
-    let host_id = format!("host_{}", "11".repeat(32));
-    let host_did = "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP";
+    let host_id = "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP".to_string();
+    let host_did = host_id.clone();
     let host_key_binding_hash = format!("blake2b:{}", "22".repeat(32));
     let host_ref = json!({
         "host_id": &host_id,
-        "host_did": host_did,
         "host_key_binding_hash": &host_key_binding_hash,
-        "generation": 1,
     });
     let host_proof = json!({
-        "profile": "host.execution-proof/v1",
+        "profile": "host.execution-proof/v2",
         "purpose": "anchor.email-binding.issue",
         "payload_hash": format!("blake2b:{}", "33".repeat(32)),
         "host_id": &host_id,
-        "host_did": host_did,
         "host_key_binding_hash": &host_key_binding_hash,
-        "generation": 1,
         "issued_at": 1_700_000_000u64,
         "nonce": "ab".repeat(32),
         "signature": vec![0u8; 64],
     });
-    let subject_host = format!("host_{}", "44".repeat(32));
+    let subject_host = host_did.clone();
     let body = json!({
         "anchor_type": {"kind": "EmailBinding"},
         "payload_hash": "blake2b:host-evidence",
@@ -2259,7 +2254,6 @@ async fn ensure_sib_host_support(fixture: &Fixture, service_id: &str) {
             valid_until: Some(now + 3_600),
             binding_state: HostBindingState::Active,
             initial_host_key_binding_hash: issuer_host_hkb.binding_hash(),
-            initial_hkb_generation: issuer_host_hkb.generation,
             issuer_host,
         };
         let claims_json = serde_json::to_string(&claims).unwrap();
@@ -2310,7 +2304,7 @@ async fn ensure_sib_host_support(fixture: &Fixture, service_id: &str) {
             anchor_id: format!("0x{}", "0".repeat(64)),
             anchor_type: chain_sdk::AnchorType::HostIdentityAnchor,
             submitter_id: 1,
-            issuer_did: issuer_host_hkb.host_did.clone(),
+            issuer_did: issuer_host_hkb.host_id.clone(),
             delegated_by_did: None,
             payload_hash: payload_hash(public_payload.to_string().as_bytes()),
             revoked: false,
@@ -2794,7 +2788,6 @@ async fn platform_authority_use_requires_active_participant_host_binding() {
             "service_id": "did:web:base.example.com",
             "host_id": target_hkb.host_id,
             "initial_host_key_binding_hash": target_hkb.binding_hash(),
-            "initial_hkb_generation": target_hkb.generation,
         }),
     )
     .await;
@@ -3141,32 +3134,23 @@ fn did_key_for_seed(seed: &[u8; 32]) -> String {
 
 fn test_host_key_binding(
     seed: &[u8; 32],
-    root: [u8; 32],
-    generation: u64,
-    previous: Option<(&HostKeyBinding, &[u8; 32])>,
+    _root: [u8; 32],
+    _generation: u64,
+    _previous: Option<(&HostKeyBinding, &[u8; 32])>,
     valid_from: u64,
     valid_until: Option<u64>,
 ) -> HostKeyBinding {
     let mut binding = HostKeyBinding {
         profile: HOST_KEY_BINDING_PROFILE.into(),
-        host_id: derive_host_id(&root),
-        host_did: host_did_from_seed(seed),
-        generation,
-        previous_binding_id: previous.map(|(binding, _)| binding.binding_hash()),
-        previous_host_did: previous.map(|(binding, _)| binding.host_did.clone()),
+        host_id: did_key_for_seed(seed),
         issued_at: valid_from.max(1),
         valid_from: Some(valid_from),
         valid_until,
-        key_nonce: hex::encode([seed[0]; 32]),
         host_root_scheme: HOST_ROOT_SCHEME,
         host_fingerprint_provider: "test.provider".into(),
         signature: Vec::new(),
-        rotation_signature: None,
     };
     binding.signature = sign_with_seed(seed, &binding.signing_input());
-    if let Some((_, previous_seed)) = previous {
-        binding.rotation_signature = Some(sign_with_seed(previous_seed, &binding.signing_input()));
-    }
     binding
 }
 
@@ -3182,9 +3166,7 @@ fn test_host_execution_proof(
         purpose: purpose.into(),
         payload_hash: payload_hash(payload),
         host_id: binding.host_id.clone(),
-        host_did: binding.host_did.clone(),
         host_key_binding_hash: binding.binding_hash(),
-        generation: binding.generation,
         issued_at: now_unix().max(1),
         nonce: hex::encode([nonce_seed; 32]),
         signature: Vec::new(),
@@ -3215,7 +3197,6 @@ fn test_host_binding(
         valid_until: Some(now + 3_600),
         binding_state: HostBindingState::Active,
         initial_host_key_binding_hash: target_hkb.binding_hash(),
-        initial_hkb_generation: target_hkb.generation,
         issuer_host: HostRef::from_binding(authority_hkb),
     };
     let claims_input = claims.signing_input().unwrap();
@@ -3254,7 +3235,6 @@ fn test_initial_host_identity_anchor(
     let claim = HostIdentityAnchorClaim {
         profile: HOST_IDENTITY_ANCHOR_PROFILE.into(),
         host_key_binding: target_hkb.clone(),
-        previous_anchor_id: None,
         initial_authority_host_bindings: vec![binding],
     };
     let input = claim.signing_input().unwrap();
@@ -3264,28 +3244,6 @@ fn test_initial_host_identity_anchor(
         HOST_IDENTITY_ANCHOR_PURPOSE,
         &input,
         0x13,
-    );
-    HostIdentityAnchor { claim, host_proof }
-}
-
-fn test_update_host_identity_anchor(
-    target_hkb: &HostKeyBinding,
-    target_seed: &[u8; 32],
-    previous_anchor_id: &str,
-) -> HostIdentityAnchor {
-    let claim = HostIdentityAnchorClaim {
-        profile: HOST_IDENTITY_ANCHOR_PROFILE.into(),
-        host_key_binding: target_hkb.clone(),
-        previous_anchor_id: Some(previous_anchor_id.into()),
-        initial_authority_host_bindings: Vec::new(),
-    };
-    let input = claim.signing_input().unwrap();
-    let host_proof = test_host_execution_proof(
-        target_hkb,
-        target_seed,
-        HOST_IDENTITY_ANCHOR_PURPOSE,
-        &input,
-        0x14,
     );
     HostIdentityAnchor { claim, host_proof }
 }
@@ -3354,7 +3312,7 @@ fn verify_host_status(
 }
 
 #[tokio::test]
-async fn host_identity_anchor_registration_currentness_and_rotation() {
+async fn host_identity_anchor_registration_currentness_and_replacement() {
     let fixture = fixture().await;
     let authority_issuer_seed = [0x71; 32];
     let authority_issuer_public = SigningKey::from_bytes(&authority_issuer_seed)
@@ -3437,7 +3395,7 @@ async fn host_identity_anchor_registration_currentness_and_rotation() {
         record["subject"],
         json!({"kind": "Host", "value": target_hkb.host_id})
     );
-    assert_eq!(record["issuer_did"], target_hkb.host_did);
+    assert_eq!(record["issuer_did"], target_hkb.host_id);
     let listed: Value = reqwest::get(format!(
         "{}/anchors?subject={}&anchor_type=HostIdentityAnchor",
         fixture.base, target_hkb.host_id
@@ -3455,64 +3413,33 @@ async fn host_identity_anchor_registration_currentness_and_rotation() {
     let status = verify_host_status(&attested, &target_hkb.host_id, nonce);
     assert_eq!(status.status, HostIdentityStatusKind::Active);
     assert_eq!(status.current_anchor_id, anchor_id);
-    assert_eq!(status.generation, 1);
     assert_eq!(status.host_key_binding_hash, target_hkb.binding_hash());
 
-    let next_seed = [0x33; 32];
-    let next_hkb = test_host_key_binding(
-        &next_seed,
-        [0x42; 32],
-        2,
-        Some((&target_hkb, &target_seed)),
-        now.saturating_sub(30),
-        Some(now + 7_200),
-    );
-    let bad_update = test_update_host_identity_anchor(&next_hkb, &next_seed, "0xdead");
+    // v8 has no HostDID generation chain: the same HostID must not accept a second anchor.
     let response = post(
         &fixture,
         &fixture.issuer,
         "register_host_identity_anchor",
         "/host-identity-anchors",
-        serde_json::to_value(&bad_update).unwrap(),
+        serde_json::to_value(&anchor).unwrap(),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
-
-    let update = test_update_host_identity_anchor(&next_hkb, &next_seed, &anchor_id);
-    let response = post(
-        &fixture,
-        &fixture.issuer,
-        "register_host_identity_anchor",
-        "/host-identity-anchors",
-        serde_json::to_value(&update).unwrap(),
-    )
-    .await;
-    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
-    let updated: Value = response.json().await.unwrap();
-    let updated_anchor_id = updated["anchor_id"].as_str().unwrap().to_string();
-
-    let nonce = "host-status-nonce-2";
-    let attested = fetch_host_identity_status(&fixture, &target_hkb.host_id, nonce).await;
-    let status = verify_host_status(&attested, &target_hkb.host_id, nonce);
-    assert_eq!(status.status, HostIdentityStatusKind::Active);
-    assert_eq!(status.current_anchor_id, updated_anchor_id);
-    assert_eq!(status.generation, 2);
-    assert_eq!(status.host_did, next_hkb.host_did);
 
     let response = post(
         &fixture,
         &fixture.issuer,
         "revoke_anchor",
-        &format!("/anchors/{updated_anchor_id}/revoke"),
+        &format!("/anchors/{anchor_id}/revoke"),
         json!({}),
     )
     .await;
     assert!(response.status().is_success());
-    let nonce = "host-status-nonce-3";
+    let nonce = "host-status-nonce-2";
     let attested = fetch_host_identity_status(&fixture, &target_hkb.host_id, nonce).await;
     let status = verify_host_status(&attested, &target_hkb.host_id, nonce);
     assert_eq!(status.status, HostIdentityStatusKind::Revoked);
-    assert_eq!(status.current_anchor_id, updated_anchor_id);
+    assert_eq!(status.current_anchor_id, anchor_id);
 }
 
 #[tokio::test]
@@ -3713,7 +3640,7 @@ async fn service_identity_binding_requires_service_host_and_current_host() {
         let mut body: HostIdentityAnchor =
             serde_json::from_value(record.public_payload.clone().expect("host anchor payload"))
                 .unwrap();
-        body.claim.host_key_binding.generation += 1;
+        body.claim.host_key_binding.valid_until = Some(now_unix().saturating_sub(1));
         record.public_payload = Some(serde_json::to_value(body).unwrap());
     }
     let credential = build_service_binding_credential(
@@ -3759,7 +3686,6 @@ async fn service_host_binding_issuance_status_and_initial_anchor_flow() {
         "service_id": DEFAULT_SERVICE_ID,
         "host_id": target_hkb.host_id,
         "initial_host_key_binding_hash": target_hkb.binding_hash(),
-        "initial_hkb_generation": target_hkb.generation,
     });
 
     let unauthorized = post(
@@ -4011,7 +3937,6 @@ async fn issue_service_host_binding_for(
             "service_id": DEFAULT_SERVICE_ID,
             "host_id": target_hkb.host_id,
             "initial_host_key_binding_hash": target_hkb.binding_hash(),
-            "initial_hkb_generation": target_hkb.generation,
         }),
     )
     .await;
@@ -4097,7 +4022,6 @@ async fn offer_participant_host_binding_claims(
             "participant_id": participant_id,
             "host_id": target_hkb.host_id,
             "initial_host_key_binding_hash": target_hkb.binding_hash(),
-            "initial_hkb_generation": target_hkb.generation,
         }),
     )
     .await;
@@ -4152,7 +4076,6 @@ async fn participant_host_binding_requires_root_for_offer_issue_and_revoke() {
         "participant_id": 1,
         "host_id": target_hkb.host_id,
         "initial_host_key_binding_hash": target_hkb.binding_hash(),
-        "initial_hkb_generation": target_hkb.generation,
     });
     let unauthorized_offer = post(
         &fixture,
@@ -4397,7 +4320,6 @@ async fn deactivating_participant_revokes_its_host_bindings() {
             "participant_id": 1,
             "host_id": target_hkb.host_id,
             "initial_host_key_binding_hash": target_hkb.binding_hash(),
-            "initial_hkb_generation": target_hkb.generation,
         }),
     )
     .await;

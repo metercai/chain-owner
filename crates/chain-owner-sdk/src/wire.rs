@@ -144,8 +144,6 @@ pub struct ServiceHostBindingOfferBody {
     pub host_id: String,
     /// Initial HostKeyBinding hash pinned by the authority binding.
     pub initial_host_key_binding_hash: String,
-    /// Initial HostKeyBinding generation pinned by the authority binding.
-    pub initial_hkb_generation: u64,
 }
 
 /// `POST /participant-host-bindings/offer` body.
@@ -157,8 +155,6 @@ pub struct ParticipantHostBindingOfferBody {
     pub host_id: String,
     /// Initial HostKeyBinding hash pinned by the authority binding.
     pub initial_host_key_binding_hash: String,
-    /// Initial HostKeyBinding generation pinned by the authority binding.
-    pub initial_hkb_generation: u64,
 }
 
 /// `POST /service-host-bindings|participant-host-bindings/offer` response.

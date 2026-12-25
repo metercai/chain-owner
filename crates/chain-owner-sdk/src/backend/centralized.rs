@@ -503,13 +503,11 @@ impl ServiceRegistryAdmin for CentralizedChainOwnerSdk {
         service_id: &str,
         host_id: &str,
         initial_host_key_binding_hash: &str,
-        initial_hkb_generation: u64,
     ) -> Result<HostBindingClaims, ChainOwnerError> {
         let body = ServiceHostBindingOfferBody {
             service_id: service_id.to_string(),
             host_id: host_id.to_string(),
             initial_host_key_binding_hash: initial_host_key_binding_hash.to_string(),
-            initial_hkb_generation,
         };
         let response = self
             .signed_post(
@@ -572,13 +570,11 @@ impl ServiceRegistryAdmin for CentralizedChainOwnerSdk {
         participant_id: u32,
         host_id: &str,
         initial_host_key_binding_hash: &str,
-        initial_hkb_generation: u64,
     ) -> Result<HostBindingClaims, ChainOwnerError> {
         let body = ParticipantHostBindingOfferBody {
             participant_id,
             host_id: host_id.to_string(),
             initial_host_key_binding_hash: initial_host_key_binding_hash.to_string(),
-            initial_hkb_generation,
         };
         let response = self
             .signed_post(

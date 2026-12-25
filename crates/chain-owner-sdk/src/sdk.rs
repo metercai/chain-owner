@@ -71,7 +71,6 @@ pub trait ServiceRegistryAdmin: Send + Sync {
         _service_id: &str,
         _host_id: &str,
         _initial_host_key_binding_hash: &str,
-        _initial_hkb_generation: u64,
     ) -> Result<HostBindingClaims, ChainOwnerError> {
         Err(ChainOwnerError::Unsupported(
             "offer_service_host_binding".into(),
@@ -118,7 +117,6 @@ pub trait ServiceRegistryAdmin: Send + Sync {
         _participant_id: u32,
         _host_id: &str,
         _initial_host_key_binding_hash: &str,
-        _initial_hkb_generation: u64,
     ) -> Result<HostBindingClaims, ChainOwnerError> {
         Err(ChainOwnerError::Unsupported(
             "offer_participant_host_binding".into(),
