@@ -356,7 +356,7 @@ dependencies = [
 [[package]]
 name = "chain-sdk"
 version = "0.6.0"
-source = "git+https://github.com/metercai/chain-sdk?branch=main#79628026064ebdc4dd146ae0bd9739437f24ad67"
+source = "git+https://github.com/metercai/chain-sdk?branch=main#22b24c2d1ded933e0960dc8af2514f3b86389e73"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -524,7 +524,7 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 [[package]]
 name = "did-sdk"
 version = "0.7.0"
-source = "git+https://github.com/metercai/did-sdk?branch=main#bc038cf9e066d8b08a7b06b0a17b0d02b0fe1034"
+source = "git+https://github.com/metercai/did-sdk?branch=main#82c338d5e506f88d126252542693a5fec5fdb40d"
 dependencies = [
  "argon2",
  "async-lock",
@@ -535,6 +535,7 @@ dependencies = [
  "did-sdk-host-platform",
  "dirs",
  "ed25519-dalek",
+ "futures",
  "getrandom 0.4.3",
  "hex",
  "hkdf",
@@ -549,13 +550,14 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "x25519-dalek",
  "zeroize",
 ]
 
 [[package]]
 name = "did-sdk-host-platform"
 version = "0.1.0"
-source = "git+https://github.com/metercai/did-sdk?branch=main#bc038cf9e066d8b08a7b06b0a17b0d02b0fe1034"
+source = "git+https://github.com/metercai/did-sdk?branch=main#82c338d5e506f88d126252542693a5fec5fdb40d"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -2729,6 +2731,17 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "x25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
+dependencies = [
+ "curve25519-dalek 5.0.0",
+ "rand_core 0.10.1",
+ "zeroize",
+]
 
 [[package]]
 name = "yoke"
