@@ -4490,8 +4490,6 @@ async fn participant_host_binding_rejects_noncanonical_subject_id() {
 
 #[tokio::test]
 async fn retired_anchor_types_reject_new_issuance() {
-    use chain_sdk::{AnchorRecord, AnchorType};
-
     let fixture = fixture().await;
     for anchor_type in [
         json!({"kind": "DidDocument"}),
