@@ -1,10 +1,10 @@
-# ChainOwnerSdk Interface Contract (v0.6.0)
+# ChainOwnerSdk Interface Contract (v0.7.0)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.6.0 |
+| Package | `chain-owner-sdk` v0.7.0 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
-| Dependencies | `chain-sdk` v0.6.0; `did-sdk` v0.7.0 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.7.0; `did-sdk` v0.7.0 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
 | Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) is authoritative for the cross-contract concepts of Principal, Key, Role, Credential, Anchor, VC and Proof. This contract remains authoritative for the chain-owner-sdk interface. |
 

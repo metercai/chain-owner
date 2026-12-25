@@ -1,10 +1,10 @@
-# Centralized Chain Service Contract (v0.6.0)
+# Centralized Chain Service Contract (v0.7.0)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.6.0; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.7.0; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.6.0; `chain-owner-sdk` v0.6.0; `did-sdk` v0.7.0 through `chain-sdk` re-exports |
+| Dependencies | `chain-sdk` v0.7.0; `chain-owner-sdk` v0.7.0; `did-sdk` v0.7.0 through `chain-sdk` re-exports |
 | Listener | One HTTP/WS endpoint, default `127.0.0.1:8080` |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 | Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) is authoritative for the cross-contract concepts of Principal, Key, Role, Credential, Anchor, VC and Proof. This contract remains authoritative for the centralized service interface. |
