@@ -83,6 +83,10 @@ pub enum ChainOwnerError {
     #[error("Service binding credential was already consumed")]
     BindingIdReplay,
 
+    /// A ServiceID role binding or its did:web document validation failed.
+    #[error("Invalid service role binding: {0}")]
+    InvalidServiceRoleBinding(String),
+
     /// The centralized service returned a structured error.
     #[error("Service error {status} {code}: {message}")]
     Service {

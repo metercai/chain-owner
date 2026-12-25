@@ -2,7 +2,7 @@
 
 use chain_sdk::did_sdk::host::{HostBindingClaims, HostExecutionProof};
 use chain_sdk::did_sdk::{AuthorityDelegation, ServiceIdentityBinding};
-use chain_sdk::{AnchorType, BusinessType, ChainRole, ServiceDidRole, ServiceKind};
+use chain_sdk::{AnchorType, BusinessType, ChainRole, ServiceKind};
 use serde::{Deserialize, Serialize};
 
 /// `POST /participants` body.
@@ -128,14 +128,10 @@ pub struct RegisterServiceBody {
     pub service_kind: ServiceKind,
 }
 
-/// `POST /services/{id}/dids` body.
+/// `POST /services/{id}/role-bindings` body.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RegisterServiceDidBody {
-    /// Service/issuer DID.
-    pub did: String,
-    /// Binding role.
-    pub role: ServiceDidRole,
-    /// Host-grounded `ServiceIdentityBinding` v1 credential.
+pub struct RegisterServiceRoleBindingBody {
+    /// Host-grounded `ServiceIdentityBinding` credential (v2 claim shape).
     pub credential: ServiceIdentityBinding,
 }
 

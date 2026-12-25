@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use centralized_chain_service::{
     AppState, GenesisParticipant, HostAuthority, HostBindingRecord, ServiceConfig, router,
 };
+use chain_owner_sdk::ChainOwnerError;
+use chain_owner_sdk::did_web::ControllerDidResolver;
 use chain_owner_sdk::governance::{
     controller_did_rotation_signing_input, operator_rotation_signing_input,
 };
@@ -49,12 +51,12 @@ use chain_sdk::keyvault_core::crypto::{
 use chain_sdk::keyvault_core::{
     KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
 };
-use chain_sdk::{AttestedAnchor, BusinessType, ChainRole};
+use chain_sdk::{AttestedAnchor, BusinessType, ChainRole, DidDocument, VerificationMethod};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-const DEFAULT_SERVICE_ID: &str = "service:fixture";
-const SECOND_SERVICE_ID: &str = "service:second";
+const DEFAULT_SERVICE_ID: &str = "did:web:fixture.example.com";
+const SECOND_SERVICE_ID: &str = "did:web:second.example.com";
 
 struct Fixture {
     base: String,
@@ -64,7 +66,87 @@ struct Fixture {
     issuer: KeyId,
     verifier: KeyId,
     config: ServiceConfig,
+    resolver: Arc<TestServiceDidWeb>,
     server: tokio::task::JoinHandle<()>,
+}
+
+const TEST_SERVICE_ISSUER_METHOD_FRAGMENT: &str = "issuer-mail";
+const TEST_SERVICE_METHOD_FRAGMENT: &str = "service";
+
+fn test_service_document(service_id: &str) -> DidDocument {
+    let mut document = DidDocument {
+        id: service_id.to_string(),
+        verification_methods: Vec::new(),
+        authentication: Vec::new(),
+        assertion_method: Vec::new(),
+    };
+    for (fragment, assertion) in [
+        ("service", false),
+        ("issuer", true),
+        ("issuer-mail", true),
+        ("issuer-mail-2", true),
+        ("issuer-platform", true),
+    ] {
+        let id = format!("{service_id}#{fragment}");
+        document.verification_methods.push(VerificationMethod {
+            id: id.clone(),
+            controller: service_id.to_string(),
+            public_key_bytes: vec![7u8; 32],
+        });
+        if assertion {
+            document.assertion_method.push(id);
+        } else {
+            document.authentication.push(id);
+        }
+    }
+    document
+}
+
+fn test_service_document_with_key(service_id: &str, public_key: [u8; 32]) -> DidDocument {
+    let mut document = test_service_document(service_id);
+    for method in &mut document.verification_methods {
+        method.public_key_bytes = public_key.to_vec();
+    }
+    document
+}
+
+/// Test did:web resolver: serves registered documents, and a default service document for any
+/// did:web DID used by the fixture.
+#[derive(Default)]
+struct TestServiceDidWeb {
+    documents: std::sync::RwLock<std::collections::HashMap<String, DidDocument>>,
+}
+
+impl TestServiceDidWeb {
+    fn insert(&self, document: DidDocument) {
+        self.documents
+            .write()
+            .unwrap()
+            .insert(document.id.clone(), document);
+    }
+}
+
+#[async_trait]
+impl ControllerDidResolver for TestServiceDidWeb {
+    async fn resolve_document(&self, did: &str) -> Result<DidDocument, ChainOwnerError> {
+        if let Some(document) = self.documents.read().unwrap().get(did) {
+            return Ok(document.clone());
+        }
+        if did.starts_with("did:web:") {
+            return Ok(test_service_document(did));
+        }
+        Err(ChainOwnerError::DidWebResolution(format!(
+            "test resolver has no document for {did}"
+        )))
+    }
+}
+
+fn service_method_uri(service_id: &str) -> String {
+    format!("{service_id}#{TEST_SERVICE_ISSUER_METHOD_FRAGMENT}")
+}
+
+fn service_auth_method_uri(service_id: &str) -> String {
+    format!("{service_id}#{TEST_SERVICE_METHOD_FRAGMENT}")
 }
 
 async fn fixture_with_storage(seed: Option<String>, storage_url: &str) -> Fixture {
@@ -136,23 +218,35 @@ async fn fixture_with_storage_and_host(
     } else {
         None
     };
-    spawn_fixture(config, vault, owner, issuer, verifier, host_authority).await
+    let resolver = Arc::new(TestServiceDidWeb::default());
+    spawn_fixture(
+        config,
+        vault,
+        owner,
+        issuer,
+        verifier,
+        resolver,
+        host_authority,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn spawn_fixture(
     config: ServiceConfig,
     vault: Arc<MemoryKeystore>,
     owner: KeyId,
     issuer: KeyId,
     verifier: KeyId,
+    resolver: Arc<TestServiceDidWeb>,
     host_authority: Option<Arc<HostAuthority>>,
 ) -> Fixture {
-    let state = match host_authority {
-        Some(host_authority) => {
-            AppState::new_with_host_authority(config.clone(), Some(host_authority)).unwrap()
-        }
-        None => AppState::new(config.clone()).unwrap(),
-    };
+    let state = AppState::new_with_controller_resolver_and_host_authority(
+        config.clone(),
+        resolver.clone(),
+        host_authority,
+    )
+    .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let router_state = state.clone();
@@ -168,6 +262,7 @@ async fn spawn_fixture(
         issuer,
         verifier,
         config,
+        resolver,
         server,
     };
     ensure_fixture_service(&fixture).await;
@@ -183,12 +278,13 @@ async fn restart_fixture(fixture: Fixture) -> Fixture {
         issuer,
         verifier,
         config,
+        resolver,
         server,
     } = fixture;
     server.abort();
     let _ = server.await;
     drop(state);
-    spawn_fixture(config, vault, owner, issuer, verifier, None).await
+    spawn_fixture(config, vault, owner, issuer, verifier, resolver, None).await
 }
 
 async fn shutdown_fixture(fixture: Fixture) -> ServiceConfig {
@@ -799,25 +895,24 @@ async fn issuer_rotation_within_one_service_keeps_address_ownership() {
     .await;
     assert!(response.status().is_success());
 
+    // Key rotation uses a new verification method id and an overlapping active binding for
+    // the same role/scope; the old method stays active during the overlap.
+    let rotated_method = format!("{DEFAULT_SERVICE_ID}#issuer-mail-2");
     let credential = root_service_credential(
         &fixture,
         DEFAULT_SERVICE_ID,
-        "did:web:identity.example.com:chain-owner",
-        "issuer_did",
+        &rotated_method,
         "issuer",
+        Some("mail"),
         3,
     )
     .await;
     let response = post(
         &fixture,
         &fixture.owner,
-        "register_service_did",
-        &format!("/services/{DEFAULT_SERVICE_ID}/dids"),
-        json!({
-            "did": "did:web:identity.example.com:chain-owner",
-            "role": "issuer",
-            "credential": credential
-        }),
+        "register_service_role_binding",
+        &format!("/services/{DEFAULT_SERVICE_ID}/role-bindings"),
+        json!({"credential": credential}),
     )
     .await;
     assert!(
@@ -1356,29 +1451,29 @@ async fn ensure_issuer_service(fixture: &Fixture, service_id: &str, epoch: u64) 
     let status = response.status();
     assert!(status.is_success(), "register_service failed: {status}");
 
+    let verification_method = service_method_uri(service_id);
     let credential = root_service_credential(
         fixture,
         service_id,
-        "did:web:issuer.example.com",
-        "issuer_did",
+        &verification_method,
         "issuer",
+        Some("mail"),
         epoch,
     )
     .await;
     let response = post(
         fixture,
         &fixture.owner,
-        "register_service_did",
-        &format!("/services/{service_id}/dids"),
-        json!({
-            "did": "did:web:issuer.example.com",
-            "role": "issuer",
-            "credential": credential
-        }),
+        "register_service_role_binding",
+        &format!("/services/{service_id}/role-bindings"),
+        json!({"credential": credential}),
     )
     .await;
     let status = response.status();
-    assert!(status.is_success(), "register_service_did failed: {status}");
+    assert!(
+        status.is_success(),
+        "register_service_role_binding failed: {status}"
+    );
 }
 
 async fn health(base: &str) -> Value {
@@ -2245,17 +2340,17 @@ async fn ensure_sib_host_support(fixture: &Fixture, service_id: &str) {
 async fn service_credential(
     fixture: &Fixture,
     service_id: &str,
-    did: &str,
-    subject_kind: &str,
+    verification_method: &str,
     role: &str,
+    scope: Option<&str>,
     epoch: u64,
 ) -> Value {
     service_credential_with(
         fixture,
         service_id,
-        did,
-        subject_kind,
-        vec![role.to_string()],
+        verification_method,
+        role,
+        scope,
         &format!("binding-{epoch}"),
         epoch,
     )
@@ -2266,9 +2361,9 @@ async fn service_credential(
 async fn service_credential_with(
     fixture: &Fixture,
     service_id: &str,
-    did: &str,
-    subject_kind: &str,
-    roles: Vec<String>,
+    verification_method: &str,
+    role: &str,
+    scope: Option<&str>,
     binding_id: &str,
     epoch: u64,
 ) -> Value {
@@ -2283,9 +2378,9 @@ async fn service_credential_with(
         &fixture.issuer,
         &authority,
         service_id,
-        did,
-        subject_kind,
-        roles,
+        verification_method,
+        role,
+        scope,
         binding_id,
         epoch,
     )
@@ -2295,9 +2390,9 @@ async fn service_credential_with(
 async fn root_service_credential(
     fixture: &Fixture,
     service_id: &str,
-    did: &str,
-    subject_kind: &str,
+    verification_method: &str,
     role: &str,
+    scope: Option<&str>,
     epoch: u64,
 ) -> Value {
     let authority = fixture
@@ -2311,9 +2406,9 @@ async fn root_service_credential(
         &fixture.owner,
         &authority,
         service_id,
-        did,
-        subject_kind,
-        vec![role.to_string()],
+        verification_method,
+        role,
+        scope,
         &format!("fixture-{role}-{epoch}"),
         epoch,
     )
@@ -2326,9 +2421,9 @@ async fn service_binding_credential(
     authority_key: &KeyId,
     authority: &str,
     service_id: &str,
-    did: &str,
-    binding_target: &str,
-    roles: Vec<String>,
+    verification_method: &str,
+    role: &str,
+    scope: Option<&str>,
     binding_id: &str,
     epoch: u64,
 ) -> Value {
@@ -2338,9 +2433,9 @@ async fn service_binding_credential(
         authority_key,
         authority,
         service_id,
-        did,
-        binding_target,
-        roles,
+        verification_method,
+        role,
+        scope,
         binding_id,
         epoch,
     )
@@ -2352,24 +2447,20 @@ fn build_service_binding_credential(
     authority_key: &KeyId,
     authority: &str,
     service_id: &str,
-    did: &str,
-    binding_target: &str,
-    mut roles: Vec<String>,
+    verification_method: &str,
+    role: &str,
+    scope: Option<&str>,
     binding_id: &str,
     epoch: u64,
 ) -> Value {
-    roles.sort();
-    roles.dedup();
     let issuer_host_seed = [0x6c; 32];
     let issuer_host_hkb = test_host_key_binding(&issuer_host_seed, [0x6d; 32], 1, None, 1, None);
     let claims = ServiceIdentityBindingClaims {
         binding_id: binding_id.to_string(),
         service_id: service_id.to_string(),
-        subject_did: did.to_string(),
-        binding_target: binding_target.to_string(),
-        roles,
-        scope_kind: "system".into(),
-        scope_id: service_id.to_string(),
+        verification_method: verification_method.to_string(),
+        role: role.to_string(),
+        scope: scope.map(str::to_string),
         authority_kind: "chain_account".into(),
         authority: authority.to_string(),
         issued_at: 1,
@@ -2541,35 +2632,36 @@ async fn ensure_fixture_service(fixture: &Fixture) {
     } else {
         assert!(existing.status().is_success());
         let record: Value = existing.json().await.unwrap();
-        record["issuer_did"].is_null()
+        !record["role_bindings"].as_array().is_some_and(|bindings| {
+            bindings
+                .iter()
+                .any(|binding| binding["state"] == "active" && binding["role"] == "issuer")
+        })
     };
     if !needs_binding {
         return;
     }
+    let verification_method = service_method_uri(DEFAULT_SERVICE_ID);
     let credential = root_service_credential(
         fixture,
         DEFAULT_SERVICE_ID,
-        "did:web:issuer.example.com",
-        "issuer_did",
+        &verification_method,
         "issuer",
+        Some("mail"),
         1,
     )
     .await;
     let response = post(
         fixture,
         &fixture.owner,
-        "register_service_did",
-        &format!("/services/{DEFAULT_SERVICE_ID}/dids"),
-        json!({
-            "did": "did:web:issuer.example.com",
-            "role": "issuer",
-            "credential": credential
-        }),
+        "register_service_role_binding",
+        &format!("/services/{DEFAULT_SERVICE_ID}/role-bindings"),
+        json!({"credential": credential}),
     )
     .await;
     assert!(
         response.status().is_success(),
-        "fixture issuer binding failed: {}",
+        "fixture issuer role binding failed: {}",
         response.status()
     );
 }
@@ -2584,7 +2676,7 @@ async fn platform_authority_requires_root_signed_delegation() {
         &fixture,
         issuer_ss58,
         ServiceKind::BaseGateway,
-        "service:base",
+        "did:web:base.example.com",
     )
     .await;
     let mut invalid = credential.clone();
@@ -2642,7 +2734,7 @@ async fn platform_authority_requires_root_signed_delegation() {
     );
     assert_eq!(
         record["authority_delegation"]["claims"]["scope_id"],
-        "service:base"
+        "did:web:base.example.com"
     );
 }
 
@@ -2656,7 +2748,7 @@ async fn platform_authority_use_requires_active_participant_host_binding() {
         &fixture,
         issuer_ss58,
         ServiceKind::BaseGateway,
-        "service:base",
+        "did:web:base.example.com",
     )
     .await;
     let response = post(
@@ -2673,7 +2765,7 @@ async fn platform_authority_use_requires_active_participant_host_binding() {
         &fixture.issuer,
         "register_service",
         "/services",
-        json!({"service_id": "service:base", "service_kind": "base_gateway"}),
+        json!({"service_id": "did:web:base.example.com", "service_kind": "base_gateway"}),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
@@ -2705,7 +2797,7 @@ async fn platform_authority_use_requires_active_participant_host_binding() {
         "offer_service_host_binding",
         "/service-host-bindings/offer",
         json!({
-            "service_id": "service:base",
+            "service_id": "did:web:base.example.com",
             "host_id": target_hkb.host_id,
             "initial_host_key_binding_hash": target_hkb.binding_hash(),
             "initial_hkb_generation": target_hkb.generation,
@@ -2725,7 +2817,7 @@ async fn service_registry_and_service_id_anchor_flow() {
         &fixture,
         issuer_ss58,
         ServiceKind::BaseGateway,
-        "service:base",
+        "did:web:base.example.com",
     )
     .await;
 
@@ -2744,17 +2836,21 @@ async fn service_registry_and_service_id_anchor_flow() {
         &fixture.issuer,
         "register_service",
         "/services",
-        json!({"service_id": "service:base", "service_kind": "base_gateway"}),
+        json!({"service_id": "did:web:base.example.com", "service_kind": "base_gateway"}),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
 
+    let base_service_id = "did:web:base.example.com";
+    let base_issuer_method = service_method_uri(base_service_id);
+
+    // Role/relationship mismatch: an issuer method is in assertionMethod, not authentication.
     let wrong_role = service_credential_with(
         &fixture,
-        "service:base",
-        "did:web:issuer.example.com",
-        "issuer_did",
-        vec!["service".into()],
+        base_service_id,
+        &base_issuer_method,
+        "service",
+        None,
         "binding-role-mismatch",
         2,
     )
@@ -2762,13 +2858,9 @@ async fn service_registry_and_service_id_anchor_flow() {
     let response = post(
         &fixture,
         &fixture.issuer,
-        "register_service_did",
-        "/services/service:base/dids",
-        json!({
-            "did": "did:web:issuer.example.com",
-            "role": "issuer",
-            "credential": wrong_role
-        }),
+        "register_service_role_binding",
+        &format!("/services/{base_service_id}/role-bindings"),
+        json!({"credential": wrong_role}),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
@@ -2777,38 +2869,39 @@ async fn service_registry_and_service_id_anchor_flow() {
 
     let credential = service_credential(
         &fixture,
-        "service:base",
-        "did:web:issuer.example.com",
-        "issuer_did",
+        base_service_id,
+        &base_issuer_method,
         "issuer",
+        Some("mail"),
         1,
     )
     .await;
     let response = post(
         &fixture,
         &fixture.issuer,
-        "register_service_did",
-        "/services/service:base/dids",
-        json!({
-            "did": "did:web:issuer.example.com",
-            "role": "issuer",
-            "credential": credential.clone()
-        }),
+        "register_service_role_binding",
+        &format!("/services/{base_service_id}/role-bindings"),
+        json!({"credential": credential.clone()}),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
 
-    let service: Value = reqwest::get(format!("{}/services/service:base", fixture.base))
+    let service: Value = reqwest::get(format!("{}/services/{base_service_id}", fixture.base))
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(service["issuer_did"]["did"], "did:web:issuer.example.com");
-    assert_eq!(service["issuer_did"]["state"], "active");
+    assert_eq!(
+        service["role_bindings"][0]["verification_method"],
+        base_issuer_method
+    );
+    assert_eq!(service["role_bindings"][0]["role"], "issuer");
+    assert_eq!(service["role_bindings"][0]["scope"], "mail");
+    assert_eq!(service["role_bindings"][0]["state"], "active");
 
     let response = reqwest::get(format!(
-        "{}/services/service:base/attested?nonce=service-nonce",
+        "{}/services/did:web:base.example.com/attested?nonce=service-nonce",
         fixture.base
     ))
     .await
@@ -2824,7 +2917,7 @@ async fn service_registry_and_service_id_anchor_flow() {
         "service-nonce",
     );
     let signed_service: Value = serde_json::from_str(service_json).unwrap();
-    assert_eq!(signed_service["service_id"], "service:base");
+    assert_eq!(signed_service["service_id"], "did:web:base.example.com");
     assert_eq!(signed_service["state"], "active");
 
     let response = post(
@@ -2847,7 +2940,7 @@ async fn service_registry_and_service_id_anchor_flow() {
             "payload_hash": "blake2b:aa",
             "valid_until": 0,
             "subject": {"kind": "Email", "value": "alice@issuer.example.com"},
-            "service_id": "service:base"
+            "service_id": "did:web:base.example.com"
         }),
     )
     .await;
@@ -2863,13 +2956,14 @@ async fn service_registry_and_service_id_anchor_flow() {
     .json()
     .await
     .unwrap();
-    assert_eq!(anchor["service_id"], "service:base");
+    assert_eq!(anchor["service_id"], "did:web:base.example.com");
 
+    let encoded_method = base_issuer_method.replace('#', "%23");
     let response = post(
         &fixture,
         &fixture.issuer,
-        "revoke_service_did",
-        "/services/service:base/dids/did:web:issuer.example.com/revoke",
+        "revoke_service_role_binding",
+        &format!("/services/{base_service_id}/role-bindings/{encoded_method}/revoke"),
         json!({}),
     )
     .await;
@@ -2878,26 +2972,172 @@ async fn service_registry_and_service_id_anchor_flow() {
     let response = post(
         &fixture,
         &fixture.issuer,
-        "register_service_did",
-        "/services/service:base/dids",
-        json!({
-            "did": "did:web:issuer.example.com",
-            "role": "issuer",
-            "credential": credential
-        }),
+        "register_service_role_binding",
+        &format!("/services/{base_service_id}/role-bindings"),
+        json!({"credential": credential}),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
     let error: Value = response.json().await.unwrap();
     assert_eq!(error["code"], "BINDING_ID_REPLAY");
 
-    let service: Value = reqwest::get(format!("{}/services/service:base", fixture.base))
+    let service: Value = reqwest::get(format!("{}/services/{base_service_id}", fixture.base))
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(service["issuer_did"]["state"], "revoked");
+    assert_eq!(service["role_bindings"][0]["state"], "revoked");
+}
+
+#[tokio::test]
+async fn service_role_bindings_validate_did_web_documents_and_authority() {
+    let fixture = fixture().await;
+    let service_id = "did:web:role-binding.example.com";
+
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_service",
+        "/services",
+        json!({"service_id": service_id, "service_kind": "base_gateway"}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+
+    // A service-role role binding lives in the did:web `authentication` relationship.
+    let credential = root_service_credential(
+        &fixture,
+        service_id,
+        &service_auth_method_uri(service_id),
+        "service",
+        None,
+        1,
+    )
+    .await;
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_service_role_binding",
+        &format!("/services/{service_id}/role-bindings"),
+        json!({"credential": credential}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let created: Value = response.json().await.unwrap();
+    assert_eq!(created["role"], "service");
+    assert_eq!(created["scope"], Value::Null);
+    assert_eq!(created["state"], "active");
+
+    // An issuer credential whose method is only in `authentication` is rejected.
+    let wrong_relationship = root_service_credential(
+        &fixture,
+        service_id,
+        &service_auth_method_uri(service_id),
+        "issuer",
+        Some("mail"),
+        2,
+    )
+    .await;
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_service_role_binding",
+        &format!("/services/{service_id}/role-bindings"),
+        json!({"credential": wrong_relationship}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "INVALID_SERVICE_BINDING");
+
+    // A method missing from the did:web document is rejected.
+    let missing_method = root_service_credential(
+        &fixture,
+        service_id,
+        &format!("{service_id}#missing-method"),
+        "issuer",
+        Some("mail"),
+        3,
+    )
+    .await;
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_service_role_binding",
+        &format!("/services/{service_id}/role-bindings"),
+        json!({"credential": missing_method}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+    // A verification method whose controller is not the ServiceID is rejected.
+    let mut wrong_controller = test_service_document(service_id);
+    for method in &mut wrong_controller.verification_methods {
+        if method.id == format!("{service_id}#issuer-mail") {
+            method.controller = "did:web:other.example.com".into();
+        }
+    }
+    fixture.resolver.insert(wrong_controller);
+    let controller_mismatch = root_service_credential(
+        &fixture,
+        service_id,
+        &format!("{service_id}#issuer-mail"),
+        "issuer",
+        Some("mail"),
+        4,
+    )
+    .await;
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_service_role_binding",
+        &format!("/services/{service_id}/role-bindings"),
+        json!({"credential": controller_mismatch}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+    // A credential signed by an unapproved authority is forbidden.
+    fixture.resolver.insert(test_service_document(service_id));
+    let verifier_operator = fixture
+        .verifier
+        .0
+        .strip_prefix("chain-account/")
+        .unwrap()
+        .to_string();
+    let unauthorized = service_binding_credential(
+        &fixture,
+        &fixture.verifier,
+        &verifier_operator,
+        service_id,
+        &format!("{service_id}#issuer-mail"),
+        "issuer",
+        Some("mail"),
+        "unapproved-authority-binding",
+        5,
+    )
+    .await;
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_service_role_binding",
+        &format!("/services/{service_id}/role-bindings"),
+        json!({"credential": unauthorized}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // Only the originally accepted service-role binding remains stored.
+    let service: Value = reqwest::get(format!("{}/services/{service_id}", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bindings = service["role_bindings"].as_array().unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0]["role"], "service");
 }
 
 fn did_key_for_seed(seed: &[u8; 32]) -> String {
@@ -3056,7 +3296,7 @@ fn test_update_host_identity_anchor(
     HostIdentityAnchor { claim, host_proof }
 }
 
-async fn register_host_authority_service(fixture: &Fixture, service_id: &str, issuer_did: &str) {
+async fn register_host_authority_service(fixture: &Fixture, service_id: &str) {
     let response = post(
         fixture,
         &fixture.owner,
@@ -3070,18 +3310,22 @@ async fn register_host_authority_service(fixture: &Fixture, service_id: &str, is
         "register service failed: {}",
         response.status()
     );
-    let credential =
-        root_service_credential(fixture, service_id, issuer_did, "issuer_did", "issuer", 2).await;
+    let verification_method = service_method_uri(service_id);
+    let credential = root_service_credential(
+        fixture,
+        service_id,
+        &verification_method,
+        "issuer",
+        Some("mail"),
+        2,
+    )
+    .await;
     let response = post(
         fixture,
         &fixture.owner,
-        "register_service_did",
-        &format!("/services/{service_id}/dids"),
-        json!({
-            "did": issuer_did,
-            "role": "issuer",
-            "credential": credential,
-        }),
+        "register_service_role_binding",
+        &format!("/services/{service_id}/role-bindings"),
+        json!({"credential": credential}),
     )
     .await;
     assert!(
@@ -3122,9 +3366,14 @@ fn verify_host_status(
 async fn host_identity_anchor_registration_currentness_and_rotation() {
     let fixture = fixture().await;
     let authority_issuer_seed = [0x71; 32];
-    let authority_issuer_did = did_key_for_seed(&authority_issuer_seed);
-    register_host_authority_service(&fixture, "service:host-authority", &authority_issuer_did)
-        .await;
+    let authority_issuer_public = SigningKey::from_bytes(&authority_issuer_seed)
+        .verifying_key()
+        .to_bytes();
+    fixture.resolver.insert(test_service_document_with_key(
+        "did:web:host-authority.example.com",
+        authority_issuer_public,
+    ));
+    register_host_authority_service(&fixture, "did:web:host-authority.example.com").await;
     register_anchor_type(&fixture, "HostIdentityAnchor").await;
 
     let now = now_unix();
@@ -3269,9 +3518,14 @@ async fn host_identity_anchor_registration_currentness_and_rotation() {
 async fn host_identity_anchor_rejects_invalid_authority_proof() {
     let fixture = fixture().await;
     let authority_issuer_seed = [0x72; 32];
-    let authority_issuer_did = did_key_for_seed(&authority_issuer_seed);
-    register_host_authority_service(&fixture, "service:host-authority", &authority_issuer_did)
-        .await;
+    let authority_issuer_public = SigningKey::from_bytes(&authority_issuer_seed)
+        .verifying_key()
+        .to_bytes();
+    fixture.resolver.insert(test_service_document_with_key(
+        "did:web:host-authority.example.com",
+        authority_issuer_public,
+    ));
+    register_host_authority_service(&fixture, "did:web:host-authority.example.com").await;
     register_anchor_type(&fixture, "HostIdentityAnchor").await;
 
     let now = now_unix();
@@ -3378,62 +3632,54 @@ async fn service_identity_binding_requires_service_host_and_current_host() {
         }
     };
 
-    create_service("service:sib-policy-a").await;
+    create_service("did:web:sib-policy-a.example.com").await;
     let credential = build_service_binding_credential(
         &fixture,
         &fixture.owner,
         &authority,
-        "service:sib-policy-a",
-        "did:web:issuer.example.com",
-        "issuer_did",
-        vec!["issuer".into()],
+        "did:web:sib-policy-a.example.com",
+        &service_method_uri("did:web:sib-policy-a.example.com"),
+        "issuer",
+        Some("mail"),
         "sib-policy-a-1",
         2,
     );
     let response = post(
         &fixture,
         &fixture.owner,
-        "register_service_did",
-        "/services/service:sib-policy-a/dids",
-        json!({
-            "did": "did:web:issuer.example.com",
-            "role": "issuer",
-            "credential": credential,
-        }),
+        "register_service_role_binding",
+        "/services/did:web:sib-policy-a.example.com/role-bindings",
+        json!({"credential": credential}),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
     let error: Value = response.json().await.unwrap();
     assert_eq!(error["code"], "SERVICE_HOST_BINDING_REQUIRED");
 
-    ensure_sib_host_support(&fixture, "service:sib-policy-a").await;
+    ensure_sib_host_support(&fixture, "did:web:sib-policy-a.example.com").await;
     let credential = build_service_binding_credential(
         &fixture,
         &fixture.owner,
         &authority,
-        "service:sib-policy-a",
-        "did:web:issuer.example.com",
-        "issuer_did",
-        vec!["issuer".into()],
+        "did:web:sib-policy-a.example.com",
+        &service_method_uri("did:web:sib-policy-a.example.com"),
+        "issuer",
+        Some("mail"),
         "sib-policy-a-2",
         2,
     );
     let response = post(
         &fixture,
         &fixture.owner,
-        "register_service_did",
-        "/services/service:sib-policy-a/dids",
-        json!({
-            "did": "did:web:issuer.example.com",
-            "role": "issuer",
-            "credential": credential,
-        }),
+        "register_service_role_binding",
+        "/services/did:web:sib-policy-a.example.com/role-bindings",
+        json!({"credential": credential}),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::CREATED);
 
-    create_service("service:sib-policy-b").await;
-    ensure_sib_host_support(&fixture, "service:sib-policy-b").await;
+    create_service("did:web:sib-policy-b.example.com").await;
+    ensure_sib_host_support(&fixture, "did:web:sib-policy-b.example.com").await;
     {
         let mut state = fixture.state.state.write().await;
         let anchor_id = state
@@ -3459,23 +3705,19 @@ async fn service_identity_binding_requires_service_host_and_current_host() {
         &fixture,
         &fixture.owner,
         &authority,
-        "service:sib-policy-b",
-        "did:web:issuer.example.com",
-        "issuer_did",
-        vec!["issuer".into()],
+        "did:web:sib-policy-b.example.com",
+        &service_method_uri("did:web:sib-policy-b.example.com"),
+        "issuer",
+        Some("mail"),
         "sib-policy-b-1",
         2,
     );
     let response = post(
         &fixture,
         &fixture.owner,
-        "register_service_did",
-        "/services/service:sib-policy-b/dids",
-        json!({
-            "did": "did:web:issuer.example.com",
-            "role": "issuer",
-            "credential": credential,
-        }),
+        "register_service_role_binding",
+        "/services/did:web:sib-policy-b.example.com/role-bindings",
+        json!({"credential": credential}),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);

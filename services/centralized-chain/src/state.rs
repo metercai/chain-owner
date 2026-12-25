@@ -6,7 +6,7 @@ use chain_owner_sdk::governance::business_type_str;
 use chain_owner_sdk::types::ServiceAuthorityRecord;
 use chain_sdk::{
     AnchorRecord, AnchorType, BusinessType, ChainRole, DidRecord, ParticipantRecord,
-    ServiceDidBinding, ServiceIdentity,
+    ServiceIdentity, ServiceRoleBinding,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -79,9 +79,9 @@ pub struct State {
     /// service identities (M3 Self Identity supplement).
     #[serde(default)]
     pub service_identities: BTreeMap<String, ServiceIdentity>,
-    /// historical service DID bindings (M3 Self Identity supplement).
+    /// historical ServiceID role bindings.
     #[serde(default)]
-    pub service_binding_history: BTreeMap<String, Vec<ServiceDidBinding>>,
+    pub service_binding_history: BTreeMap<String, Vec<ServiceRoleBinding>>,
     /// chain-owner issued Service HostBinding authority records (S1 dev/test storage).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub host_bindings: BTreeMap<String, HostBindingRecord>,

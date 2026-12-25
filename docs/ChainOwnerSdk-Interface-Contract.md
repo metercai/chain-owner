@@ -122,16 +122,16 @@ pub trait ServiceRegistryAdmin: Send + Sync {
         service_kind: chain_sdk::ServiceKind,
     ) -> Result<ServiceRegistryRecord, ChainOwnerError>;
 
-    async fn register_service_did(
+    async fn register_service_role_binding(
+        &self,
+        credential: &chain_sdk::did_sdk::ServiceIdentityBinding,
+    ) -> Result<chain_sdk::ServiceRoleBinding, ChainOwnerError>;
+
+    async fn revoke_service_role_binding(
         &self,
         service_id: &str,
-        did: &str,
-        role: chain_sdk::ServiceDidRole,
-        credential: &chain_sdk::did_sdk::ServiceIdentityBinding,
+        verification_method: &str,
     ) -> Result<(), ChainOwnerError>;
-
-    async fn revoke_service_did(&self, service_id: &str, did: &str)
-        -> Result<(), ChainOwnerError>;
     async fn revoke_service(&self, service_id: &str) -> Result<(), ChainOwnerError>;
     async fn service_identity(
         &self,
@@ -388,14 +388,14 @@ pub struct ServiceRegistryRecord {
     pub service_id: String,
     pub service_kind: ServiceKind,
     pub state: chain_sdk::ServiceIdentityState,
-    pub issuer_did: Option<String>,
+    pub role_bindings: Vec<ServiceRoleBinding>,
 }
 ```
 
 `AnchorRecord`, `AnchorType`, `BusinessType`, `ChainRole` and `ParticipantRecord` are
 re-exported from `chain-sdk`. The `types` module additionally re-exports
-`ServiceDidBinding`, `ServiceDidRole`, `ServiceIdentity` and `ServiceKind`; these are
-the canonical service-identity types.
+`ServiceRoleBinding`, `ServiceRole`, `ServiceRoleBindingState`, `ServiceIdentity` and
+`ServiceKind`; these are the canonical service-identity types.
 
 Crate-root re-exports also include the exact dependency surface:
 
@@ -615,28 +615,33 @@ The `platform_record` mode has no embedded expiry; the record active state is th
 revocation mechanism and there is no public deactivate route. The Mock backend maintains
 an in-memory registry; approval verifies the credential proofs, root issuer and
 `platform_record` mode but does not enforce participant/HostBinding state. Its
-`register_service_did` verifies the supplied `ServiceIdentityBinding` v1 proof
-signatures and time validity, requires the requested role/binding target and matching
-service/scope fields, and consumes `binding_id` process-locally. The centralized service
+`register_service_role_binding` verifies the supplied `ServiceIdentityBinding` proof
+signatures and time validity, requires matching service/verification method/role/scope,
+checks that the credential authority is root or an approved platform authority, resolves
+the live did:web document through the shared resolver (id, method, controller,
+relationship), and consumes `binding_id` process-locally. The centralized service
 consumes `binding_id` durably and globally across all services and restarts.
 
-A `ServiceIdentityBinding` v1 is a did-sdk Provider credential whose claims carry
-`binding_id`, `service_id`, `subject_did`, `binding_target`, `roles`, `scope_kind`,
-`scope_id`, `authority_kind`, `authority`, validity, `epoch` and `issuer_host`; proofs
-cover the chain-account authority and issuer Host execution. The credential `roles` must
-contain the requested role (`issuer` or `service`); `binding_id` is single-use.
-`ServiceDidRole::Issuer` replaces the current issuer binding; `ServiceDidRole::Service`
-adds a service binding. A service identity is returned as the chain-sdk
-`ServiceIdentity`; `ServiceRegistryRecord` is the summary returned by registration.
-History and revocation are host-service concerns. The chain-owner verifier checks
-authority role and credential format; when `[host_bindings].enabled`, it also requires
-an active Service PrincipalHostBinding for the service and a current
-HostIdentityAnchor for the credential's `issuer_host` HostDID/HostKeyBinding pin.
-The production profile requires `[host].enabled` and `[host_bindings].enabled`.
+A `ServiceIdentityBinding` (profile `credential.service-identity-binding/v2`) is a
+did-sdk Provider credential whose claims carry `binding_id`, `service_id`,
+`verification_method`, `role`, `scope`, `authority_kind`, `authority`, validity, `epoch`
+and `issuer_host`; proofs cover the chain-account authority and issuer Host execution.
+`role` is `service` (scope absent) or `issuer` (scope non-empty); `binding_id` is
+single-use. Several active bindings may share a role/scope when they differ by
+`verification_method` (key-rotation overlap); re-registering an active verification
+method is rejected. `ServiceRoleBinding` records the binding; a service identity is
+returned as the chain-sdk `ServiceIdentity`; `ServiceRegistryRecord` is the summary
+returned by registration. History and revocation are host-service concerns. The
+chain-owner verifier checks authority role and credential format; when
+`[host_bindings].enabled`, it also requires an active Service PrincipalHostBinding for
+the service and a current HostIdentityAnchor for the credential's `issuer_host`
+HostDID/HostKeyBinding pin. The production profile requires `[host].enabled` and
+`[host_bindings].enabled`.
 
-Here `service_id` is the stable Service identifier; ServiceDID/IssuerDID values are key
-expressions bound to it, while service-registry records are authority state and
-`ServiceIdentityBinding` is a non-W3C Provider Credential.
+Here `service_id` is the stable `did:web` Service identifier; its role bindings are
+verification-method DID URLs, while service-registry records are authority state and
+`ServiceIdentityBinding` is a non-W3C Provider Credential. The did:web document is
+never stored by chain-owner.
 
 **Mock service registry is test-only.** It is process-local, is not persisted with
 the wrapped `chain-sdk` Mock state, and does not implement the centralized service's

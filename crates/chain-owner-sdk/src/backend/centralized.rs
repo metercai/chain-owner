@@ -11,7 +11,7 @@ use chain_sdk::did_sdk::{AuthorityDelegation, ServiceIdentityBinding};
 use chain_sdk::keyvault_core::KeyVault;
 use chain_sdk::{
     AnchorType, AssertionPurpose, BusinessType, ChainRole, ChainSdk, ChainSdkError,
-    Ed25519Signature, ServiceDidRole, ServiceIdentity, ServiceKind,
+    Ed25519Signature, ServiceIdentity, ServiceKind, ServiceRoleBinding,
 };
 use reqwest::{Client, StatusCode, Url};
 use serde::Serialize;
@@ -32,7 +32,8 @@ use crate::wire::{
     HostBindingIssueBody, HostBindingOfferResponse, NextParticipantIdResponse,
     ParticipantHostBindingOfferBody, ParticipantIdResponse, RegisterAnchorTypeBody,
     RegisterParticipantBody, RegisterServiceAuthorityBody, RegisterServiceBody,
-    RegisterServiceDidBody, ServiceErrorBody, ServiceHostBindingOfferBody, UpdateOperatorBody,
+    RegisterServiceRoleBindingBody, ServiceErrorBody, ServiceHostBindingOfferBody,
+    UpdateOperatorBody,
 };
 
 /// Centralized HTTP chain-owner SDK.
@@ -447,27 +448,34 @@ impl ServiceRegistryAdmin for CentralizedChainOwnerSdk {
         parse_json(response).await
     }
 
-    async fn register_service_did(
+    async fn register_service_role_binding(
         &self,
-        service_id: &str,
-        did: &str,
-        role: ServiceDidRole,
         credential: &ServiceIdentityBinding,
-    ) -> Result<(), ChainOwnerError> {
-        let body = RegisterServiceDidBody {
-            did: did.to_string(),
-            role,
+    ) -> Result<ServiceRoleBinding, ChainOwnerError> {
+        let service_id = credential.claims.service_id.clone();
+        let body = RegisterServiceRoleBindingBody {
             credential: credential.clone(),
         };
-        let path = self.path(&["services", service_id, "dids"])?;
-        self.signed_post("register_service_did", &path, &body)
+        let path = self.path(&["services", &service_id, "role-bindings"])?;
+        let response = self
+            .signed_post("register_service_role_binding", &path, &body)
             .await?;
-        Ok(())
+        parse_json(response).await
     }
 
-    async fn revoke_service_did(&self, service_id: &str, did: &str) -> Result<(), ChainOwnerError> {
-        let path = self.path(&["services", service_id, "dids", did, "revoke"])?;
-        self.signed_post("revoke_service_did", &path, &serde_json::json!({}))
+    async fn revoke_service_role_binding(
+        &self,
+        service_id: &str,
+        verification_method: &str,
+    ) -> Result<(), ChainOwnerError> {
+        let path = self.path(&[
+            "services",
+            service_id,
+            "role-bindings",
+            verification_method,
+            "revoke",
+        ])?;
+        self.signed_post("revoke_service_role_binding", &path, &serde_json::json!({}))
             .await?;
         Ok(())
     }

@@ -23,7 +23,8 @@ use chain_owner_sdk::types::{ServiceAuthorityRecord, ServiceRegistryRecord};
 use chain_owner_sdk::wire::{
     AnchorIdResponse, DelegatedAnchorBody, ForceUpdateControllerDidBody, NextParticipantIdResponse,
     ParticipantIdResponse, RegisterAnchorTypeBody, RegisterParticipantBody,
-    RegisterServiceAuthorityBody, RegisterServiceBody, RegisterServiceDidBody, UpdateOperatorBody,
+    RegisterServiceAuthorityBody, RegisterServiceBody, RegisterServiceRoleBindingBody,
+    UpdateOperatorBody,
 };
 use chain_owner_sdk::{BusinessType, ChainOwnerError, ChainRole, RegistrationFields};
 use chain_sdk::did_sdk::host::{
@@ -37,11 +38,12 @@ use chain_sdk::did_sdk::{
     ProviderAuthorityProof, SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE,
     SERVICE_IDENTITY_BINDING_PROFILE, ServiceIdentityBinding, ServiceIdentityBindingClaims,
 };
+use chain_sdk::keyvault_core::crypto::encode_did_key;
 use chain_sdk::keyvault_core::signing_input::host_identity_status_v1;
 use chain_sdk::{
     AnchorProfileClass, AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor,
-    DidRecord, EventData, ParticipantRecord, ServiceDidBinding, ServiceDidRole, ServiceIdentity,
-    ServiceIdentityState, ServiceKind, verify_did_key_signature,
+    DidRecord, EventData, ParticipantRecord, ServiceIdentity, ServiceIdentityState, ServiceKind,
+    ServiceRole, ServiceRoleBinding, ServiceRoleBindingState, verify_did_key_signature,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -163,11 +165,17 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/services", post(register_service))
         .route("/services/{service_id}", get(get_service))
         .route("/services/{service_id}/attested", get(get_service_attested))
-        .route("/services/{service_id}/dids", post(register_service_did))
-        .route("/platform/service-dids", post(issue_platform_service_did))
         .route(
-            "/services/{service_id}/dids/{did}/revoke",
-            post(revoke_service_did),
+            "/services/{service_id}/role-bindings",
+            post(register_service_role_binding),
+        )
+        .route(
+            "/platform/service-role-bindings",
+            post(issue_platform_service_role_binding),
+        )
+        .route(
+            "/services/{service_id}/role-bindings/{verification_method}/revoke",
+            post(revoke_service_role_binding),
         )
         .route("/services/{service_id}/revoke", post(revoke_service))
         .route("/services/{service_id}/history", get(get_service_history))
@@ -1727,15 +1735,13 @@ async fn create_anchor(
                         "service {service_id} is not active"
                     )));
                 }
-                let issuer = identity.issuer_did.as_ref().ok_or_else(|| {
-                    ApiError::forbidden(format!("service {service_id} has no issuer DID"))
-                })?;
-                if issuer.state != chain_sdk::ServiceDidState::Active
-                    || issuer.did != live_actor.controller_did
+                if !identity
+                    .active_role_bindings(now_unix())
+                    .iter()
+                    .any(|binding| binding.role == ServiceRole::Issuer && binding.scope.is_some())
                 {
                     return Err(ApiError::forbidden(format!(
-                        "issuer DID {} is not the active issuer for service {service_id}",
-                        live_actor.controller_did
+                        "service {service_id} has no active issuer role binding"
                     )));
                 }
             }
@@ -1852,8 +1858,7 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
                     ServiceIdentity {
                         service_id: service_id.clone(),
                         service_kind: ServiceKind::ChainOwner,
-                        service_dids: Vec::new(),
-                        issuer_did: None,
+                        role_bindings: Vec::new(),
                         state: ServiceIdentityState::Active,
                     },
                 );
@@ -2005,6 +2010,59 @@ fn map_host_identity_anchor_error(error: HostIdentityAnchorError) -> ApiError {
     }
 }
 
+/// Derive did:key HostBinding authorities from active ServiceID issuer role bindings.
+///
+/// The did:web document is resolved through the same hardened resolver used for registration.
+/// Missing documents/methods contribute no authority (fail closed).
+async fn service_issuer_authorities(
+    state: &AppState,
+    snapshot: &ServiceState,
+    now: u64,
+) -> Vec<(ServiceKind, String)> {
+    let mut authorities = Vec::new();
+    for identity in snapshot.service_identities.values() {
+        if identity.state != ServiceIdentityState::Active {
+            continue;
+        }
+        let active: Vec<_> = identity
+            .role_bindings
+            .iter()
+            .filter(|binding| binding.role == ServiceRole::Issuer && binding.is_active_at(now))
+            .collect();
+        if active.is_empty() {
+            continue;
+        }
+        let Ok(document) = state
+            .controller_resolver
+            .resolve_document(&identity.service_id)
+            .await
+        else {
+            continue;
+        };
+        if document.id != identity.service_id {
+            continue;
+        }
+        for binding in active {
+            let Some(method) = document.verification_methods.iter().find(|method| {
+                method.id == binding.verification_method
+                    && method.controller == identity.service_id
+                    && document
+                        .assertion_method
+                        .contains(&binding.verification_method)
+            }) else {
+                continue;
+            };
+            if method.public_key_bytes.len() != 32 {
+                continue;
+            }
+            let mut public = [0u8; 32];
+            public.copy_from_slice(&method.public_key_bytes);
+            authorities.push((identity.service_kind, encode_did_key(&public)));
+        }
+    }
+    authorities
+}
+
 async fn register_host_identity_anchor(
     State(state): ApiState,
     headers: HeaderMap,
@@ -2035,15 +2093,16 @@ async fn register_host_identity_anchor(
     let anchor: HostIdentityAnchor = parse_body(&body)?;
     let now = now_unix();
     let host_id = anchor.claim.host_key_binding.host_id.clone();
-    let (current, authority) = {
-        let snapshot = state.state.read().await;
-        let current = current_host_anchor(&snapshot, &host_id).map_err(ApiError::internal)?;
-        let mut authority = HostAuthorityIssuers::from_state(&snapshot, now);
-        if let Some(issuer) = service_host_binding_authority.as_deref() {
-            authority.allow_service_authority(issuer);
-        }
-        (current, authority)
-    };
+    let snapshot = state.snapshot().await;
+    let current = current_host_anchor(&snapshot, &host_id).map_err(ApiError::internal)?;
+    let mut authority = HostAuthorityIssuers::from_state(&snapshot, now);
+    if let Some(issuer) = service_host_binding_authority.as_deref() {
+        authority.allow_service_authority(issuer);
+    }
+    let issuer_authorities = service_issuer_authorities(&state, &snapshot, now).await;
+    for (service_kind, issuer_did) in &issuer_authorities {
+        authority.allow_issuer_did_key(*service_kind, issuer_did.clone());
+    }
     let authority = ChainOwnerHostBindingAuthority::new(authority);
     let expected_previous_anchor_id = if let Some(current) = current.as_ref() {
         anchor
@@ -2154,6 +2213,9 @@ async fn register_host_identity_anchor(
                 let mut live_authority = HostAuthorityIssuers::from_state(live_state, live_now);
                 if let Some(issuer) = service_host_binding_authority.as_deref() {
                     live_authority.allow_service_authority(issuer);
+                }
+                for (service_kind, issuer_did) in &issuer_authorities {
+                    live_authority.allow_issuer_did_key(*service_kind, issuer_did.clone());
                 }
                 for binding in &anchor_for_commit.claim.initial_authority_host_bindings {
                     if !live_authority.allows_binding(binding) {
@@ -3785,11 +3847,7 @@ fn registry_record(identity: &ServiceIdentity) -> ServiceRegistryRecord {
         service_id: identity.service_id.clone(),
         service_kind: identity.service_kind,
         state: identity.state,
-        issuer_did: identity
-            .issuer_did
-            .as_ref()
-            .filter(|binding| binding.state == chain_sdk::ServiceDidState::Active)
-            .map(|binding| binding.did.clone()),
+        role_bindings: identity.role_bindings.clone(),
     }
 }
 
@@ -3945,9 +4003,8 @@ async fn register_service(
     )
     .await?;
     let request: RegisterServiceBody = parse_body(&body)?;
-    if request.service_id.trim().is_empty() {
-        return Err(ApiError::invalid("service_id must not be empty"));
-    }
+    chain_sdk::validate_service_id(&request.service_id)
+        .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_ID", error.to_string()))?;
     let root = is_root_actor(&state, &actor);
     let snapshot = state.snapshot().await;
     if !root
@@ -3975,8 +4032,7 @@ async fn register_service(
             let identity = ServiceIdentity {
                 service_id: service_id.clone(),
                 service_kind,
-                service_dids: Vec::new(),
-                issuer_did: None,
+                role_bindings: Vec::new(),
                 state: ServiceIdentityState::Active,
             };
             state
@@ -3995,7 +4051,7 @@ async fn register_service(
     Ok((StatusCode::CREATED, Json(record)))
 }
 
-async fn register_service_did(
+async fn register_service_role_binding(
     State(state): ApiState,
     Path(service_id): Path<String>,
     headers: HeaderMap,
@@ -4007,22 +4063,23 @@ async fn register_service_did(
         &headers,
         "POST",
         request_target(&uri),
-        "register_service_did",
+        "register_service_role_binding",
         &body,
     )
     .await?;
-    let request: RegisterServiceDidBody = parse_body(&body)?;
-    register_service_did_with_actor(&state, &actor, &service_id, request).await
+    let request: RegisterServiceRoleBindingBody = parse_body(&body)?;
+    let binding =
+        register_service_role_binding_with_actor(&state, &actor, &service_id, request).await?;
+    Ok((StatusCode::CREATED, Json(binding)))
 }
 
-async fn register_service_did_with_actor(
+async fn register_service_role_binding_with_actor(
     state: &Arc<AppState>,
     actor: &Actor,
     service_id: &str,
-    request: RegisterServiceDidBody,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let service_id = service_id.to_string();
-    let credential = request.credential.clone();
+    request: RegisterServiceRoleBindingBody,
+) -> Result<ServiceRoleBinding, ApiError> {
+    let credential = request.credential;
     credential
         .verify_proofs()
         .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
@@ -4033,10 +4090,42 @@ async fn register_service_did_with_actor(
             "credential is expired or not yet valid",
         ));
     }
+    let claims = &credential.claims;
+    if claims.binding_id.trim().is_empty() {
+        return Err(ApiError::unprocessable(
+            "INVALID_SERVICE_BINDING",
+            "credential binding_id must not be empty",
+        ));
+    }
+    if claims.authority_kind != "chain_account" {
+        return Err(ApiError::unprocessable(
+            "INVALID_SERVICE_BINDING",
+            "credential authority_kind must be chain_account",
+        ));
+    }
+    if claims.service_id != service_id {
+        return Err(ApiError::unprocessable(
+            "INVALID_SERVICE_BINDING",
+            "credential service_id does not match the request service_id",
+        ));
+    }
+    chain_sdk::validate_service_id(&claims.service_id)
+        .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
+    let role = ServiceRole::parse(&claims.role).ok_or_else(|| {
+        ApiError::unprocessable(
+            "INVALID_SERVICE_BINDING",
+            format!("unsupported service role: {}", claims.role),
+        )
+    })?;
+    chain_sdk::validate_verification_method(&claims.service_id, &claims.verification_method)
+        .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
+    chain_sdk::validate_service_role_scope(role, claims.scope.as_deref())
+        .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
+
     let snapshot = state.snapshot().await;
     let identity = snapshot
         .service_identities
-        .get(&service_id)
+        .get(service_id)
         .cloned()
         .ok_or_else(|| {
             ApiError::not_found(
@@ -4051,7 +4140,6 @@ async fn register_service_did_with_actor(
         ));
     }
     let root = is_root_actor(state, actor);
-    let claims = &credential.claims;
     let credential_authority_allowed = if root {
         claims.authority == actor.operator()
             || snapshot
@@ -4062,13 +4150,13 @@ async fn register_service_did_with_actor(
                         &snapshot,
                         authority,
                         identity.service_kind,
-                        &service_id,
+                        service_id,
                         now,
                     )
                 })
     } else {
         claims.authority == actor.operator()
-            && platform_authority_allowed(&snapshot, actor, identity.service_kind, &service_id)
+            && platform_authority_allowed(&snapshot, actor, identity.service_kind, service_id)
     };
     if !credential_authority_allowed {
         return Err(ApiError::forbidden(
@@ -4076,7 +4164,7 @@ async fn register_service_did_with_actor(
         ));
     }
     if state.config.host_bindings.enabled {
-        if !active_service_host_binding_exists(&snapshot, &service_id, now) {
+        if !active_service_host_binding_exists(&snapshot, service_id, now) {
             return Err(ApiError::conflict(
                 "SERVICE_HOST_BINDING_REQUIRED",
                 "service has no active Service PrincipalHostBinding",
@@ -4102,73 +4190,54 @@ async fn register_service_did_with_actor(
             ));
         }
     }
-    let expected_binding_target = match request.role {
-        ServiceDidRole::Service => "service_did",
-        ServiceDidRole::Issuer => "issuer_did",
-    };
-    let required_role = match request.role {
-        ServiceDidRole::Service => "service",
-        ServiceDidRole::Issuer => "issuer",
-    };
-    if claims.binding_id.trim().is_empty() {
-        return Err(ApiError::unprocessable(
-            "INVALID_SERVICE_BINDING",
-            "credential binding_id must not be empty",
-        ));
-    }
-    if claims.authority_kind != "chain_account" {
-        return Err(ApiError::unprocessable(
-            "INVALID_SERVICE_BINDING",
-            "credential authority_kind must be chain_account",
-        ));
-    }
-    if !claims.roles.iter().any(|role| role == required_role) {
-        return Err(ApiError::unprocessable(
-            "INVALID_SERVICE_BINDING",
-            format!("credential roles must include {required_role}"),
-        ));
-    }
-    if claims.service_id != service_id
-        || claims.subject_did != request.did
-        || claims.binding_target != expected_binding_target
-        || claims.scope_kind != service_scope_kind(identity.service_kind)
-        || claims.scope_id != service_id
-    {
-        return Err(ApiError::unprocessable(
-            "INVALID_SERVICE_BINDING",
-            "credential does not match service/did/role/scope",
-        ));
-    }
-    let did = request.did.clone();
-    let event_service_id = service_id.clone();
-    let event_did = did.clone();
-    let role = request.role;
-    let authority = claims.authority.clone();
-    let epoch = claims.epoch;
-    let valid_from = claims.valid_from;
-    let valid_until = claims.valid_until;
-    let binding = ServiceDidBinding {
-        service_id: service_id.clone(),
-        did: did.clone(),
+
+    // The live did:web document must publish this method with controller == service_id and in
+    // the relationship required by the role. On any resolution/validation failure no binding is
+    // stored.
+    let document = state
+        .controller_resolver
+        .resolve_document(service_id)
+        .await
+        .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
+    chain_owner_sdk::did_web::validate_service_role_document(
+        &document,
+        service_id,
+        &claims.verification_method,
         role,
-        state: chain_sdk::ServiceDidState::Active,
-        authority,
-        epoch,
-        valid_from,
-        valid_until,
+    )
+    .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
+
+    let binding = ServiceRoleBinding {
+        verification_method: claims.verification_method.clone(),
+        role,
+        scope: claims.scope.clone(),
+        state: ServiceRoleBindingState::Active,
+        authority: claims.authority.clone(),
+        epoch: claims.epoch,
+        valid_from: claims.valid_from,
+        valid_until: claims.valid_until,
     };
     let binding_id = claims.binding_id.clone();
-    commit_with_binding_id(
+    let event_service_id = service_id.to_string();
+    let event_verification_method = binding.verification_method.clone();
+    let event_role = binding.role;
+    let binding_for_commit = binding.clone();
+    let committed = commit_with_binding_id(
         state,
         actor,
-        "register_service_did",
-        json!({"service_id": service_id, "did": did, "role": role, "binding_id": binding_id}),
+        "register_service_role_binding",
+        json!({
+            "service_id": service_id,
+            "verification_method": binding.verification_method,
+            "role": binding.role,
+            "scope": binding.scope,
+            "binding_id": binding_id,
+        }),
         &binding_id,
         move |state| {
             let identity = state
                 .service_identities
-                .get(&service_id)
-                .cloned()
+                .get_mut(service_id)
                 .ok_or_else(|| ApiError::not_found("SERVICE_NOT_FOUND", "service missing"))?;
             if identity.state != ServiceIdentityState::Active {
                 return Err(ApiError::conflict(
@@ -4176,78 +4245,56 @@ async fn register_service_did_with_actor(
                     "service is not active",
                 ));
             }
-            if identity
-                .service_dids
-                .iter()
-                .chain(identity.issuer_did.iter())
-                .any(|existing| {
-                    existing.did == did && existing.state == chain_sdk::ServiceDidState::Active
-                })
-            {
+            if identity.role_bindings.iter().any(|existing| {
+                existing.verification_method == binding_for_commit.verification_method
+                    && existing.state == ServiceRoleBindingState::Active
+            }) {
                 return Err(ApiError::conflict(
-                    "DID_ALREADY_BOUND",
-                    "DID is already an active service/issuer binding",
+                    "ROLE_BINDING_ALREADY_ACTIVE",
+                    "verification_method is already an active service role binding",
                 ));
             }
-            let mut identity = identity;
-            let mut history = state
-                .service_binding_history
-                .get(&service_id)
-                .cloned()
-                .unwrap_or_default();
-            match role {
-                ServiceDidRole::Issuer => {
-                    if let Some(mut previous) = identity.issuer_did.take() {
-                        previous.state = chain_sdk::ServiceDidState::Revoked;
-                        history.push(previous);
-                    }
-                    identity.issuer_did = Some(binding.clone());
-                }
-                ServiceDidRole::Service => {
-                    identity.service_dids.push(binding.clone());
-                }
-            }
-            history.push(binding);
+            identity.role_bindings.push(binding_for_commit.clone());
             state
                 .service_binding_history
-                .insert(service_id.clone(), history);
-            state
-                .service_identities
-                .insert(service_id.clone(), identity);
-            Ok(())
+                .entry(service_id.to_string())
+                .or_default()
+                .push(binding_for_commit.clone());
+            Ok(binding_for_commit)
         },
     )
     .await?;
     state.emit(event(
-        "ServiceDidRegistered",
+        "ServiceRoleBindingRegistered",
         None,
         Some(actor.id()),
-        json!({"service_id": event_service_id, "did": event_did, "role": role}),
+        json!({
+            "service_id": event_service_id,
+            "verification_method": event_verification_method,
+            "role": event_role,
+        }),
     ));
-    Ok((StatusCode::CREATED, Json(json!({"registered": true}))))
+    Ok(committed)
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PlatformServiceDidIssueRequest {
-    service_id: String,
-    did: String,
-    role: ServiceDidRole,
+struct PlatformServiceRoleBindingIssueRequest {
     claims: ServiceIdentityBindingClaims,
     authority_proof: ProviderAuthorityProof,
 }
 
-/// Platform-admin SIB bootstrap: the chain-owner process signs the issuer Host proof with its
-/// own Host (which no external helper can open) and registers the ServiceIdentityBinding as the
-/// root participant. The caller supplies the root-authority proof over the claims and must set
-/// `claims.issuer_host` to this chain-owner HostRef.
-async fn issue_platform_service_did(
+/// Platform-admin ServiceIdentityBinding bootstrap: the chain-owner process signs the issuer
+/// Host proof with its own Host (which no external helper can open) and registers the role
+/// binding as the root participant. The caller supplies the root-authority proof over the
+/// claims and must set `claims.issuer_host` to this chain-owner HostRef.
+async fn issue_platform_service_role_binding(
     State(state): ApiState,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
     require_admin(&state, &headers)?;
-    let request: PlatformServiceDidIssueRequest = parse_body(&body)?;
+    let request: PlatformServiceRoleBindingIssueRequest = parse_body(&body)?;
     let host = state.host_authority.as_ref().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -4269,6 +4316,7 @@ async fn issue_platform_service_did(
         .context()
         .sign_execution(SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE, &signing_input)
         .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
+    let service_id = request.claims.service_id.clone();
     let credential = ServiceIdentityBinding {
         profile: SERVICE_IDENTITY_BINDING_PROFILE.to_string(),
         claims: request.claims,
@@ -4287,18 +4335,19 @@ async fn issue_platform_service_did(
         .cloned()
         .ok_or_else(|| ApiError::config("chain-owner root participant is missing"))?;
     let actor = Actor { participant: root };
-    let service_id = request.service_id;
-    let request = RegisterServiceDidBody {
-        did: request.did,
-        role: request.role,
-        credential,
-    };
-    register_service_did_with_actor(&state, &actor, &service_id, request).await
+    let binding = register_service_role_binding_with_actor(
+        &state,
+        &actor,
+        &service_id,
+        RegisterServiceRoleBindingBody { credential },
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(binding)))
 }
 
-async fn revoke_service_did(
+async fn revoke_service_role_binding(
     State(state): ApiState,
-    Path((service_id, did)): Path<(String, String)>,
+    Path((service_id, verification_method)): Path<(String, String)>,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
     body: Bytes,
@@ -4308,7 +4357,7 @@ async fn revoke_service_did(
         &headers,
         "POST",
         request_target(&uri),
-        "revoke_service_did",
+        "revoke_service_role_binding",
         &body,
     )
     .await?;
@@ -4330,37 +4379,29 @@ async fn revoke_service_did(
             "caller is not root or an approved platform authority for this service",
         ));
     }
-    let path_did = did.clone();
     let event_service_id = service_id.clone();
-    let event_did = did.clone();
+    let event_verification_method = verification_method.clone();
     commit(
         &state,
         &actor,
-        "revoke_service_did",
-        json!({"service_id": event_service_id, "did": event_did}),
+        "revoke_service_role_binding",
+        json!({"service_id": event_service_id, "verification_method": event_verification_method}),
         move |state| {
             let identity = state
                 .service_identities
                 .get_mut(&service_id)
                 .ok_or_else(|| ApiError::not_found("SERVICE_NOT_FOUND", "service missing"))?;
-            let mut revoked = None;
-            if let Some(binding) = identity
-                .issuer_did
-                .iter_mut()
-                .chain(identity.service_dids.iter_mut())
-                .find(|binding| {
-                    binding.did == path_did && binding.state == chain_sdk::ServiceDidState::Active
-                })
-            {
-                binding.state = chain_sdk::ServiceDidState::Revoked;
-                revoked = Some(binding.clone());
-            }
-            let Some(revoked) = revoked else {
+            let Some(binding) = identity.role_bindings.iter_mut().find(|binding| {
+                binding.verification_method == verification_method
+                    && binding.state == ServiceRoleBindingState::Active
+            }) else {
                 return Err(ApiError::not_found(
-                    "SERVICE_BINDING_NOT_FOUND",
-                    "active service binding not found",
+                    "SERVICE_ROLE_BINDING_NOT_FOUND",
+                    "active service role binding not found",
                 ));
             };
+            binding.state = ServiceRoleBindingState::Revoked;
+            let revoked = binding.clone();
             state
                 .service_binding_history
                 .entry(service_id.clone())
@@ -4371,10 +4412,10 @@ async fn revoke_service_did(
     )
     .await?;
     state.emit(event(
-        "ServiceDidRevoked",
+        "ServiceRoleBindingRevoked",
         None,
         Some(actor.id()),
-        json!({"service_id": event_service_id, "did": event_did}),
+        json!({"service_id": event_service_id, "verification_method": event_verification_method}),
     ));
     Ok(StatusCode::OK)
 }
@@ -4408,12 +4449,8 @@ async fn revoke_service(
                 .get_mut(&path_service_id)
                 .ok_or_else(|| ApiError::not_found("SERVICE_NOT_FOUND", "service missing"))?;
             identity.state = ServiceIdentityState::Revoked;
-            for binding in identity
-                .service_dids
-                .iter_mut()
-                .chain(identity.issuer_did.iter_mut())
-            {
-                binding.state = chain_sdk::ServiceDidState::Revoked;
+            for binding in &mut identity.role_bindings {
+                binding.state = ServiceRoleBindingState::Revoked;
             }
             let now = now_unix();
             for binding in state.host_bindings.values_mut() {
@@ -4480,7 +4517,7 @@ async fn get_service_attested(
 async fn get_service_history(
     State(state): ApiState,
     Path(service_id): Path<String>,
-) -> Json<Vec<ServiceDidBinding>> {
+) -> Json<Vec<ServiceRoleBinding>> {
     let snapshot = state.snapshot().await;
     Json(
         snapshot

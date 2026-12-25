@@ -28,24 +28,30 @@ pub trait ServiceRegistryAdmin: Send + Sync {
         credential: &AuthorityDelegation,
     ) -> Result<ServiceAuthorityRecord, ChainOwnerError>;
 
-    /// Register a ServiceID.
+    /// Register a stable, canonical `did:web` ServiceID.
     async fn register_service(
         &self,
         service_id: &str,
         service_kind: chain_sdk::ServiceKind,
     ) -> Result<ServiceRegistryRecord, ChainOwnerError>;
 
-    /// Register a ServiceDID/IssuerDID binding with an authority credential.
-    async fn register_service_did(
+    /// Register one ServiceID role binding from a `ServiceIdentityBinding` credential.
+    ///
+    /// The credential carries `service_id`, the full `verification_method` DID URL, `role`,
+    /// `scope`, authority and validity window. chain-owner verifies the authority credential and
+    /// the live did:web document (id, method, controller, relationship) before storing the
+    /// binding. Registration fails without storing anything when the document is invalid.
+    async fn register_service_role_binding(
+        &self,
+        credential: &ServiceIdentityBinding,
+    ) -> Result<chain_sdk::ServiceRoleBinding, ChainOwnerError>;
+
+    /// Revoke one role binding by its full verification method DID URL.
+    async fn revoke_service_role_binding(
         &self,
         service_id: &str,
-        did: &str,
-        role: chain_sdk::ServiceDidRole,
-        credential: &ServiceIdentityBinding,
+        verification_method: &str,
     ) -> Result<(), ChainOwnerError>;
-
-    /// Revoke one service/issuer DID binding.
-    async fn revoke_service_did(&self, service_id: &str, did: &str) -> Result<(), ChainOwnerError>;
 
     /// Revoke a service identity.
     async fn revoke_service(&self, service_id: &str) -> Result<(), ChainOwnerError>;

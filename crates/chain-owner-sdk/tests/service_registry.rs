@@ -1,4 +1,4 @@
-//! Mock chain-owner service registry admin tests (D7/D11/D15).
+//! Mock chain-owner service registry admin tests (did:web ServiceID role bindings).
 
 #![allow(
     clippy::unwrap_used,
@@ -6,23 +6,33 @@
     clippy::field_reassign_with_default
 )]
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
+use chain_owner_sdk::did_web::ControllerDidResolver;
 use chain_owner_sdk::{
     ChainOwnerConfig, ChainOwnerError, IssuerPolicy, OwnerIdentity, ServiceAuthorityRecord,
-    ServiceRegistryRecord, build_mock_chain_owner_sdk_with_state,
+    ServiceRegistryRecord, build_mock_chain_owner_sdk_with_state_and_controller_resolver,
 };
 use chain_sdk::config::ChainSdkMode;
 use chain_sdk::did_sdk::host::{HostFingerprintProvider, MemoryHostSeedStore};
 use chain_sdk::did_sdk::{
     AuthorityDelegationAuthoritySigner, AuthorityDelegationClaims, AuthorityDelegationMode,
-    DidSdkError, ServiceIdentityBindingAuthoritySigner, ServiceIdentityBindingClaims,
-    issue_authority_delegation, issue_service_identity_binding,
+    DidSdkError, ServiceIdentityBinding, ServiceIdentityBindingAuthoritySigner,
+    ServiceIdentityBindingClaims, issue_authority_delegation, issue_service_identity_binding,
 };
 use chain_sdk::keyvault_core::{KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore};
-use chain_sdk::{HostRuntime, MockState, ServiceDidRole, ServiceKind};
+use chain_sdk::{
+    DidDocument, HostRuntime, MockState, ServiceKind, ServiceRole, ServiceRoleBindingState,
+    VerificationMethod,
+};
+
+const SERVICE_ID: &str = "did:web:service.example.com";
+const SERVICE_METHOD: &str = "did:web:service.example.com#service";
+const ISSUER_MAIL: &str = "did:web:service.example.com#issuer-mail";
+const ISSUER_MAIL_2: &str = "did:web:service.example.com#issuer-mail-2";
 
 fn temp_vc_path() -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
@@ -45,6 +55,56 @@ impl HostFingerprintProvider for FixedProvider {
     fn read(&self) -> Result<String, DidSdkError> {
         Ok("chain-owner-sdk-service-registry-test-fingerprint".into())
     }
+}
+
+#[derive(Default)]
+struct StaticDidWeb {
+    documents: Mutex<BTreeMap<String, DidDocument>>,
+}
+
+impl StaticDidWeb {
+    fn insert(&self, document: DidDocument) {
+        self.documents
+            .lock()
+            .unwrap()
+            .insert(document.id.clone(), document);
+    }
+}
+
+#[async_trait]
+impl ControllerDidResolver for StaticDidWeb {
+    async fn resolve_document(&self, did: &str) -> Result<DidDocument, ChainOwnerError> {
+        self.documents
+            .lock()
+            .unwrap()
+            .get(did)
+            .cloned()
+            .ok_or_else(|| ChainOwnerError::DidWebResolution(format!("no document for {did}")))
+    }
+}
+
+/// Build a did:web document; `true` means assertionMethod, `false` authentication.
+fn service_document(methods: &[(&str, bool)]) -> DidDocument {
+    let mut document = DidDocument {
+        id: SERVICE_ID.into(),
+        verification_methods: Vec::new(),
+        authentication: Vec::new(),
+        assertion_method: Vec::new(),
+    };
+    for (fragment, assertion) in methods {
+        let id = format!("{SERVICE_ID}#{fragment}");
+        document.verification_methods.push(VerificationMethod {
+            id: id.clone(),
+            controller: SERVICE_ID.into(),
+            public_key_bytes: vec![7u8; 32],
+        });
+        if *assertion {
+            document.assertion_method.push(id);
+        } else {
+            document.authentication.push(id);
+        }
+    }
+    document
 }
 
 struct RootSigner {
@@ -89,6 +149,39 @@ impl ServiceIdentityBindingAuthoritySigner for RootSigner {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn issue_binding(
+    host_context: &chain_sdk::HostContext,
+    signer: &RootSigner,
+    binding_id: &str,
+    verification_method: &str,
+    role: &str,
+    scope: Option<&str>,
+    epoch: u64,
+    authority: &str,
+) -> ServiceIdentityBinding {
+    issue_service_identity_binding(
+        host_context,
+        signer,
+        ServiceIdentityBindingClaims {
+            binding_id: binding_id.into(),
+            service_id: SERVICE_ID.into(),
+            verification_method: verification_method.into(),
+            role: role.into(),
+            scope: scope.map(str::to_string),
+            authority_kind: "chain_account".into(),
+            authority: authority.into(),
+            issued_at: 1,
+            valid_from: 1,
+            valid_until: None,
+            epoch,
+            issuer_host: host_context.host_ref(),
+        },
+    )
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn mock_service_registry_admin_flow() {
     let vault = Arc::new(MemoryKeystore::new());
@@ -115,8 +208,19 @@ async fn mock_service_registry_admin_flow() {
     config.did_vc_storage_path = temp_vc_path();
     config.policy = IssuerPolicy::default();
 
-    let sdk = build_mock_chain_owner_sdk_with_state(&config, vault.clone(), MockState::default())
-        .unwrap();
+    let resolver = Arc::new(StaticDidWeb::default());
+    resolver.insert(service_document(&[
+        ("service", false),
+        ("issuer-mail", true),
+        ("issuer-mail-2", true),
+    ]));
+    let sdk = build_mock_chain_owner_sdk_with_state_and_controller_resolver(
+        &config,
+        vault.clone(),
+        MockState::default(),
+        resolver.clone(),
+    )
+    .unwrap();
 
     let host_home = temp_vc_path().with_extension("host");
     std::fs::create_dir_all(&host_home).unwrap();
@@ -143,7 +247,7 @@ async fn mock_service_registry_admin_flow() {
             delegate_participant_id: 0,
             delegation_mode: AuthorityDelegationMode::PlatformRecord,
             service_kind: Some("base_gateway".into()),
-            scope_id: Some("service:base".into()),
+            scope_id: Some(SERVICE_ID.into()),
             delegation_id: None,
             service_id: None,
             valid_from: None,
@@ -156,7 +260,7 @@ async fn mock_service_registry_admin_flow() {
     .unwrap();
 
     let mut invalid = credential.clone();
-    invalid.claims.scope_id = Some("service:other".into());
+    invalid.claims.scope_id = Some("did:web:other.example.com".into());
     assert!(matches!(
         sdk.approve_platform_authority(&invalid).await,
         Err(ChainOwnerError::InvalidAuthorityDelegation(_))
@@ -171,70 +275,216 @@ async fn mock_service_registry_admin_flow() {
         authority.authority_delegation.claims.delegation_mode,
         AuthorityDelegationMode::PlatformRecord
     );
+
+    // Only a canonical bare did:web ServiceID can be registered.
+    assert!(
+        sdk.register_service("service:base", ServiceKind::BaseGateway)
+            .await
+            .is_err()
+    );
+    assert!(
+        sdk.register_service(&format!("{SERVICE_ID}#x"), ServiceKind::BaseGateway)
+            .await
+            .is_err()
+    );
+
     let service: ServiceRegistryRecord = sdk
-        .register_service("service:base", ServiceKind::BaseGateway)
+        .register_service(SERVICE_ID, ServiceKind::BaseGateway)
         .await
         .unwrap();
-    assert_eq!(service.service_id, "service:base");
+    assert_eq!(service.service_id, SERVICE_ID);
+    assert!(service.role_bindings.is_empty());
 
-    let credential = issue_service_identity_binding(
+    // Initial identity exists with zero bindings and cannot sign until a binding is registered.
+    let identity = sdk.service_identity(SERVICE_ID).await.unwrap();
+    assert!(identity.role_bindings.is_empty());
+
+    // Wrong role/relationship: the method is in authentication, not assertionMethod.
+    let wrong_relationship = issue_binding(
         &host_context,
         &root_signer,
-        ServiceIdentityBindingClaims {
-            binding_id: "binding-1".into(),
-            service_id: "service:base".into(),
-            subject_did: "did:web:identity.example.com:chain-owner".into(),
-            binding_target: "issuer_did".into(),
-            roles: vec!["issuer".into()],
-            scope_kind: "system".into(),
-            scope_id: "service:base".into(),
-            authority_kind: "chain_account".into(),
-            authority: operator,
-            issued_at: 1,
-            valid_from: 1,
-            valid_until: None,
-            epoch: 1,
-            issuer_host: host_context.host_ref(),
-        },
+        "binding-wrong-relationship",
+        SERVICE_METHOD,
+        "issuer",
+        Some("mail"),
+        1,
+        &operator,
     )
-    .await
-    .unwrap();
-
-    sdk.register_service_did(
-        "service:base",
-        "did:web:identity.example.com:chain-owner",
-        ServiceDidRole::Issuer,
-        &credential,
-    )
-    .await
-    .unwrap();
-    let identity = sdk.service_identity("service:base").await.unwrap();
-    assert_eq!(
-        identity.issuer_did.as_ref().unwrap().did,
-        "did:web:identity.example.com:chain-owner"
+    .await;
+    let error = sdk
+        .register_service_role_binding(&wrong_relationship)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ChainOwnerError::InvalidServiceRoleBinding(_)),
+        "{error:?}"
     );
+    assert!(
+        sdk.service_identity(SERVICE_ID)
+            .await
+            .unwrap()
+            .role_bindings
+            .is_empty()
+    );
+
+    // Missing document fails closed without storing a binding.
+    let missing_resolver = Arc::new(StaticDidWeb::default());
+    let missing_sdk = build_mock_chain_owner_sdk_with_state_and_controller_resolver(
+        &config,
+        vault.clone(),
+        MockState::default(),
+        missing_resolver,
+    )
+    .unwrap();
+    missing_sdk
+        .register_service(SERVICE_ID, ServiceKind::BaseGateway)
+        .await
+        .unwrap();
+    let credential = issue_binding(
+        &host_context,
+        &root_signer,
+        "binding-1",
+        ISSUER_MAIL,
+        "issuer",
+        Some("mail"),
+        1,
+        &operator,
+    )
+    .await;
+    let error = missing_sdk
+        .register_service_role_binding(&credential)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ChainOwnerError::DidWebResolution(_)),
+        "{error:?}"
+    );
+    assert!(
+        missing_sdk
+            .service_identity(SERVICE_ID)
+            .await
+            .unwrap()
+            .role_bindings
+            .is_empty()
+    );
+
+    let credential = issue_binding(
+        &host_context,
+        &root_signer,
+        "binding-1",
+        ISSUER_MAIL,
+        "issuer",
+        Some("mail"),
+        1,
+        &operator,
+    )
+    .await;
+    let registered = sdk
+        .register_service_role_binding(&credential)
+        .await
+        .unwrap();
+    assert_eq!(registered.verification_method, ISSUER_MAIL);
+    assert_eq!(registered.role, ServiceRole::Issuer);
+    assert_eq!(registered.scope.as_deref(), Some("mail"));
+    assert_eq!(registered.state, ServiceRoleBindingState::Active);
+
+    let identity = sdk.service_identity(SERVICE_ID).await.unwrap();
+    assert_eq!(identity.role_bindings.len(), 1);
+    assert_eq!(identity.role_bindings[0].verification_method, ISSUER_MAIL);
+
+    // Key rotation overlap: a second active binding for the same role/scope with a new method.
+    let rotated = issue_binding(
+        &host_context,
+        &root_signer,
+        "binding-2",
+        ISSUER_MAIL_2,
+        "issuer",
+        Some("mail"),
+        1,
+        &operator,
+    )
+    .await;
+    sdk.register_service_role_binding(&rotated).await.unwrap();
+    let identity = sdk.service_identity(SERVICE_ID).await.unwrap();
+    assert_eq!(
+        identity
+            .role_bindings
+            .iter()
+            .filter(|binding| binding.role == ServiceRole::Issuer
+                && binding.scope.as_deref() == Some("mail")
+                && binding.state == ServiceRoleBindingState::Active)
+            .count(),
+        2
+    );
+
+    // Re-registering the same method while it is active is rejected.
+    let duplicate_method = issue_binding(
+        &host_context,
+        &root_signer,
+        "binding-3",
+        ISSUER_MAIL,
+        "issuer",
+        Some("mail"),
+        2,
+        &operator,
+    )
+    .await;
+    assert!(
+        sdk.register_service_role_binding(&duplicate_method)
+            .await
+            .is_err()
+    );
+
+    // Replay of a consumed binding id is rejected.
     let replay = sdk
-        .register_service_did(
-            "service:base",
-            "did:web:identity.example.com:chain-owner",
-            ServiceDidRole::Issuer,
-            &credential,
-        )
+        .register_service_role_binding(&credential)
         .await
         .unwrap_err();
     assert!(matches!(replay, ChainOwnerError::BindingIdReplay));
 
-    sdk.revoke_service_did("service:base", "did:web:identity.example.com:chain-owner")
+    // Revoke the first method; the rotated method stays active.
+    sdk.revoke_service_role_binding(SERVICE_ID, ISSUER_MAIL)
         .await
         .unwrap();
-    let identity = sdk.service_identity("service:base").await.unwrap();
+    let identity = sdk.service_identity(SERVICE_ID).await.unwrap();
     assert_eq!(
-        identity.issuer_did.as_ref().unwrap().state,
-        chain_sdk::ServiceDidState::Revoked
+        identity
+            .role_bindings
+            .iter()
+            .find(|binding| binding.verification_method == ISSUER_MAIL)
+            .unwrap()
+            .state,
+        ServiceRoleBindingState::Revoked
     );
+    assert_eq!(
+        identity
+            .role_bindings
+            .iter()
+            .find(|binding| binding.verification_method == ISSUER_MAIL_2)
+            .unwrap()
+            .state,
+        ServiceRoleBindingState::Active
+    );
+
+    // Service role bindings are scope-less and live in authentication.
+    let service_binding = issue_binding(
+        &host_context,
+        &root_signer,
+        "binding-service",
+        SERVICE_METHOD,
+        "service",
+        None,
+        1,
+        &operator,
+    )
+    .await;
+    sdk.register_service_role_binding(&service_binding)
+        .await
+        .unwrap();
+
     let unsupported = sdk
         .offer_service_host_binding(
-            "service:base",
+            SERVICE_ID,
             &format!("host_{}", "0".repeat(64)),
             &format!("blake2b:{}", "1".repeat(64)),
             1,

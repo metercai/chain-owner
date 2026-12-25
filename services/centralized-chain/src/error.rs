@@ -148,6 +148,9 @@ impl From<chain_owner_sdk::ChainOwnerError> for ApiError {
                 "BINDING_ID_REPLAY",
                 "service binding credential was already consumed",
             ),
+            E::InvalidServiceRoleBinding(message) => {
+                Self::unprocessable("INVALID_SERVICE_ROLE_BINDING", message)
+            }
             E::InvalidProof(message) => Self::unprocessable("INVALID_PROOF", message),
             E::ParticipantIdMismatch { expected, actual } => Self::conflict(
                 "PARTICIPANT_ID_MISMATCH",

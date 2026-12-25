@@ -48,16 +48,39 @@ impl TestDidWebResolver {
 
 #[async_trait::async_trait]
 impl ControllerDidResolver for TestDidWebResolver {
-    async fn authorized_signer_dids(
+    async fn resolve_document(
         &self,
         controller_did: &str,
-    ) -> Result<Vec<String>, ChainOwnerError> {
-        self.signers
+    ) -> Result<chain_sdk::DidDocument, ChainOwnerError> {
+        let signers = self
+            .signers
             .read()
             .unwrap()
             .get(controller_did)
             .cloned()
-            .ok_or_else(|| ChainOwnerError::DidWebResolution("not found in test resolver".into()))
+            .ok_or_else(|| {
+                ChainOwnerError::DidWebResolution("not found in test resolver".into())
+            })?;
+        let mut document = chain_sdk::DidDocument {
+            id: controller_did.to_string(),
+            verification_methods: Vec::new(),
+            authentication: Vec::new(),
+            assertion_method: Vec::new(),
+        };
+        for (index, signer) in signers.iter().enumerate() {
+            let public = chain_sdk::keyvault_core::crypto::decode_did_key_pubkey(signer)
+                .map_err(|error| ChainOwnerError::DidWebResolution(error.to_string()))?;
+            let id = format!("{controller_did}#key-{index}");
+            document
+                .verification_methods
+                .push(chain_sdk::VerificationMethod {
+                    id: id.clone(),
+                    controller: controller_did.to_string(),
+                    public_key_bytes: public.to_vec(),
+                });
+            document.authentication.push(id);
+        }
+        Ok(document)
     }
 }
 

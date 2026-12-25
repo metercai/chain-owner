@@ -2,29 +2,23 @@
 //!
 //! Proof validation itself stays pure and offline. This module turns a resolved
 //! did:web document into the set of did:key signers authorized by that
-//! document's `authentication` relationship. Callers must compare the proof
-//! signer against that set (the authoritative service also does so).
+//! document's `authentication` relationship, and validates ServiceID role-binding
+//! methods against the document's `authentication` / `assertionMethod` relationships.
 
 use async_trait::async_trait;
-use chain_sdk::did_sdk::DidDocument;
-use chain_sdk::did_sdk::did::selected_public_key;
 use chain_sdk::keyvault_core::crypto::encode_did_key;
+use chain_sdk::{DidDocument, ServiceRole};
 
 use crate::error::ChainOwnerError;
 
-/// Resolve a controller DID to the did:key signers authorized by its document.
+/// Resolve a did:web DID to its DID document using the hardened resolver policy.
 #[async_trait]
 pub trait ControllerDidResolver: Send + Sync {
-    /// Resolve `controller_did` and return its authorized did:key signers.
+    /// Resolve `controller_did` and return its DID document.
     ///
     /// A resolution/network failure is reported as
-    /// [`ChainOwnerError::DidWebResolution`]; an invalid document or a document
-    /// without an authenticated Ed25519 method is reported as
-    /// [`ChainOwnerError::InvalidDidSignature`].
-    async fn authorized_signer_dids(
-        &self,
-        controller_did: &str,
-    ) -> Result<Vec<String>, ChainOwnerError>;
+    /// [`ChainOwnerError::DidWebResolution`].
+    async fn resolve_document(&self, did: &str) -> Result<DidDocument, ChainOwnerError>;
 }
 
 /// Verify a governance proof signer against its target controller.
@@ -55,7 +49,8 @@ pub async fn verify_controller_signer_binding(
             "no did:web controller resolver is configured for {controller_did}"
         ))
     })?;
-    let signers = resolver.authorized_signer_dids(controller_did).await?;
+    let document = resolver.resolve_document(controller_did).await?;
+    let signers = authorized_did_web_signer_dids(&document, controller_did)?;
     if signers.iter().any(|signer| signer == signer_did) {
         Ok(())
     } else {
@@ -82,9 +77,18 @@ pub fn authorized_did_web_signer_dids(
     }
     let mut signers = Vec::new();
     for method_id in &document.authentication {
-        let Ok(public_key) = selected_public_key(document, method_id, "authentication") else {
+        let Some(method) = document
+            .verification_methods
+            .iter()
+            .find(|method| &method.id == method_id)
+        else {
             continue;
         };
+        if method.controller != controller_did || method.public_key_bytes.len() != 32 {
+            continue;
+        }
+        let mut public_key = [0u8; 32];
+        public_key.copy_from_slice(&method.public_key_bytes);
         let signer = encode_did_key(&public_key);
         if !signers.contains(&signer) {
             signers.push(signer);
@@ -98,17 +102,26 @@ pub fn authorized_did_web_signer_dids(
     Ok(signers)
 }
 
+/// Validate that a ServiceID DID document publishes `verification_method` with controller
+/// `service_id` in the relationship required by `role` (`authentication` for service,
+/// `assertionMethod` for issuer).
+pub fn validate_service_role_document(
+    document: &DidDocument,
+    service_id: &str,
+    verification_method: &str,
+    role: ServiceRole,
+) -> Result<(), ChainOwnerError> {
+    chain_sdk::verify_service_did_web_method(document, service_id, verification_method, role)
+        .map(|_| ())
+        .map_err(|error| ChainOwnerError::InvalidServiceRoleBinding(error.to_string()))
+}
+
 #[async_trait]
 impl ControllerDidResolver for chain_sdk::ChainDidWebResolver {
-    async fn authorized_signer_dids(
-        &self,
-        controller_did: &str,
-    ) -> Result<Vec<String>, ChainOwnerError> {
-        let document = self
-            .resolve_document(controller_did)
+    async fn resolve_document(&self, did: &str) -> Result<DidDocument, ChainOwnerError> {
+        self.resolve_chain_document(did)
             .await
-            .map_err(|error| ChainOwnerError::DidWebResolution(error.to_string()))?;
-        authorized_did_web_signer_dids(&document, controller_did)
+            .map_err(|error| ChainOwnerError::DidWebResolution(error.to_string()))
     }
 }
 
@@ -116,27 +129,21 @@ impl ControllerDidResolver for chain_sdk::ChainDidWebResolver {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use chain_sdk::did_sdk::{DidDocument, VerificationMethod};
+    use chain_sdk::VerificationMethod;
     use chain_sdk::keyvault_core::crypto::encode_did_key;
 
     use super::*;
 
-    fn document(controller: &str, key: [u8; 32]) -> DidDocument {
-        let did_key = encode_did_key(&key);
-        let multibase = did_key.strip_prefix("did:key:").unwrap().to_string();
-        DidDocument {
+    fn document(controller: &str, key: [u8; 32]) -> chain_sdk::DidDocument {
+        chain_sdk::DidDocument {
             id: controller.to_string(),
-            also_known_as: vec![],
-            verification_method: vec![VerificationMethod {
+            verification_methods: vec![VerificationMethod {
                 id: format!("{controller}#key-1"),
-                type_: "Ed25519VerificationKey2020".into(),
                 controller: controller.to_string(),
-                public_key_multibase: Some(multibase),
-                public_key_jwk: None,
+                public_key_bytes: key.to_vec(),
             }],
             authentication: vec![format!("{controller}#key-1")],
             assertion_method: vec![],
-            service: vec![],
         }
     }
 

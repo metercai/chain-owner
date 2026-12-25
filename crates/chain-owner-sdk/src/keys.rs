@@ -110,6 +110,8 @@ fn validate_key(value: &str, expected: KeyNamespace) -> Result<KeyId, ChainOwner
         KeyNamespace::ServiceDid => "service-did/",
         KeyNamespace::IssuerDid => "issuer-did/",
         KeyNamespace::Attestation => "attestation/",
+        KeyNamespace::HostRoot => "host-root/",
+        KeyNamespace::AddressKeyAgreement => "address-key-agreement/",
     };
     debug_assert!(value.starts_with(expected_prefix));
     Ok(key)

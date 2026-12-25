@@ -18,6 +18,7 @@ use chain_owner_sdk::{
     GovernanceActorProvider, GovernanceRules, GovernanceState, IssuerPolicy, OwnerIdentity,
     ParticipantRecord,
 };
+use chain_sdk::{DidDocument, VerificationMethod};
 
 const OWNER_OPERATOR: &str = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
 const ISSUER_OPERATOR: &str = "5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty";
@@ -162,15 +163,25 @@ struct StaticResolver {
 
 #[async_trait]
 impl ControllerDidResolver for StaticResolver {
-    async fn authorized_signer_dids(
-        &self,
-        controller_did: &str,
-    ) -> Result<Vec<String>, ChainOwnerError> {
+    async fn resolve_document(&self, controller_did: &str) -> Result<DidDocument, ChainOwnerError> {
+        let mut document = DidDocument {
+            id: controller_did.to_string(),
+            verification_methods: Vec::new(),
+            authentication: Vec::new(),
+            assertion_method: Vec::new(),
+        };
         if controller_did == self.controller_did {
-            Ok(vec![self.signer_did.clone()])
-        } else {
-            Ok(Vec::new())
+            let public = chain_sdk::keyvault_core::crypto::decode_did_key_pubkey(&self.signer_did)
+                .map_err(|error| ChainOwnerError::DidWebResolution(error.to_string()))?;
+            let id = format!("{controller_did}#key-0");
+            document.verification_methods.push(VerificationMethod {
+                id: id.clone(),
+                controller: controller_did.to_string(),
+                public_key_bytes: public.to_vec(),
+            });
+            document.authentication.push(id);
         }
+        Ok(document)
     }
 }
 

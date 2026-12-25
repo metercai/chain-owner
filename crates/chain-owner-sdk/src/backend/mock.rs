@@ -9,13 +9,14 @@ use chain_sdk::did_sdk::{AuthorityDelegation, AuthorityDelegationMode, ServiceId
 use chain_sdk::keyvault_core::KeyVault;
 use chain_sdk::{
     AnchorType, AssertionPurpose, BusinessType, ChainRole, ChainSdk, ChainSdkError,
-    Ed25519Signature, MockChainSdk, MockState, MockStateHandle, ParticipantRecord,
-    ServiceDidBinding, ServiceDidRole, ServiceDidState, ServiceIdentity, ServiceIdentityState,
-    ServiceKind,
+    Ed25519Signature, MockChainSdk, MockState, MockStateHandle, ParticipantRecord, ServiceIdentity,
+    ServiceIdentityState, ServiceKind, ServiceRole, ServiceRoleBinding, ServiceRoleBindingState,
 };
 
 use crate::config::{ChainOwnerConfig, IssuerPolicy};
-use crate::did_web::{ControllerDidResolver, verify_controller_signer_binding};
+use crate::did_web::{
+    ControllerDidResolver, validate_service_role_document, verify_controller_signer_binding,
+};
 use crate::error::ChainOwnerError;
 use crate::governance::{
     build_delegated_anchor_record, build_participant_record, delegated_anchor_payload_hash,
@@ -600,6 +601,8 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
         service_id: &str,
         service_kind: ServiceKind,
     ) -> Result<ServiceRegistryRecord, ChainOwnerError> {
+        chain_sdk::validate_service_id(service_id)
+            .map_err(|error| ChainOwnerError::InvalidArgument(error.to_string()))?;
         let mut registry = self
             .service_registry
             .lock()
@@ -612,8 +615,7 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
         let identity = ServiceIdentity {
             service_id: service_id.to_string(),
             service_kind,
-            service_dids: Vec::new(),
-            issuer_did: None,
+            role_bindings: Vec::new(),
             state: ServiceIdentityState::Active,
         };
         registry
@@ -623,17 +625,14 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
             service_id: identity.service_id,
             service_kind: identity.service_kind,
             state: identity.state,
-            issuer_did: None,
+            role_bindings: identity.role_bindings,
         })
     }
 
-    async fn register_service_did(
+    async fn register_service_role_binding(
         &self,
-        service_id: &str,
-        did: &str,
-        role: ServiceDidRole,
         credential: &ServiceIdentityBinding,
-    ) -> Result<(), ChainOwnerError> {
+    ) -> Result<ServiceRoleBinding, ChainOwnerError> {
         credential.verify_proofs().map_err(|error| {
             ChainOwnerError::InvalidArgument(format!("service credential: {error}"))
         })?;
@@ -642,70 +641,105 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
                 "service credential expired".into(),
             ));
         }
-        let expected_target = match role {
-            ServiceDidRole::Service => "service_did",
-            ServiceDidRole::Issuer => "issuer_did",
-        };
-        let required_role = match role {
-            ServiceDidRole::Service => "service",
-            ServiceDidRole::Issuer => "issuer",
-        };
         let claims = &credential.claims;
+        if claims.binding_id.trim().is_empty() {
+            return Err(ChainOwnerError::InvalidArgument(
+                "service binding credential binding_id must not be empty".into(),
+            ));
+        }
+        if claims.authority_kind != "chain_account" {
+            return Err(ChainOwnerError::InvalidArgument(
+                "service binding authority_kind must be chain_account".into(),
+            ));
+        }
+        chain_sdk::validate_service_id(&claims.service_id)
+            .map_err(|error| ChainOwnerError::InvalidArgument(error.to_string()))?;
+        chain_sdk::validate_verification_method(&claims.service_id, &claims.verification_method)
+            .map_err(|error| ChainOwnerError::InvalidArgument(error.to_string()))?;
+        let role = ServiceRole::parse(&claims.role).ok_or_else(|| {
+            ChainOwnerError::InvalidArgument(format!("unsupported service role: {}", claims.role))
+        })?;
+        chain_sdk::validate_service_role_scope(role, claims.scope.as_deref())
+            .map_err(|error| ChainOwnerError::InvalidArgument(error.to_string()))?;
+
+        // Role binding registration requires the live did:web document to publish the
+        // method/controller/relationship pair. Fail closed when no resolver is configured.
+        let resolver = self.controller_resolver.as_deref().ok_or_else(|| {
+            ChainOwnerError::DidWebResolution(
+                "no did:web resolver is configured for service role binding registration".into(),
+            )
+        })?;
+        let document = resolver.resolve_document(&claims.service_id).await?;
+        validate_service_role_document(
+            &document,
+            &claims.service_id,
+            &claims.verification_method,
+            role,
+        )?;
+
         let mut registry = self
             .service_registry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let identity = registry.identities.get(service_id).ok_or_else(|| {
-            ChainOwnerError::InvalidArgument(format!("service {service_id} not found"))
+        if registry.used_binding_ids.contains(&claims.binding_id) {
+            return Err(ChainOwnerError::BindingIdReplay);
+        }
+        let identity = registry.identities.get(&claims.service_id).ok_or_else(|| {
+            ChainOwnerError::InvalidArgument(format!("service {} not found", claims.service_id))
         })?;
         if identity.state != ServiceIdentityState::Active {
             return Err(ChainOwnerError::InvalidArgument(
                 "service not active".into(),
             ));
         }
-        if claims.binding_id.trim().is_empty()
-            || claims.service_id != service_id
-            || claims.subject_did != did
-            || claims.binding_target != expected_target
-            || claims.authority_kind != "chain_account"
-            || claims.scope_kind != identity.service_kind.scope_kind()
-            || claims.scope_id != service_id
-            || claims.roles.iter().all(|value| value != required_role)
-        {
+        let authority_allowed = claims.authority == self.owner.operator
+            || registry
+                .authorities
+                .get(&claims.authority)
+                .is_some_and(|authority| {
+                    authority.active
+                        && authority.operator == claims.authority
+                        && authority.service_kind == identity.service_kind
+                        && authority.scope_id == claims.service_id
+                });
+        if !authority_allowed {
             return Err(ChainOwnerError::InvalidArgument(
-                "service binding credential does not match service/did/role/scope".into(),
+                "credential authority is not root or an approved platform authority for this service"
+                    .into(),
             ));
         }
-        if registry.used_binding_ids.contains(&claims.binding_id) {
-            return Err(ChainOwnerError::BindingIdReplay);
+        if identity.role_bindings.iter().any(|binding| {
+            binding.verification_method == claims.verification_method
+                && binding.state == ServiceRoleBindingState::Active
+        }) {
+            return Err(ChainOwnerError::InvalidArgument(
+                "verification_method is already an active service role binding".into(),
+            ));
         }
         registry.used_binding_ids.insert(claims.binding_id.clone());
-        let identity = registry.identities.get_mut(service_id).ok_or_else(|| {
-            ChainOwnerError::InvalidArgument(format!("service {service_id} not found"))
-        })?;
-        let binding = ServiceDidBinding {
-            service_id: service_id.to_string(),
-            did: did.to_string(),
+        let binding = ServiceRoleBinding {
+            verification_method: claims.verification_method.clone(),
             role,
-            state: ServiceDidState::Active,
+            scope: claims.scope.clone(),
+            state: ServiceRoleBindingState::Active,
             authority: claims.authority.clone(),
             epoch: claims.epoch,
             valid_from: claims.valid_from,
             valid_until: claims.valid_until,
         };
-        match role {
-            ServiceDidRole::Issuer => {
-                if let Some(previous) = identity.issuer_did.as_mut() {
-                    previous.state = ServiceDidState::Revoked;
-                }
-                identity.issuer_did = Some(binding);
-            }
-            ServiceDidRole::Service => identity.service_dids.push(binding),
-        }
-        Ok(())
+        let identity = registry
+            .identities
+            .get_mut(&claims.service_id)
+            .ok_or_else(|| ChainOwnerError::InvalidArgument("service not found".into()))?;
+        identity.role_bindings.push(binding.clone());
+        Ok(binding)
     }
 
-    async fn revoke_service_did(&self, service_id: &str, did: &str) -> Result<(), ChainOwnerError> {
+    async fn revoke_service_role_binding(
+        &self,
+        service_id: &str,
+        verification_method: &str,
+    ) -> Result<(), ChainOwnerError> {
         let mut registry = self
             .service_registry
             .lock()
@@ -713,21 +747,15 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
         let identity = registry.identities.get_mut(service_id).ok_or_else(|| {
             ChainOwnerError::InvalidArgument(format!("service {service_id} not found"))
         })?;
-        let mut found = false;
-        if let Some(binding) = identity
-            .issuer_did
-            .iter_mut()
-            .chain(identity.service_dids.iter_mut())
-            .find(|binding| binding.did == did && binding.state == ServiceDidState::Active)
-        {
-            binding.state = ServiceDidState::Revoked;
-            found = true;
-        }
-        if !found {
+        let Some(binding) = identity.role_bindings.iter_mut().find(|binding| {
+            binding.verification_method == verification_method
+                && binding.state == ServiceRoleBindingState::Active
+        }) else {
             return Err(ChainOwnerError::InvalidArgument(
-                "service binding not found".into(),
+                "active service role binding not found".into(),
             ));
-        }
+        };
+        binding.state = ServiceRoleBindingState::Revoked;
         Ok(())
     }
 
@@ -740,12 +768,8 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
             ChainOwnerError::InvalidArgument(format!("service {service_id} not found"))
         })?;
         identity.state = ServiceIdentityState::Revoked;
-        for binding in identity
-            .service_dids
-            .iter_mut()
-            .chain(identity.issuer_did.iter_mut())
-        {
-            binding.state = ServiceDidState::Revoked;
+        for binding in &mut identity.role_bindings {
+            binding.state = ServiceRoleBindingState::Revoked;
         }
         Ok(())
     }

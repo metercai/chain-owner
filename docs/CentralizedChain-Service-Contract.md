@@ -206,7 +206,7 @@ Operation names are the names used by the clients: anchor operations
 operations `register_anchor_type`, `register_business_type`; delegated anchoring
 `submit_delegated_anchor`; DID operations `create_did`, `update_did`, `delete_did`;
 service-registry operations `approve_platform_authority`, `register_service`,
-`register_service_did`, `revoke_service_did`, `revoke_service`. Snapshot and restore
+`register_service_role_binding`, `revoke_service_role_binding`, `revoke_service`. Snapshot and restore
 use the admin token, not this signature protocol.
 Service HostBinding operations are `offer_service_host_binding`,
 `issue_service_host_binding` and `revoke_service_host_binding`; Participant HostBinding
@@ -262,8 +262,8 @@ and `timestamp` is the delivery time. Emitted names include `AnchorCreated`,
 `AnchorRevoked`, `AnchorRenewed`, `ParticipantRegistered`, `ParticipantDeactivated`,
 `ParticipantUpdated`, `ControllerDidUpdated`, `OperatorUpdated`,
 `AnchorTypeRegistered`, `BusinessTypeRegistered`, `DidUpdated`, `DidDeleted`,
-`ServiceAuthorityApproved`, `ServiceRegistered`, `ServiceDidRegistered`,
-`ServiceDidRevoked` and `ServiceRevoked`. Events are emitted after successful writes;
+`ServiceAuthorityApproved`, `ServiceRegistered`, `ServiceRoleBindingRegistered`,
+`ServiceRoleBindingRevoked` and `ServiceRevoked`. Events are emitted after successful writes;
 reads, failed writes, snapshots/restores and DID creation do not emit events.
 
 ## 4. API
@@ -481,23 +481,26 @@ the governance proofs above; replay returns 422 `PROOF_REPLAY`.
 | POST | `/services` | root, or approved platform authority for that kind/service | `{service_id, service_kind}` | 201 `ServiceRegistryRecord`; 409 if it exists |
 | GET | `/services/{service_id}` | Public | — | chain-sdk `ServiceIdentity`; 404 |
 | GET | `/services/{service_id}/attested?nonce=<nonce>` | Public | — | `{service_json, proof}`; 404/503 |
-| POST | `/services/{service_id}/dids` | root, or approved platform authority for that service | `{did, role, credential}` | 201 `{"registered":true}` |
-| POST | `/services/{service_id}/dids/{did}/revoke` | root, or approved platform authority for that service | `{}` | 200 |
-| POST | `/platform/service-dids` | Admin bearer token | `{service_id, did, role, claims, authority_proof}` | 201 `{"registered":true}` |
+| POST | `/services/{service_id}/role-bindings` | root, or approved platform authority for that service | `{credential}` | 201 `ServiceRoleBinding` |
+| POST | `/services/{service_id}/role-bindings/{verification_method}/revoke` | root, or approved platform authority for that service | `{}` | 200 |
+| POST | `/platform/service-role-bindings` | Admin bearer token | `{claims, authority_proof}` | 201 `ServiceRoleBinding` |
 | POST | `/services/{service_id}/revoke` | root | `{}` | 200 |
-| GET | `/services/{service_id}/history` | Public | — | `Vec<ServiceDidBinding>` (empty if no history) |
+| GET | `/services/{service_id}/history` | Public | — | `Vec<ServiceRoleBinding>` (empty if no history) |
 
-`credential` is the JSON form of the did-sdk `ServiceIdentityBinding` v1 Provider
-credential; the service verifies its authority/Host proof signatures and validity
-window. Service-registry semantics are in §9.
+`service_id` is a canonical bare `did:web` DID and is immutable after registration.
+`credential` is the JSON form of the did-sdk `ServiceIdentityBinding` Provider credential
+(profile `credential.service-identity-binding/v2`); its claims carry `service_id`,
+`verification_method`, `role`, `scope`, `authority`, `epoch` and validity. The service
+verifies its authority/Host proof signatures and validity window. Service-registry
+semantics are in §9.
 
-`/platform/service-dids` is the post-admin bootstrap path: the caller supplies
+`/platform/service-role-bindings` is the post-admin bootstrap path: the caller supplies
 `ServiceIdentityBindingClaims` (including `issuer_host` = the chain-owner HostRef) and the
 authority-signed proof; the chain-owner process signs the `issuer_host_proof` with its own
 Host and registers the SIB as the root participant. It exists because the Host home is
 exclusive to the chain-owner process; no external helper can produce the Host proof. The
-registration uses the same service/did/authority/Host-currentness checks as
-`/services/{service_id}/dids`.
+registration uses the same service/role-binding/authority/Host-currentness checks as
+`/services/{service_id}/role-bindings`.
 
 ### 4.7 Administration and Observability
 
@@ -869,8 +872,12 @@ strings.
 ## 9. Service Registry Governance
 
 The service is the authoritative registry for service identities. The registry uses
-the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind` and
-`ServiceDidRole`, and did-sdk's `ServiceIdentityBinding` v1 for DID registration.
+the chain-sdk types `ServiceIdentity`, `ServiceRoleBinding`, `ServiceRole`,
+`ServiceRoleBindingState` and `ServiceKind`, and did-sdk's `ServiceIdentityBinding`
+v2 Provider credential for role-binding registration. A ServiceID is a stable,
+canonical, bare `did:web` DID; its role bindings are keyed by the full
+`verification_method` DID URL in that ServiceID's DID document, and never stored as
+separate DIDs.
 
 - `POST /service-authorities` approves a platform authority keyed by operator SS58.
   The operator must already resolve to an active participant with a matching
@@ -886,38 +893,43 @@ the chain-sdk types `ServiceIdentity`, `ServiceDidBinding`, `ServiceKind` and
   use additionally requires an active participant HostBinding.
 - An active authority is scoped by its `service_kind` and `scope_id`. Root may perform
   all service-registry operations. A platform authority may register a service only
-  for its matching kind and service id, and may register/revoke service DIDs only for
+  for its matching kind and service id, and may register/revoke role bindings only for
   that service.
-- A service is registered with `service_id` and `service_kind`; registering an existing
-  id is 409. Revoking a service marks the service and all its bindings revoked; there
-  is no delete or restore-service operation.
-- Service DID registration verifies the `ServiceIdentityBinding` v1 authority and
+- A service is registered with a canonical bare `did:web` `service_id` and
+  `service_kind`; non-canonical/duplicate ids are rejected. An initial ServiceIdentity
+  has an empty `role_bindings` list and cannot sign until at least one active role
+  binding exists. `service_id` is immutable; changing the domain/path is a new
+  ServiceIdentity.
+- Role binding registration verifies the `ServiceIdentityBinding` v2 authority and
   issuer Host proofs and validity window, requires the service to be active, and
   requires the credential authority to be the acting operator (or, for root, the acting
   operator or an approved authority for that service). The credential's `service_id`,
-  `subject_did`, `binding_target`, `scope_kind` and `scope_id` must match the
-  path/body service, DID, role and service kind; `authority_kind` must be
-  `chain_account`. The credential `roles` must include `issuer` for an issuer binding
-  and `service` for a service binding; a missing role is 422
-  `INVALID_SERVICE_BINDING`.
-  `binding_id` must be non-empty and globally single-use; reuse is 409
-  `BINDING_ID_REPLAY`. The credential `epoch` is currently advisory and is not used to
-  reject an otherwise valid registration. `ServiceDidRole::Issuer` replaces the current
-  issuer binding (the previous one is recorded revoked); `ServiceDidRole::Service` adds
-  a service binding. When `[host_bindings].enabled` is true, the service must have at
-  least one active Service PrincipalHostBinding (`409 SERVICE_HOST_BINDING_REQUIRED`
-  otherwise), and the credential `issuer_host` must name a current HostIdentityAnchor
-  whose HostDID/HostKeyBinding hash/generation match the credential (`409
+  `verification_method`, `role` and `scope` must match; `authority_kind` must be
+  `chain_account`. `role` is `service` (scope must be absent) or `issuer` (scope must
+  be non-empty). `binding_id` must be non-empty and globally single-use; reuse is 409
+  `BINDING_ID_REPLAY`.
+  Before storing the binding the service resolves the live did:web document through
+  the same hardened resolver used for controller proofs and checks `document.id ==
+  service_id`, the method exists, its `controller == service_id`, and it is in
+  `authentication` for `service` or `assertionMethod` for `issuer`. Any resolution or
+  validation failure rejects the registration (422 `INVALID_SERVICE_BINDING`) without
+  storing a binding. The service stores role bindings only, never did:web documents.
+  When `[host_bindings].enabled` is true, the service must have at least one active
+  Service PrincipalHostBinding (`409 SERVICE_HOST_BINDING_REQUIRED` otherwise), and
+  the credential `issuer_host` must name a current HostIdentityAnchor whose
+  HostDID/HostKeyBinding hash/generation match the credential (`409
   HOST_IDENTITY_REQUIRED` or `409 HOST_IDENTITY_NOT_CURRENT`). The production
   profile requires both [host].enabled and [host_bindings].enabled.
-- An active duplicate DID binding is 409 `DID_ALREADY_BOUND`. Revoking a service DID
+- Multiple active bindings with the same role/scope are allowed when they differ
+  by `verification_method` (key-rotation overlap). Re-registering an already active
+  verification method is 409 `ROLE_BINDING_ALREADY_ACTIVE`. Revoking a role binding
   revokes one active binding and records it in history; if none is active the route
-  returns 404 `SERVICE_BINDING_NOT_FOUND`. Service revocation marks the service and
-  current bindings revoked without adding new history entries.
+  returns 404 `SERVICE_ROLE_BINDING_NOT_FOUND`. Service revocation marks the service
+  and current bindings revoked without adding new history entries.
 - `GET /services/{service_id}/history` returns the ordered binding history for the
-  service, or an empty array when no history is stored. Registrations, revocations and
-  issuer replacements are appended as binding snapshots. The route does not return a
-  404 for an unknown service.
+  service, or an empty array when no history is stored. Registrations and revocations
+  are appended as binding snapshots. The route does not return a 404 for an unknown
+  service.
 
 ## 10. Boundaries and Current Limits
 

@@ -66,6 +66,15 @@ impl AppState {
         Self::build_with_controller_resolver(config, Arc::new(resolver), host_authority)
     }
 
+    /// Build the state with an injected did:web resolver and an optional Host identity.
+    pub fn new_with_controller_resolver_and_host_authority(
+        config: ServiceConfig,
+        controller_resolver: Arc<dyn ControllerDidResolver>,
+        host_authority: Option<Arc<HostAuthority>>,
+    ) -> Result<Arc<Self>, ApiError> {
+        Self::build_with_controller_resolver(config, controller_resolver, host_authority)
+    }
+
     fn build_with_controller_resolver(
         config: ServiceConfig,
         controller_resolver: Arc<dyn ControllerDidResolver>,

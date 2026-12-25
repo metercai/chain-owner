@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 pub use crate::authority::AuthorityDelegation;
 pub use chain_sdk::did_sdk::ServiceIdentityBinding;
 pub use chain_sdk::{
-    AnchorRecord, AnchorType, BusinessType, ChainRole, ParticipantRecord, ServiceDidBinding,
-    ServiceDidRole, ServiceIdentity, ServiceKind,
+    AnchorRecord, AnchorType, BusinessType, ChainRole, ParticipantRecord, ServiceIdentity,
+    ServiceKind, ServiceRole, ServiceRoleBinding, ServiceRoleBindingState,
 };
 
 /// Chain-owner identity: `controller_did` (identity) + `operator` (executor).
@@ -211,8 +211,8 @@ pub struct ServiceRegistryRecord {
     pub service_kind: ServiceKind,
     /// Service state.
     pub state: chain_sdk::ServiceIdentityState,
-    /// Current issuer DID, if any.
-    pub issuer_did: Option<String>,
+    /// Current role/scope bindings keyed by full verification method DID URL.
+    pub role_bindings: Vec<ServiceRoleBinding>,
 }
 
 /// Public status of a chain-owner issued authority HostBinding record.

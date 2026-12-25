@@ -8,7 +8,7 @@ use chain_sdk::did_sdk::host::{
     HostIdentityAnchor, HostIdentityStatus, HostIdentityStatusKind, HostKeyBinding,
     PrincipalHostBinding,
 };
-use chain_sdk::{AnchorRecord, AnchorSubject, AnchorType, ServiceDidState, ServiceKind};
+use chain_sdk::{AnchorRecord, AnchorSubject, AnchorType, ServiceKind};
 
 use crate::state::State;
 
@@ -23,27 +23,13 @@ pub struct HostAuthorityIssuers {
 
 impl HostAuthorityIssuers {
     /// Build the authority sets from active service issuer bindings at `now`.
-    pub fn from_state(state: &State, now: u64) -> Self {
+    pub fn from_state(state: &State, _now: u64) -> Self {
         let mut issuers = Self::default();
         for identity in state.service_identities.values() {
             if identity.state != chain_sdk::ServiceIdentityState::Active {
                 continue;
             }
             issuers.active_services.insert(identity.service_id.clone());
-            let Some(issuer) = identity.issuer_did.as_ref() else {
-                continue;
-            };
-            if issuer.state != ServiceDidState::Active || !issuer.is_valid_at(now) {
-                continue;
-            }
-            match identity.service_kind {
-                ServiceKind::BaseGateway | ServiceKind::AdvancedPlatform => {
-                    issuers.address.insert(issuer.did.clone());
-                }
-                ServiceKind::ChainOwner => {
-                    issuers.service.insert(issuer.did.clone());
-                }
-            }
         }
         for (participant_id, participant) in &state.participants {
             if participant.active {
@@ -56,6 +42,26 @@ impl HostAuthorityIssuers {
     /// Add the chain-owner service's own HostBinding authority key for Service subjects.
     pub fn allow_service_authority(&mut self, issuer_did: impl Into<String>) {
         self.service.insert(issuer_did.into());
+    }
+
+    /// Allow a did:key derived from an active ServiceID issuer verification method.
+    ///
+    /// BaseGateway/AdvancedPlatform issuer methods authorize address HostBindings; a ChainOwner
+    /// issuer method authorizes Service subjects.
+    pub fn allow_issuer_did_key(
+        &mut self,
+        service_kind: ServiceKind,
+        issuer_did_key: impl Into<String>,
+    ) {
+        let issuer_did_key = issuer_did_key.into();
+        match service_kind {
+            ServiceKind::BaseGateway | ServiceKind::AdvancedPlatform => {
+                self.address.insert(issuer_did_key);
+            }
+            ServiceKind::ChainOwner => {
+                self.service.insert(issuer_did_key);
+            }
+        }
     }
 
     /// Whether the binding's issuer may sign for its subject kind and current subject state.

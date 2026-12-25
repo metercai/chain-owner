@@ -19,12 +19,12 @@ use chain_owner_sdk::{
     },
     proof::{build_controller_did_proof, build_operator_rotation_proof, build_registration_proof},
 };
-use chain_sdk::MockState;
 use chain_sdk::did_sdk::DelegationAuthorization;
 use chain_sdk::keyvault_core::{
     KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
     signing_input::{controller_did_rotation_v1, delegation_authorization_v1},
 };
+use chain_sdk::{DidDocument, MockState, VerificationMethod};
 
 const ALICE: &str = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
 const VC_HASH: &str = "blake2b:0000000000000000000000000000000000000000000000000000000000000000";
@@ -129,17 +129,32 @@ impl TestControllerResolver {
 
 #[async_trait]
 impl ControllerDidResolver for TestControllerResolver {
-    async fn authorized_signer_dids(
-        &self,
-        controller_did: &str,
-    ) -> Result<Vec<String>, ChainOwnerError> {
-        Ok(self
+    async fn resolve_document(&self, controller_did: &str) -> Result<DidDocument, ChainOwnerError> {
+        let signers = self
             .allowed
             .lock()
             .unwrap()
             .get(controller_did)
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_default();
+        let mut document = DidDocument {
+            id: controller_did.to_string(),
+            verification_methods: Vec::new(),
+            authentication: Vec::new(),
+            assertion_method: Vec::new(),
+        };
+        for (index, signer) in signers.iter().enumerate() {
+            let public = chain_sdk::keyvault_core::crypto::decode_did_key_pubkey(signer)
+                .map_err(|error| ChainOwnerError::DidWebResolution(error.to_string()))?;
+            let id = format!("{controller_did}#key-{index}");
+            document.verification_methods.push(VerificationMethod {
+                id: id.clone(),
+                controller: controller_did.to_string(),
+                public_key_bytes: public.to_vec(),
+            });
+            document.authentication.push(id);
+        }
+        Ok(document)
     }
 }
 
