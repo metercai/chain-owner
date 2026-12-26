@@ -293,18 +293,18 @@ async fn mock_service_registry_admin_flow() {
 
     // Only a canonical bare did:web ServiceID can be registered.
     assert!(
-        sdk.register_service("service:base", ServiceKind::BaseGateway)
+        sdk.register_service("service:base", None, ServiceKind::BaseGateway)
             .await
             .is_err()
     );
     assert!(
-        sdk.register_service(&format!("{SERVICE_ID}#x"), ServiceKind::BaseGateway)
+        sdk.register_service(&format!("{SERVICE_ID}#x"), None, ServiceKind::BaseGateway)
             .await
             .is_err()
     );
 
     let service: ServiceRegistryRecord = sdk
-        .register_service(SERVICE_ID, ServiceKind::BaseGateway)
+        .register_service(SERVICE_ID, None, ServiceKind::BaseGateway)
         .await
         .unwrap();
     assert_eq!(service.service_id, SERVICE_ID);
@@ -352,7 +352,7 @@ async fn mock_service_registry_admin_flow() {
     )
     .unwrap();
     missing_sdk
-        .register_service(SERVICE_ID, ServiceKind::BaseGateway)
+        .register_service(SERVICE_ID, None, ServiceKind::BaseGateway)
         .await
         .unwrap();
     let credential = issue_binding(

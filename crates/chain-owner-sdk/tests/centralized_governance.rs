@@ -539,11 +539,7 @@ async fn participant_host_binding_authority_requests_are_signed_and_parsed() {
 
     let (sdk, _, public) = sdk(&server).await;
     let offered = sdk
-        .offer_participant_host_binding(
-            1,
-            &claims.host_id,
-            &claims.initial_host_key_binding_hash,
-        )
+        .offer_participant_host_binding(1, &claims.host_id, &claims.initial_host_key_binding_hash)
         .await
         .unwrap();
     assert_eq!(offered, claims);

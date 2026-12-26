@@ -436,10 +436,12 @@ impl ServiceRegistryAdmin for CentralizedChainOwnerSdk {
     async fn register_service(
         &self,
         service_id: &str,
+        service_name: Option<&str>,
         service_kind: ServiceKind,
     ) -> Result<ServiceRegistryRecord, ChainOwnerError> {
         let body = RegisterServiceBody {
             service_id: service_id.to_string(),
+            service_name: service_name.map(str::to_string),
             service_kind,
         };
         let response = self

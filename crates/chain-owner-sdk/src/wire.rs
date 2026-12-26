@@ -124,6 +124,9 @@ pub struct RegisterServiceAuthorityBody {
 pub struct RegisterServiceBody {
     /// Stable ServiceID.
     pub service_id: String,
+    /// Optional human-readable display name (not an authorization input).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_name: Option<String>,
     /// Service kind.
     pub service_kind: ServiceKind,
 }

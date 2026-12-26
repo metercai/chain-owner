@@ -42,8 +42,9 @@ use chain_sdk::keyvault_core::crypto::encode_did_key;
 use chain_sdk::keyvault_core::signing_input::host_identity_status_v1;
 use chain_sdk::{
     AnchorProfileClass, AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor,
-    DidRecord, EventData, ParticipantRecord, ServiceIdentity, ServiceIdentityState, ServiceKind,
-    ServiceRole, ServiceRoleBinding, ServiceRoleBindingState, verify_did_key_signature,
+    AttestedServiceHostBinding, DidRecord, EventData, ParticipantRecord,
+    ServiceHostBindingEvidence, ServiceIdentity, ServiceIdentityState, ServiceKind, ServiceRole,
+    ServiceRoleBinding, ServiceRoleBindingState, verify_did_key_signature,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -165,6 +166,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/services", post(register_service))
         .route("/services/{service_id}", get(get_service))
         .route("/services/{service_id}/attested", get(get_service_attested))
+        .route(
+            "/services/{service_id}/host-bindings/{host_id}/attested",
+            get(get_service_host_binding_attested),
+        )
         .route(
             "/services/{service_id}/role-bindings",
             post(register_service_role_binding),
@@ -1845,6 +1850,7 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
                     service_id.clone(),
                     ServiceIdentity {
                         service_id: service_id.clone(),
+                        service_name: Some("chain-owner".into()),
                         service_kind: ServiceKind::ChainOwner,
                         role_bindings: Vec::new(),
                         state: ServiceIdentityState::Active,
@@ -3758,11 +3764,17 @@ fn active_participant_host_binding_claims(
     })
 }
 
-fn active_service_host_binding_exists(state: &ServiceState, service_id: &str, now: u64) -> bool {
+fn active_service_host_binding_exists(
+    state: &ServiceState,
+    service_id: &str,
+    host: &HostRef,
+    now: u64,
+) -> bool {
     state.host_bindings.values().any(|record| {
         if record.state != "active"
             || record.subject_kind != "service"
             || record.subject_id != service_id
+            || record.host_id != host.host_id
             || record
                 .valid_until
                 .is_some_and(|valid_until| valid_until < now)
@@ -3773,6 +3785,8 @@ fn active_service_host_binding_exists(state: &ServiceState, service_id: &str, no
             claims.is_active_at(now)
                 && claims.subject_kind == "service"
                 && claims.subject_id == service_id
+                && claims.host_id == host.host_id
+                && claims.initial_host_key_binding_hash == host.host_key_binding_hash
         })
     })
 }
@@ -3813,6 +3827,7 @@ fn platform_authority_allowed(
 fn registry_record(identity: &ServiceIdentity) -> ServiceRegistryRecord {
     ServiceRegistryRecord {
         service_id: identity.service_id.clone(),
+        service_name: identity.service_name.clone(),
         service_kind: identity.service_kind,
         state: identity.state,
         role_bindings: identity.role_bindings.clone(),
@@ -3973,6 +3988,10 @@ async fn register_service(
     let request: RegisterServiceBody = parse_body(&body)?;
     chain_sdk::validate_service_id(&request.service_id)
         .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_ID", error.to_string()))?;
+    if let Some(name) = request.service_name.as_deref() {
+        chain_sdk::validate_service_name(name)
+            .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_NAME", error.to_string()))?;
+    }
     let root = is_root_actor(&state, &actor);
     let snapshot = state.snapshot().await;
     if !root
@@ -3999,6 +4018,7 @@ async fn register_service(
             }
             let identity = ServiceIdentity {
                 service_id: service_id.clone(),
+                service_name: request.service_name.clone(),
                 service_kind,
                 role_bindings: Vec::new(),
                 state: ServiceIdentityState::Active,
@@ -4132,10 +4152,10 @@ async fn register_service_role_binding_with_actor(
         ));
     }
     if state.config.host_bindings.enabled {
-        if !active_service_host_binding_exists(&snapshot, service_id, now) {
+        if !active_service_host_binding_exists(&snapshot, service_id, &claims.issuer_host, now) {
             return Err(ApiError::conflict(
                 "SERVICE_HOST_BINDING_REQUIRED",
-                "service has no active Service PrincipalHostBinding",
+                "issuer Host has no active Service HostBinding for this service and HostKeyBinding hash",
             ));
         }
         let current = current_host_anchor(&snapshot, &claims.issuer_host.host_id)
@@ -4476,6 +4496,76 @@ async fn get_service_attested(
         attest_record(signer, SERVICE_ATTESTATION_DOMAIN, &nonce, service).await?;
     Ok(Json(AttestedService {
         service_json,
+        proof,
+    }))
+}
+
+/// `GET /services/{service_id}/host-bindings/{host_id}/attested` — signed active HostBinding
+/// evidence for the exact current HostRef. The query never returns an unchecked boolean; the
+/// chain-sdk consumer verifies this proof against its Host trust roots.
+async fn get_service_host_binding_attested(
+    State(state): ApiState,
+    Path((service_id, host_id)): Path<(String, String)>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<AttestedServiceHostBinding>, ApiError> {
+    let nonce = attestation_nonce(&query)?;
+    let signer = require_attestation(&state)?;
+    let snapshot = state.snapshot().await;
+    let now = now_unix();
+    let current = current_host_anchor(&snapshot, &host_id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::not_found("HOST_IDENTITY_REQUIRED", "host identity is not anchored")
+        })?;
+    let host_status = currentness_status(&current, now).map_err(ApiError::internal)?;
+    if host_status.status != HostIdentityStatusKind::Active {
+        return Err(ApiError::not_found(
+            "HOST_IDENTITY_NOT_CURRENT",
+            "host identity is not active",
+        ));
+    }
+    let evidence = snapshot
+        .host_bindings
+        .values()
+        .filter(|record| {
+            record.state == "active"
+                && record.subject_kind == "service"
+                && record.subject_id == service_id
+                && record.host_id == host_id
+        })
+        .find_map(|record| {
+            let claims: HostBindingClaims = serde_json::from_str(&record.claims_json).ok()?;
+            if claims.host_id != host_id
+                || claims.subject_kind != "service"
+                || claims.subject_id != service_id
+                || claims.initial_host_key_binding_hash != host_status.host_key_binding_hash
+                || !claims.is_active_at(now)
+            {
+                return None;
+            }
+            Some(ServiceHostBindingEvidence {
+                service_id: service_id.clone(),
+                host_id: host_id.clone(),
+                host_key_binding_hash: host_status.host_key_binding_hash.clone(),
+                binding_hash: record.binding_hash.clone(),
+                valid_until: record.valid_until,
+            })
+        })
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "SERVICE_HOST_BINDING_NOT_ACTIVE",
+                "no active Service HostBinding for this service and current HostRef",
+            )
+        })?;
+    let (binding_json, proof) = attest_record(
+        signer,
+        "ServiceHostBindingAttestation-v1",
+        &nonce,
+        &evidence,
+    )
+    .await?;
+    Ok(Json(AttestedServiceHostBinding {
+        binding_json,
         proof,
     }))
 }

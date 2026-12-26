@@ -599,10 +599,15 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
     async fn register_service(
         &self,
         service_id: &str,
+        service_name: Option<&str>,
         service_kind: ServiceKind,
     ) -> Result<ServiceRegistryRecord, ChainOwnerError> {
         chain_sdk::validate_service_id(service_id)
             .map_err(|error| ChainOwnerError::InvalidArgument(error.to_string()))?;
+        if let Some(name) = service_name {
+            chain_sdk::validate_service_name(name)
+                .map_err(|error| ChainOwnerError::InvalidArgument(error.to_string()))?;
+        }
         let mut registry = self
             .service_registry
             .lock()
@@ -614,6 +619,7 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
         }
         let identity = ServiceIdentity {
             service_id: service_id.to_string(),
+            service_name: service_name.map(str::to_string),
             service_kind,
             role_bindings: Vec::new(),
             state: ServiceIdentityState::Active,
@@ -623,6 +629,7 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
             .insert(service_id.to_string(), identity.clone());
         Ok(ServiceRegistryRecord {
             service_id: identity.service_id,
+            service_name: identity.service_name,
             service_kind: identity.service_kind,
             state: identity.state,
             role_bindings: identity.role_bindings,

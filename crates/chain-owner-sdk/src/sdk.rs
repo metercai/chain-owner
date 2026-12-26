@@ -32,6 +32,7 @@ pub trait ServiceRegistryAdmin: Send + Sync {
     async fn register_service(
         &self,
         service_id: &str,
+        service_name: Option<&str>,
         service_kind: chain_sdk::ServiceKind,
     ) -> Result<ServiceRegistryRecord, ChainOwnerError>;
 
