@@ -39,7 +39,7 @@ pub struct ServiceConfig {
     pub admin_token: Option<String>,
     /// Delegated-anchor issuer policy.
     pub policy: PolicySection,
-    /// G8 service attestation signer.
+    /// chain-owner service attestation signer.
     pub attestation: AttestationSection,
     /// Chain-owner service's own process Host identity.
     pub host: HostSection,

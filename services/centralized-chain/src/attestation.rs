@@ -1,4 +1,4 @@
-//! G8 service attestation signer (Ed25519; seed or KeyVault-backed).
+//! chain-owner service attestation signer (Ed25519; seed or KeyVault-backed).
 
 use std::sync::Arc;
 

@@ -30,7 +30,7 @@ pub struct AppState {
     pub audit_head: RwLock<String>,
     /// Process start time.
     pub started_at: u64,
-    /// G8 service attestation signer; `None` when not configured.
+    /// chain-owner service attestation signer; `None` when not configured.
     pub attestation: Option<AttestationSigner>,
     /// did:web controller resolver used for governance proof key binding.
     pub controller_resolver: Arc<dyn ControllerDidResolver>,
