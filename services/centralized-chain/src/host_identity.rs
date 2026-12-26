@@ -139,9 +139,12 @@ pub fn current_host_anchor(
     state: &State,
     host_id: &str,
 ) -> Result<Option<CurrentHostAnchor>, String> {
-    let Some(record) = state
-        .anchors
-        .values()
+    let Some(candidate_ids) = state.anchor_ids_for_subject(host_id) else {
+        return Ok(None);
+    };
+    let Some(record) = candidate_ids
+        .iter()
+        .filter_map(|anchor_id| state.anchors.get(anchor_id))
         .filter(|anchor| {
             anchor.anchor_type == AnchorType::HostIdentityAnchor
                 && matches!(
