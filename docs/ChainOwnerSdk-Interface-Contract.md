@@ -7,13 +7,14 @@
 | Dependencies | `chain-sdk` v0.7.0; `did-sdk` v0.7.0 (including its `keyvault-core` module) is reached only through `chain-sdk` re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
 | Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) is authoritative for the cross-contract concepts of Principal, Key, Role, Credential, Anchor, VC and Proof. This contract remains authoritative for the chain-owner-sdk interface. |
+| Baseline | **v0.7.0, 2026-12-26 v8 baseline** — HostID = HostDID = Ed25519 did:key; HostRef = host_id + host_key_binding_hash; Host-signed `host-trust-roots`; ServiceID = did:web with ServiceRoleBinding and live Service HostBinding; HostLicense v2. Baseline reference: `2026-12-24-did-sdk-store-and-verification-foundation.md` §0.1 (2026-12-26 v8 amendment); execution evidence: `2026-12-25-did-sdk-v8-execution-status.md`. |
 
 **Trust-model position.** A participant is a Principal identified by `participant_id`; its
 `controller_did` and `operator` (SS58) are current key expressions used in different Roles.
 `root` and `platform authority` are Roles, not additional Principal types. Governance proof
 envelopes, operator/controller signatures and platform-authority delegation signatures are
-Proofs carried by credentials/requests; they are not themselves Credentials. The independent G8
-signer belongs to the centralized service and is not an `OwnerKeys` key.
+Proofs carried by credentials/requests; they are not themselves Credentials. The independent
+anchor proof signer belongs to the centralized service and is not an `OwnerKeys` key.
 
 ## 1. Position and Boundaries
 
@@ -35,8 +36,9 @@ The crate does not:
 - define HTTP routes, or own request authentication, persistence, audit, events,
   snapshots, service state or process lifecycle;
 - duplicate chain access or add governance methods to `chain_sdk::ChainSdk`;
-- own the anchor-attestation (G8) signer, endpoint or trust root. Those belong to the
-  centralized service; `OwnerKeys` has no attestation key.
+- own the anchor proof signer, endpoint or trust roots. Signing belongs to the centralized
+  service and trust roots belong to each verifying Host's signed `host-trust-roots` document;
+  `OwnerKeys` has no anchor proof signing key.
 
 Layering:
 
@@ -49,13 +51,13 @@ crate or of the centralized service's architecture. Types are consumed through
 `chain_sdk::did_sdk` / `chain_sdk::keyvault_core` and re-exported by this crate.
 The only governance backends are Mock and Centralized; there is no Chain backend.
 
-chain-owner-sdk v0.6.0 pins chain-sdk v0.6.0 / did-sdk v0.7.0 (development pin). The
-chain-owner anchor types (`AnchorRecord`, `AnchorType`, `BusinessType`) and governance
-proof formats are unchanged by the 0.6.0 dependency updates; 0.6.0 adds host-binding and
-platform-authority governance support. ServiceDID / IssuerDID
-registration now uses did-sdk `ServiceIdentityBinding` v1; did-sdk v0.6.0 models
-ServiceDID / IssuerDID self identities with a stable ServiceID; this crate does not
-manage local self-identity state.
+chain-owner-sdk v0.7.0 pins chain-sdk v0.7.0 / did-sdk v0.7.0. The 2026-12-26 v8 baseline
+adds did:web ServiceID role bindings (`ServiceRoleBinding`; credential profile
+`credential.service-identity-binding/v2`), Service/Participant HostBinding administration,
+the attested Service HostBinding read, optional display metadata `service_name`, and
+HostID = HostKey did:key HostRef handling. did-sdk v0.7.0 has HostRuntime/HostContext
+(HostState v2, HostKeyBinding v2, HostExecutionProof v2, `host-trust-roots`) and no
+`SelfIdentity`; this crate does not manage local Host identity state.
 
 The SDK defines governance operations and rules. The host service defines transport,
 HTTP request authentication, persistence, audit, events, snapshots, permissions and
@@ -119,6 +121,7 @@ pub trait ServiceRegistryAdmin: Send + Sync {
     async fn register_service(
         &self,
         service_id: &str,
+        service_name: Option<&str>,
         service_kind: chain_sdk::ServiceKind,
     ) -> Result<ServiceRegistryRecord, ChainOwnerError>;
 
@@ -143,7 +146,6 @@ pub trait ServiceRegistryAdmin: Send + Sync {
         service_id: &str,
         host_id: &str,
         initial_host_key_binding_hash: &str,
-        initial_hkb_generation: u64,
     ) -> Result<HostBindingClaims, ChainOwnerError>;
 
     async fn issue_service_host_binding(
@@ -167,7 +169,6 @@ pub trait ServiceRegistryAdmin: Send + Sync {
         participant_id: u32,
         host_id: &str,
         initial_host_key_binding_hash: &str,
-        initial_hkb_generation: u64,
     ) -> Result<HostBindingClaims, ChainOwnerError>;
 
     async fn issue_participant_host_binding(
@@ -386,6 +387,7 @@ pub struct ServiceAuthorityRecord {
 
 pub struct ServiceRegistryRecord {
     pub service_id: String,
+    pub service_name: Option<String>,
     pub service_kind: ServiceKind,
     pub state: chain_sdk::ServiceIdentityState,
     pub role_bindings: Vec<ServiceRoleBinding>,
@@ -420,11 +422,11 @@ pub struct OwnerKeys {
 }
 ```
 
-- `OwnerKeys::new` validates both KeyId namespaces without loading key material: `chain-account/` for the operator, and `participant-did/` or `issuer-did/` for the participant DID key (matching chain-sdk). did-sdk v0.6.0 adds `KeyNamespace::HostDid` (`host-did/`); it is not a chain-owner key namespace and `OwnerKeys` does not accept it.
+- `OwnerKeys::new` validates both KeyId namespaces without loading key material: `chain-account/` for the operator, and `participant-did/` or `issuer-did/` for the participant DID key (matching chain-sdk). Host identity is not an `OwnerKeys` concern: v8 HostID is the HostKey's Ed25519 did:key under did-sdk HostRuntime/HostContext, and there is no `host-did/` or HostDID-generation namespace in this crate.
 - `sign_extrinsic` signs governance HTTP/extrinsic payloads with the chain-account key.
 - `sign_owner_assertion` signs chain-owner `did:web` assertions with the
   participant-did key.
-- The owner's attestation key is not here; G8 attestation signing is service-owned.
+- The owner's anchor proof signing key is not here; anchor proof signing is service-owned.
   Service/issuer identity keys are managed by `chain-sdk`, not by this crate.
 
 ### 3.5 Configuration
@@ -441,7 +443,6 @@ pub struct OwnerKeys {
 | `centralized_endpoint` | Service base URL for Centralized mode |
 | `chain_endpoint`, `require_finalized_node` | Passed to the wrapped `chain-sdk` configuration |
 | `cache_ttl_secs` | Wrapped `chain-sdk` anchor cache TTL |
-| `attestation_trust_root` | Optional pinned G8 signer `did:key` for verified reads in the wrapped `chain-sdk`; not read from `/health` |
 | `policy` | Delegated-anchor `IssuerPolicy` |
 | `resolved_password` | Resolved keystore password; never serialized or logged |
 
@@ -450,13 +451,14 @@ pub struct OwnerKeys {
 > `CHAIN_OWNER_*` environment variables > TOML > defaults. `load_default` reads
 `CHAIN_OWNER_CONFIG_FILE`, or `./chain-owner-sdk.toml`.
 
-`attestation_trust_root` is configured out-of-band (`[chain_owner_sdk.chain_sdk]
-attestation_trust_root` or `CHAIN_OWNER_ATTESTATION_TRUST_ROOT`). If set, it must be
-an Ed25519 `did:key`; it is passed to the wrapped `chain-sdk` and makes its verified
-anchor reads fail closed on signer mismatch. The service `/health` value is
-discovery data and must never be trusted as a root automatically. The same G8 signer
-root is used by chain-sdk `v0.6.0` for participant and service attestation
-verification (CS-2).
+`ChainOwnerConfig` has no `attestation_trust_root` field and the wrapped chain-sdk has no
+scalar trust-root setting. Anchor proof trust roots come only from the verifying Host's signed
+`host-trust-roots` document (did-sdk HostScope). The service `/health` value is discovery data
+and must never be trusted as a root automatically. If an SDK method returns a `ServiceIdentity`,
+that record is unsigned discovery unless the caller separately obtained attested evidence:
+authorization checks must use chain-sdk `service_identity_attested` with explicit
+`AnchorProofRoots` and did-sdk verification, or `ServiceSigner` (which requires roots, expected
+authority, a positive minimum epoch and a `HostRef` for every sign).
 
 `IssuerPolicy { allow_all_issuers, allowed_vc_types }`: when `allow_all_issuers` is
 true any VC type is allowed; otherwise only listed VC types are allowed. The policy
@@ -474,6 +476,7 @@ The default clock-skew constant is `DEFAULT_MAX_CLOCK_SKEW_SECS = 300`.
 | `Service { status, code, message }` | Centralized service returned a structured error |
 | `NotChainOwner` | Caller/target is not an authorized `ChainOwner` |
 | `InvalidDidSignature(String)` | DID proof/signature failure |
+| `DidWebResolution(String)` | did:web controller/service document resolution failed |
 | `InvalidOperatorSignature(String)` | Operator proof/signature failure |
 | `InvalidDelegationSignature(String)` | Delegation authorization failure |
 | `InvalidAuthorityDelegation(String)` | AuthorityDelegation v2 root/proof/mode/participant failure |
@@ -488,6 +491,7 @@ The default clock-skew constant is `DEFAULT_MAX_CLOCK_SKEW_SECS = 300`.
 | `ProofExpired` | Proof timestamp outside the accepted window |
 | `ProofReplay` | A governance proof/authorization was already consumed (service or host-provided proof store) |
 | `BindingIdReplay` | A service binding credential `binding_id` was already consumed |
+| `InvalidServiceRoleBinding(String)` | ServiceID role binding or did:web document validation failed |
 | `Unsupported(String)` | Operation unsupported by the current backend; also used by the embedded engine's `sign_owner_assertion` |
 | `ConfigError(String)` | Invalid configuration |
 | `SigningFailed(String)` | KeyVault/signing failure |
@@ -598,7 +602,9 @@ controller DID.
 
 ### 4.4 Service-registry authority
 
-`ServiceRegistryAdmin` governs ServiceIDs and their ServiceDID/IssuerDID bindings.
+`ServiceRegistryAdmin` governs ServiceIDs, their role bindings (`ServiceRoleBinding`) and
+Service/Participant HostBindings. `register_service` takes a canonical bare did:web `service_id`,
+an optional display-only `service_name` and `service_kind`.
 Root approves a platform authority with an `AuthorityDelegation` v2 `platform_record`
 credential. The claims name the root/governance SS58 issuer, the delegate operator SS58,
 the stable `delegate_participant_id`, `service_kind`, `scope_id` and the issuer Host;
@@ -624,7 +630,7 @@ consumes `binding_id` durably and globally across all services and restarts.
 
 A `ServiceIdentityBinding` (profile `credential.service-identity-binding/v2`) is a
 did-sdk Provider credential whose claims carry `binding_id`, `service_id`,
-`verification_method`, `role`, `scope`, `authority_kind`, `authority`, validity, `epoch`
+`verification_method`, `role`, `scope`, `authority_kind`, `authority`, `issued_at`, validity, `epoch`
 and `issuer_host`; proofs cover the chain-account authority and issuer Host execution.
 `role` is `service` (scope absent) or `issuer` (scope non-empty); `binding_id` is
 single-use. Several active bindings may share a role/scope when they differ by
@@ -633,10 +639,11 @@ method is rejected. `ServiceRoleBinding` records the binding; a service identity
 returned as the chain-sdk `ServiceIdentity`; `ServiceRegistryRecord` is the summary
 returned by registration. History and revocation are host-service concerns. The
 chain-owner verifier checks authority role and credential format; when
-`[host_bindings].enabled`, it also requires an active Service PrincipalHostBinding for
-the service and a current HostIdentityAnchor for the credential's `issuer_host`
-HostDID/HostKeyBinding pin. The production profile requires `[host].enabled` and
-`[host_bindings].enabled`.
+`[host_bindings].enabled`, it also requires an active Service HostBinding for the
+credential's exact `issuer_host` (its host_id plus current `host_key_binding_hash`) and a
+current active HostIdentityAnchor for that HostID/HKB hash. It does not accept merely any
+HostBinding of the service. The role binding itself has no host field. The production
+profile requires `[host].enabled` and `[host_bindings].enabled`.
 
 Here `service_id` is the stable `did:web` Service identifier; its role bindings are
 verification-method DID URLs, while service-registry records are authority state and
@@ -693,10 +700,13 @@ and `chain_owner_sdk::HostBindingStatus` (`ServiceHostBindingStatus` remains a t
 
 - No VC storage, HTTP endpoints, service persistence, audit, events, snapshots or
   process lifecycle.
-- No anchor-attestation signing or trust-root handling. The G8 signer is service-owned.
-- This crate does not add participant/service attestation verification; the centralized
-  service signs such records and chain-sdk `v0.6.0` consumes them in its verification
-  paths. `ServiceRegistryAdmin::service_identity` remains an unsigned discovery read.
+- No anchor proof signing or trust-root handling. Anchor proof signing is service-owned; trust
+  roots come from each verifying Host's signed `host-trust-roots` document.
+- This crate adds no participant/service attestation verification; the centralized service
+  signs such records and chain-sdk `v0.7.0` returns raw attested evidence. Callers must verify
+  it with did-sdk `AnchorVerifier` against `AnchorProofRoots` (or use chain-sdk
+  `ServiceSigner`, which enforces it per sign). `ServiceRegistryAdmin::service_identity` remains
+  an unsigned discovery read.
 - No Chain backend in the current crate.
 - Mock service-registry state is process-local and is not part of the wrapped
   `chain-sdk` Mock state persistence.
@@ -736,7 +746,8 @@ In Centralized mode:
 | Owner keys (chain-account, participant-did) and assertions | `chain-owner-sdk` via the configured KeyVault |
 | HTTP routes, request signature authentication, root/platform permission checks | Centralized service |
 | Persistence, audit, event delivery, snapshots/restores, admin, metrics | Centralized service |
-| Anchor attestation signer, attested-anchor endpoint and trust handling | Centralized service |
+| Anchor proof signer and attested-record endpoints | Centralized service |
+| Anchor proof trust roots (`host-trust-roots` document) | Each verifying Host via did-sdk HostRuntime/HostContext |
 | Client-facing SDK behavior and wire compatibility | `chain-sdk` |
 
 The centralized service contract defines the endpoints, permissions and state model.
