@@ -1,15 +1,15 @@
-# 集中式链服务契约（Centralized Chain Service Contract，v0.7.0）
+# 集中式链服务契约（Centralized Chain Service Contract，v0.8.0）
 
 > 语言 / Language: 中文 | [English](CentralizedChain-Service-Contract.md)
 
 | 项 | 值 |
 |---|---|
-| 包 | `centralized-chain-service` v0.7.0；二进制 `centralized-state-service` |
+| 包 | `centralized-chain-service` v0.8.0；二进制 `centralized-state-service` |
 | 位置 | 单进程 HTTP/WS 链主服务；进程内应用 `chain-owner-sdk` 治理规则 |
-| 依赖 | `chain-sdk` v0.7.0、`chain-owner-sdk` v0.7.0、`did-sdk` v0.7.0（经 chain-sdk re-export） |
+| 依赖 | `chain-sdk` v0.8.0、`chain-owner-sdk` v0.8.0、`did-sdk` v0.8.0（经 chain-sdk re-export） |
 | 存储 | 单实例 SQLite（WAL），带进程内 state 镜像 |
 | 信任模型 | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) 是跨契约概念 lead；本契约对本服务接口有权威 |
-| 基线 | v0.7.0，2026-12-26 |
+| 基线 | v0.8.0，2026-12-26 |
 
 本服务是链主权威与记录证明来源。它拥有参与者、锚、服务身份、服务 role binding、Service HostBinding、类型、DID、审计与快照。它用自身 anchor proof
 签名者对 AnchorProof 和记录证明证据签名，并执行治理 Role。它不保存 VC 本体，也不持有任何服务方法或 Host 的私钥。

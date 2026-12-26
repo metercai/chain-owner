@@ -1,15 +1,15 @@
-# ChainOwnerSdk Interface Contract (v0.7.0)
+# ChainOwnerSdk Interface Contract (v0.8.0)
 
 > Language / 语言: English | [中文](ChainOwnerSdk-Interface-Contract.zh-CN.md)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.7.0 |
+| Package | `chain-owner-sdk` v0.8.0 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
-| Dependencies | `chain-sdk` v0.7.0; `did-sdk` v0.7.0 (including `keyvault-core`) reached only through chain-sdk re-exports |
+| Dependencies | `chain-sdk` v0.8.0; `did-sdk` v0.8.0 (including `keyvault-core`) reached only through chain-sdk re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
 | Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.en.md) is the lead for cross-contract concepts; this contract is authoritative for the chain-owner-sdk interface |
-| Baseline | v0.7.0, 2026-12-26 |
+| Baseline | v0.8.0, 2026-12-26 |
 
 `chain-owner-sdk` is the chain owner's governance library. It wraps an `Arc<dyn ChainSdk>` fixed
 to role `Issuer` and adds participant governance, anchor-type registration, operator/controller

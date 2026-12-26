@@ -1,15 +1,15 @@
-# ChainOwnerSdk 接口契约（ChainOwnerSdk Interface Contract，v0.7.0）
+# ChainOwnerSdk 接口契约（ChainOwnerSdk Interface Contract，v0.8.0）
 
 > 语言 / Language: 中文 | [English](ChainOwnerSdk-Interface-Contract.md)
 
 | 项 | 值 |
 |---|---|
-| 包 | `chain-owner-sdk` v0.7.0 |
+| 包 | `chain-owner-sdk` v0.8.0 |
 | 位置 | 构建在 `chain-sdk` 之上的治理库；由 host 服务嵌入 |
-| 依赖 | `chain-sdk` v0.7.0；`did-sdk` v0.7.0（包括 `keyvault-core`）只经 chain-sdk re-export 到达 |
+| 依赖 | `chain-sdk` v0.8.0；`did-sdk` v0.8.0（包括 `keyvault-core`）只经 chain-sdk re-export 到达 |
 | 形态 | 库 crate；没有 binary、runtime、HTTP server 或数据库 |
 | 信任模型 | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) 是跨契约概念的 lead；本契约对 chain-owner-sdk 接口有权威 |
-| 基线 | v0.7.0，2026-12-26 |
+| 基线 | v0.8.0，2026-12-26 |
 
 `chain-owner-sdk` 是链主的治理库。它包裹一个固定为 `Issuer` 角色的 `Arc<dyn ChainSdk>`，增加参与者治理、anchor type
 注册、operator/controller 轮换、委托锚定、service-registry 治理与 governance-proof 校验。它不拥有 anchor proof 签名者、HTTP

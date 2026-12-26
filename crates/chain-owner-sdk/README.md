@@ -2,7 +2,7 @@
 
 链主专用 SDK：治理接口 + 委托锚定 + 链主两类密钥，内嵌 `chain-sdk`。
 
-- 依赖：`chain-sdk` v0.7.0；`did-sdk` v0.7.0（含 `keyvault-core` 模块）经
+- 依赖：`chain-sdk` v0.8.0；`did-sdk` v0.8.0（含 `keyvault-core` 模块）经
   chain-sdk re-export 使用，不单独声明；
 - 形态：库（无运行时、无 `main`），可被中心化服务或未来链主节点内嵌；
 - 后端：`Mock` / `Centralized` 完整；`Chain` 为 POC（健康/门禁，写链 `Unsupported`）；**Mock service registry 仅用于测试/开发，进程内且不持久化，不是生产注册表**；

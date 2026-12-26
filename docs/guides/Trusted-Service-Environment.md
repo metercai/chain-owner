@@ -6,7 +6,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.7.0 · 2026-12-26 v8 baseline |
+| 版本 | v0.8.0 · 2026-12-26 v8 baseline |
 | 性质 | 规范（Normative） |
 | 权威 | 跨契约模型与判定规则以本文件为准；接口细节以对应支撑契约为准 |
 | 支撑契约 | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md)、[Centralized Chain Service](../CentralizedChain-Service-Contract.md)、[chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.zh-CN.md)、[did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md) |

@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "centralized-chain-service"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "chain-owner-sdk"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-trait",
  "chain-sdk",
@@ -355,8 +355,8 @@ dependencies = [
 
 [[package]]
 name = "chain-sdk"
-version = "0.7.0"
-source = "git+https://github.com/metercai/chain-sdk?branch=main#ab64e51f8e170b195b3316dab336402c3560717f"
+version = "0.8.0"
+source = "git+https://github.com/metercai/chain-sdk?branch=main#f81cfe15b7789ab0b3247b400672c2a4b759775c"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -523,8 +523,8 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 
 [[package]]
 name = "did-sdk"
-version = "0.7.0"
-source = "git+https://github.com/metercai/did-sdk?branch=main#beef0865470098986a913225ec231c7b208cb619"
+version = "0.8.0"
+source = "git+https://github.com/metercai/did-sdk?branch=main#2f111be022d0b90f68db7b2fcac80d72970b5f24"
 dependencies = [
  "argon2",
  "async-lock",
@@ -557,7 +557,7 @@ dependencies = [
 [[package]]
 name = "did-sdk-host-platform"
 version = "0.1.0"
-source = "git+https://github.com/metercai/did-sdk?branch=main#beef0865470098986a913225ec231c7b208cb619"
+source = "git+https://github.com/metercai/did-sdk?branch=main#2f111be022d0b90f68db7b2fcac80d72970b5f24"
 dependencies = [
  "windows-sys 0.61.2",
 ]

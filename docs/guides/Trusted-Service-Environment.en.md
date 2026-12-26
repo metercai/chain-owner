@@ -6,7 +6,7 @@
 
 | Item | Value |
 |---|---|
-| Version | v0.7.0 · 2026-12-26 v8 baseline |
+| Version | v0.8.0 · 2026-12-26 v8 baseline |
 | Nature | Normative |
 | Authority | This document is authoritative for the cross-contract model and decision rules; interface details follow the corresponding supporting contract |
 | Supporting contracts | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md), [Centralized Chain Service](../CentralizedChain-Service-Contract.md), [chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md), [did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) |
