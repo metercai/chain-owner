@@ -1,5 +1,7 @@
 # 可信服务环境：总体可信模型与规约
 
+> 语言 / Language: 中文 | [English](Trusted-Service-Environment.en.md)
+
 > 五份核心契约的 lead 文档：本文件定义跨契约的 Principal、Key、Role、Credential、Anchor、VC、Proof 与信任根语义；四份支撑契约定义各自接口的字段、线格式、权限和错误。计划、审计与历史文档不参与规范裁决。
 
 | 项目 | 内容 |
@@ -7,7 +9,7 @@
 | 版本 | v0.7.0 · 2026-12-26 v8 baseline |
 | 性质 | 规范（Normative） |
 | 权威 | 跨契约模型与判定规则以本文件为准；接口细节以对应支撑契约为准 |
-| 支撑契约 | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md)、[Centralized Chain Service](../CentralizedChain-Service-Contract.md)、[chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md)、[did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) |
+| 支撑契约 | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md)、[Centralized Chain Service](../CentralizedChain-Service-Contract.md)、[chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.zh-CN.md)、[did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md) |
 | 读者 | 服务架构师、Gateway/AIMail 集成者、链主治理与安全审计人员 |
 
 ## 1. 目标与信任边界
@@ -69,7 +71,7 @@ provider 规则验证，不进入 W3C VC 钱包。Proof 是密码学证据，不
   `IssuedVc` 锚的 VC 才以顶层 `anchor_id` 指向凭证锚。`did-sdk` 的 `verify_vc` 只验证格式、issuer proof 与有效期，不查 issuer
   授权或 `credentialStatus`。
 - **`HostLicense` v2 是 Advanced ServiceID 签给 HostID 的 Provider Credential**，不是 DID
-  document、Anchor、Service HostBinding 或 HostID 注册表。详见 §6.3。
+  document、Anchor、Service HostBinding 或 HostID 注册表。详见 §6.2。
 - **Anchor≠Proof，Anchor≠VC。** chain-owner 的 `AnchorProof` 只证明其 AnchorProof 签名 key 签过某条记录的精确 JSON。
 - **授权另查。** chain-owner 在锚创建时检查 active participant 的 Issuer/ChainOwner 角色、subject/domain、active
   service 及其 active issuer role binding（scope 非空）；Address 的活跃 EmailBinding 事实锚在 service 间保持唯一（不同
@@ -275,8 +277,8 @@ Host roots 经 `AnchorVerifier` 验证 → Gateway 签发并内联交付 EmailBi
 - [ChainOwnerSdk Interface Contract](../ChainOwnerSdk-Interface-Contract.md) — 治理 proof、Service
   Registry 与 HostBinding 管理面。
 - [chain-sdk Interface
-  Contract](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md) —
+  Contract](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.zh-CN.md) —
   服务侧链能力、ServiceSigner、attested 读取与 VC/SD 编排。
 - [did-sdk Interface
-  Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) —
+  Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md) —
   HostRuntime/HostContext、Host 信任根、AnchorVerifier、DID/VC/钱包。

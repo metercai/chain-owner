@@ -1,12 +1,14 @@
 # ChainOwnerSdk Interface Contract (v0.7.0)
 
+> Language / 语言: English | [中文](ChainOwnerSdk-Interface-Contract.zh-CN.md)
+
 | Item | Value |
 |---|---|
 | Package | `chain-owner-sdk` v0.7.0 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
 | Dependencies | `chain-sdk` v0.7.0; `did-sdk` v0.7.0 (including `keyvault-core`) reached only through chain-sdk re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
-| Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) is the lead for cross-contract concepts; this contract is authoritative for the chain-owner-sdk interface |
+| Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.en.md) is the lead for cross-contract concepts; this contract is authoritative for the chain-owner-sdk interface |
 | Baseline | v0.7.0, 2026-12-26 |
 
 `chain-owner-sdk` is the chain owner's governance library. It wraps an `Arc<dyn ChainSdk>` fixed
@@ -245,7 +247,7 @@ belong to did-sdk. Service-registry and governance state are host responsibiliti
 
 ## 7. Five-document core
 
-- [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) — lead model.
+- [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.en.md) — lead model.
 - [Centralized Chain Service Contract](CentralizedChain-Service-Contract.md) — routes, authority,
   wire signatures, record proofs and snapshots.
 - [chain-sdk Interface Contract](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md) — ChainSdk trait, ServiceSigner, attested reads, VC/SD.

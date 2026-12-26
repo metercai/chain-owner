@@ -1,12 +1,14 @@
 # Centralized Chain Service Contract (v0.7.0)
 
+> Language / 语言: English | [中文](CentralizedChain-Service-Contract.zh-CN.md)
+
 | Item | Value |
 |---|---|
 | Package | `centralized-chain-service` v0.7.0; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain-owner service; applies `chain-owner-sdk` governance rules in-process |
 | Dependencies | `chain-sdk` v0.7.0, `chain-owner-sdk` v0.7.0, `did-sdk` v0.7.0 through chain-sdk re-exports |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
-| Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) is the lead for cross-contract concepts; this contract is authoritative for this service's interface |
+| Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.en.md) is the lead for cross-contract concepts; this contract is authoritative for this service's interface |
 | Baseline | v0.7.0, 2026-12-26 |
 
 The service is the chain-owner authority and record-proof source. It owns participants, anchors,
@@ -314,7 +316,7 @@ and verify it against Host roots; other routes are not alternate sources of trus
 
 ## 6. Five-document core
 
-- [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) — lead model.
+- [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.en.md) — lead model.
 - [ChainOwnerSdk Interface Contract](ChainOwnerSdk-Interface-Contract.md) — governance proof and
   Service Registry/HostBinding administration.
 - [chain-sdk Interface Contract](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md) — service-side reads, ServiceSigner and VC/SD orchestration.
