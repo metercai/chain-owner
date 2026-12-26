@@ -6,6 +6,7 @@ use chain_sdk::{ChainRole, ParticipantRecord};
 
 use crate::app::AppState;
 use crate::error::ApiError;
+use crate::transition::RequestNonce;
 use serde_json::json;
 
 /// Authenticated participant.
@@ -13,6 +14,10 @@ use serde_json::json;
 pub struct Actor {
     /// Participant record.
     pub participant: ParticipantRecord,
+    /// Request-envelope identity to consume in the successful state commit.
+    ///
+    /// `None` for synthetic actors built by internal startup/bootstrap flows.
+    pub request: Option<RequestNonce>,
 }
 
 impl Actor {
@@ -124,8 +129,6 @@ pub async fn authenticate(
         return Err(ApiError::unauthorized("request signature mismatch")
             .with_details(json!({"reason": "signature_mismatch"})));
     }
-    state.db.consume_request_nonce(signer, nonce, timestamp)?;
-
     let snapshot = state.state.read().await;
     let participant_id = snapshot
         .account_participant
@@ -149,7 +152,14 @@ pub async fn authenticate(
             "participant is inactive",
         ));
     }
-    Ok(Actor { participant })
+    Ok(Actor {
+        participant,
+        request: Some(RequestNonce {
+            signer: signer.to_string(),
+            nonce: nonce.to_string(),
+            timestamp,
+        }),
+    })
 }
 
 /// Require the configured root `ChainOwner`.

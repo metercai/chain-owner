@@ -585,7 +585,7 @@ async fn full_centralized_governance_and_anchor_flow() {
         .json()
         .await
         .unwrap();
-    assert_eq!(snapshot["manifest"]["version"], "chain-owner-snapshot/2");
+    assert_eq!(snapshot["manifest"]["version"], "chain-owner-snapshot/3");
     assert_eq!(snapshot["signer"], service_signer_did);
     assert!(snapshot["state"]["anchors"].as_object().unwrap().len() >= 2);
 

@@ -14,6 +14,7 @@ mod anchors;
 mod dids;
 mod host_bindings;
 mod participants;
+mod replay;
 mod services;
 mod types;
 
@@ -24,6 +25,7 @@ pub use anchors::*;
 pub use dids::*;
 pub use host_bindings::*;
 pub use participants::*;
+pub use replay::*;
 pub use services::*;
 pub use types::*;
 

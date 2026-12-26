@@ -85,6 +85,18 @@ pub struct State {
     /// chain-owner issued Service HostBinding authority records (S1 dev/test storage).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub host_bindings: BTreeMap<String, HostBindingRecord>,
+    /// Consumed request nonces: signer -> nonce -> expiry (Unix seconds).
+    ///
+    /// The ledger is part of the canonical state so the state hash and snapshots
+    /// cover replay protection.
+    #[serde(default)]
+    pub consumed_request_nonces: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Consumed governance-proof fingerprints -> expiry (Unix seconds).
+    #[serde(default)]
+    pub consumed_governance_proofs: BTreeMap<String, u64>,
+    /// Consumed service-binding credential ids -> consumption time (Unix seconds).
+    #[serde(default)]
+    pub consumed_service_binding_ids: BTreeMap<String, u64>,
     /// Derived subject -> anchor ids index. Rebuilt on load; excluded from wire/hash.
     #[serde(skip, default)]
     pub anchor_subject_index: BTreeMap<String, BTreeSet<String>>,
@@ -212,6 +224,9 @@ impl State {
             "service_authorities": self.service_authorities,
             "service_identities": self.service_identities,
             "service_binding_history": self.service_binding_history,
+            "consumed_request_nonces": self.consumed_request_nonces,
+            "consumed_governance_proofs": self.consumed_governance_proofs,
+            "consumed_service_binding_ids": self.consumed_service_binding_ids,
         });
         if !self.host_bindings.is_empty() {
             value["host_bindings"] =

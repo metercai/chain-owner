@@ -4,6 +4,8 @@
 //! not gain a dependency on the clock, network, storage, HTTP or the application
 //! adapter, and the HTTP handlers must no longer mutate state directly.
 
+#![allow(clippy::expect_used)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

@@ -355,9 +355,12 @@ fn proof_fingerprint(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
+// `block_time` is always the request-scoped `TransitionContext.block_time`. The commit
+// layer uses it for deterministic replay-ledger expiry, never the wall clock.
 async fn commit<F, T>(
     state: &Arc<AppState>,
     actor: &Actor,
+    block_time: u64,
     operation: &str,
     params: Value,
     mutate: F,
@@ -365,12 +368,13 @@ async fn commit<F, T>(
 where
     F: FnOnce(&mut ServiceState) -> Result<T, ApiError>,
 {
-    commit_with_optional_proof(state, actor, operation, params, None, mutate).await
+    commit_with_optional_proof(state, actor, block_time, operation, params, None, mutate).await
 }
 
 async fn commit_with_optional_proof<F, T>(
     state: &Arc<AppState>,
     actor: &Actor,
+    block_time: u64,
     operation: &str,
     params: Value,
     consumed_proof: Option<&str>,
@@ -382,6 +386,7 @@ where
     commit_inner(
         state,
         actor,
+        block_time,
         operation,
         params,
         consumed_proof,
@@ -400,6 +405,7 @@ where
 async fn commit_outcome<F, T>(
     state: &Arc<AppState>,
     actor: &Actor,
+    block_time: u64,
     operation: &str,
     params: Value,
     mutate: F,
@@ -407,12 +413,16 @@ async fn commit_outcome<F, T>(
 where
     F: FnOnce(&mut ServiceState) -> Result<(T, bool), ApiError>,
 {
-    commit_inner(state, actor, operation, params, None, None, mutate).await
+    commit_inner(
+        state, actor, block_time, operation, params, None, None, mutate,
+    )
+    .await
 }
 
 async fn commit_with_binding_id<F, T>(
     state: &Arc<AppState>,
     actor: &Actor,
+    block_time: u64,
     operation: &str,
     params: Value,
     consumed_binding_id: &str,
@@ -424,6 +434,7 @@ where
     commit_inner(
         state,
         actor,
+        block_time,
         operation,
         params,
         None,
@@ -434,9 +445,11 @@ where
     .map(|(value, _)| value)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_inner<F, T>(
     state: &Arc<AppState>,
     actor: &Actor,
+    block_time: u64,
     operation: &str,
     params: Value,
     consumed_proof: Option<&str>,
@@ -461,6 +474,7 @@ where
         head,
         id,
         actor,
+        block_time,
         operation,
         params,
         consumed_proof,
@@ -479,6 +493,7 @@ where
 async fn commit_outcome_async<F, T>(
     state: &Arc<AppState>,
     actor: &Actor,
+    block_time: u64,
     operation: &str,
     params: Value,
     mutate: F,
@@ -501,6 +516,7 @@ where
         head,
         id,
         actor,
+        block_time,
         operation,
         params,
         None,
@@ -520,16 +536,33 @@ async fn finish_commit<T>(
     head: String,
     id: i64,
     actor: &Actor,
+    block_time: u64,
     operation: &str,
     params: Value,
     consumed_proof: Option<&str>,
     consumed_binding_id: Option<&str>,
-    candidate: ServiceState,
+    mut candidate: ServiceState,
     result: Result<(T, bool), ApiError>,
 ) -> Result<(T, bool), ApiError> {
     match result {
-        Ok((value, false)) => Ok((value, false)),
-        Ok((value, true)) => {
+        Ok((value, changed)) => {
+            // A request nonce consumed by an earlier successful commit rejects a replay
+            // even when this attempt would be an idempotent no-op.
+            if let Some(request) = actor.request.as_ref() {
+                transition::ensure_request_nonce_available(&candidate, block_time, request)
+                    .map_err(ApiError::from)?;
+            }
+            if !changed {
+                return Ok((value, false));
+            }
+            transition::consume_replay_ledgers(
+                &mut candidate,
+                block_time,
+                actor.request.as_ref(),
+                consumed_proof,
+                consumed_binding_id,
+            )
+            .map_err(ApiError::from)?;
             let after_hash = candidate.hash();
             let entry = AuditEntry::new(
                 id,
@@ -542,15 +575,7 @@ async fn finish_commit<T>(
                 after_hash.clone(),
                 head,
             );
-            if let Err(error) = state.db.save_with_consumptions(
-                &candidate,
-                &after_hash,
-                Some(&entry),
-                consumed_proof,
-                consumed_binding_id,
-            ) {
-                return Err(error);
-            }
+            state.db.save(&candidate, &after_hash, Some(&entry))?;
             *guard = Arc::new(crate::app::StateSnapshot::with_hash(candidate, after_hash));
             *state.audit_head.write().await = entry.hash.clone();
             Ok((value, true))
@@ -573,7 +598,7 @@ async fn finish_commit<T>(
                 );
                 if state
                     .db
-                    .save(&before_state, &before_hash, Some(&entry))
+                    .save(before_state, &before_hash, Some(&entry))
                     .is_ok()
                 {
                     *state.audit_head.write().await = entry.hash;
@@ -814,6 +839,7 @@ async fn issue_service_host_binding(
     let _ = commit_outcome(
         &state,
         &actor,
+        context.block_time,
         "issue_service_host_binding",
         audit_params,
         move |live_state| {
@@ -916,6 +942,7 @@ async fn revoke_service_host_binding(
     let (revoked, _) = commit_outcome(
         &state,
         &actor,
+        context.block_time,
         "revoke_service_host_binding",
         audit_params,
         move |live_state| {
@@ -1029,6 +1056,7 @@ async fn issue_participant_host_binding(
     let _ = commit_outcome(
         &state,
         &actor,
+        context.block_time,
         "issue_participant_host_binding",
         audit_params,
         move |live_state| {
@@ -1084,6 +1112,7 @@ async fn revoke_participant_host_binding(
     let (revoked, _) = commit_outcome(
         &state,
         &actor,
+        context.block_time,
         "revoke_participant_host_binding",
         audit_params,
         move |live_state| {
@@ -1300,6 +1329,7 @@ async fn create_anchor(
     let (anchor_id, created) = commit_outcome(
         &state,
         &actor,
+        context.block_time,
         "create_anchor",
         audit_params,
         move |state| {
@@ -1350,7 +1380,10 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
         })
         .cloned()
         .ok_or_else(|| ApiError::config("chain-owner root participant is missing"))?;
-    let actor = Actor { participant: root };
+    let actor = Actor {
+        participant: root,
+        request: None,
+    };
 
     if !snapshot.service_identities.contains_key(&own_service_id) {
         let service_id = own_service_id.clone();
@@ -1362,6 +1395,7 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
         commit(
             state,
             &actor,
+            context.block_time,
             "register_service",
             json!({"service_id": &service_id, "service_kind": "chain_owner"}),
             move |live| {
@@ -1440,6 +1474,7 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
     commit(
         state,
         &actor,
+        context.block_time,
         "ensure_own_service_host",
         json!({
             "service_id": &service_id_for_commit,
@@ -1565,6 +1600,7 @@ async fn register_host_identity_anchor(
     let anchor_id = commit_outcome_async(
         &state,
         &actor,
+        context.block_time,
         "register_host_identity_anchor",
         audit_params,
         async move |live_state| {
@@ -1688,6 +1724,7 @@ async fn revoke_anchor(
     commit(
         &state,
         &actor,
+        context.block_time,
         "revoke_anchor",
         json!({"anchor_id": anchor_id}),
         move |state| {
@@ -1737,6 +1774,7 @@ async fn renew_anchor(
     commit(
         &state,
         &actor,
+        context.block_time,
         "renew_anchor",
         json!({"anchor_id": anchor_id, "valid_until": valid_until}),
         move |state| {
@@ -1911,6 +1949,7 @@ async fn register_participant(
     let id = commit_with_optional_proof(
         &state,
         &actor,
+        context.block_time,
         "register_participant",
         json!({
             "participant_id": expected,
@@ -1966,6 +2005,7 @@ async fn deactivate_participant(
     commit(
         &state,
         &actor,
+        context.block_time,
         "deactivate_participant",
         json!({"participant_id": participant_id}),
         move |state| {
@@ -2016,6 +2056,7 @@ async fn update_domains(
     commit(
         &state,
         &actor,
+        context.block_time,
         "update_authorized_domains",
         json!({"participant_id": participant_id, "domains": request.domains}),
         move |state| {
@@ -2084,6 +2125,7 @@ async fn update_controller_did(
     commit_with_optional_proof(
         &state,
         &actor,
+        context.block_time,
         "update_controller_did",
         json!({"participant_id": participant_id, "new_controller_did": new_did}),
         Some(&consumed_proof),
@@ -2149,6 +2191,7 @@ async fn force_controller_did(
     commit_with_optional_proof(
         &state,
         &actor,
+        context.block_time,
         "force_update_controller_did",
         json!({"participant_id": participant_id, "new_controller_did": new_did}),
         Some(&consumed_proof),
@@ -2212,6 +2255,7 @@ async fn update_operator(
     commit_with_optional_proof(
         &state,
         &actor,
+        context.block_time,
         "update_operator",
         json!({"participant_id": participant_id, "new_operator": new_operator}),
         Some(&consumed_proof),
@@ -2259,6 +2303,7 @@ async fn register_anchor_type(
     commit(
         &state,
         &actor,
+        context.block_time,
         "register_anchor_type",
         json!({"anchor_type": anchor_type}),
         move |state| {
@@ -2307,6 +2352,7 @@ async fn register_business_type(
     commit(
         &state,
         &actor,
+        context.block_time,
         "register_business_type",
         json!({"business_type": business_type}),
         move |state| {
@@ -2385,6 +2431,7 @@ async fn submit_delegated_anchor(
     let anchor_id = commit_with_optional_proof(
         &state,
         &actor,
+        context.block_time,
         "submit_delegated_anchor",
         json!({
             "issuer_did": issuer_did,
@@ -2491,6 +2538,7 @@ async fn create_did(
     commit(
         &state,
         &actor,
+        context.block_time,
         "create_did",
         json!({"did": did, "doc_hash": doc_hash}),
         move |state| {
@@ -2542,6 +2590,7 @@ async fn update_did(
     commit(
         &state,
         &actor,
+        context.block_time,
         "update_did",
         json!({"did": did, "doc_hash": new_hash}),
         move |state| {
@@ -2582,6 +2631,7 @@ async fn delete_did(
     commit(
         &state,
         &actor,
+        context.block_time,
         "delete_did",
         json!({"did": did}),
         move |state| {
@@ -2641,7 +2691,7 @@ struct Snapshot {
 fn snapshot_signing_input(manifest: &SnapshotManifest) -> Result<Vec<u8>, ApiError> {
     let canonical = chain_sdk::canonical_json(manifest)
         .map_err(|error| ApiError::internal(format!("snapshot manifest: {error}")))?;
-    let mut input = b"ChainOwnerSnapshot-v2\n".to_vec();
+    let mut input = b"ChainOwnerSnapshot-v3\n".to_vec();
     input.extend_from_slice(&canonical);
     Ok(input)
 }
@@ -2659,7 +2709,7 @@ async fn snapshot(State(state): ApiState, headers: HeaderMap) -> Result<Json<Sna
     let audit_head = state.audit_head().await;
     let audit_id = state.db.latest_audit_id()?;
     let manifest = SnapshotManifest {
-        version: "chain-owner-snapshot/2".into(),
+        version: "chain-owner-snapshot/3".into(),
         exported_at: now_unix(),
         state_hash,
         audit_head,
@@ -2684,7 +2734,7 @@ async fn restore(
     require_admin(&state, &headers)?;
     let snapshot: Snapshot = parse_body(&body)?;
     let signer = require_attestation(&state)?;
-    if snapshot.manifest.version != "chain-owner-snapshot/2" {
+    if snapshot.manifest.version != "chain-owner-snapshot/3" {
         return Err(ApiError::invalid("unsupported snapshot version"));
     }
     if snapshot.signer != signer.signer_did() {
@@ -2897,6 +2947,7 @@ async fn approve_platform_authority(
     let record = commit(
         &state,
         &actor,
+        context.block_time,
         "approve_platform_authority",
         audit_params,
         move |state| {
@@ -2958,6 +3009,7 @@ async fn register_service(
     let record = commit(
         &state,
         &actor,
+        context.block_time,
         "register_service",
         json!({"service_id": event_service_id, "service_kind": service_kind}),
         move |state| {
@@ -3026,6 +3078,7 @@ async fn register_service_role_binding_with_actor(
     let committed = commit_with_binding_id(
         state,
         actor,
+        context.block_time,
         "register_service_role_binding",
         json!({
             "service_id": service_id,
@@ -3117,7 +3170,10 @@ async fn issue_platform_service_role_binding(
         })
         .cloned()
         .ok_or_else(|| ApiError::config("chain-owner root participant is missing"))?;
-    let actor = Actor { participant: root };
+    let actor = Actor {
+        participant: root,
+        request: None,
+    };
     let binding = register_service_role_binding_with_actor(
         &state,
         &actor,
@@ -3155,6 +3211,7 @@ async fn revoke_service_role_binding(
     commit(
         &state,
         &actor,
+        context.block_time,
         "revoke_service_role_binding",
         json!({"service_id": event_service_id, "verification_method": event_verification_method}),
         move |state| {
@@ -3198,6 +3255,7 @@ async fn revoke_service(
     commit(
         &state,
         &actor,
+        context.block_time,
         "revoke_service",
         json!({"service_id": service_id}),
         move |state| {

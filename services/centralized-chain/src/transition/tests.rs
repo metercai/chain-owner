@@ -312,3 +312,46 @@ fn revoke_service_role_binding_moves_binding_to_history() {
     assert_eq!(error.code, "SERVICE_ROLE_BINDING_NOT_FOUND");
     assert_eq!(state.hash(), before);
 }
+
+#[test]
+fn state_hash_and_round_trip_cover_replay_ledgers() {
+    let base = base_state();
+    let base_hash = base.hash();
+
+    let mut nonce_state = base.clone();
+    nonce_state
+        .consumed_request_nonces
+        .entry("chain-account:test".into())
+        .or_default()
+        .insert("nonce-1".into(), BLOCK_TIME + 600);
+    assert_ne!(nonce_state.hash(), base_hash);
+
+    let mut proof_state = base.clone();
+    proof_state
+        .consumed_governance_proofs
+        .insert("sha256:proof".into(), BLOCK_TIME + 600);
+    assert_ne!(proof_state.hash(), base_hash);
+
+    let mut binding_state = base.clone();
+    binding_state
+        .consumed_service_binding_ids
+        .insert("binding-1".into(), BLOCK_TIME);
+    assert_ne!(binding_state.hash(), base_hash);
+
+    let serialized = serde_json::to_string(&nonce_state).unwrap();
+    let restored: State = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(restored.hash(), nonce_state.hash());
+}
+
+#[test]
+fn state_hash_fixed_vectors_include_the_replay_ledger_projection() {
+    // The canonical projection always includes the replay-ledger fields, even when empty.
+    assert_eq!(
+        State::default().hash(),
+        "sha256:f3b184419952842f91078d3a77b29f7e083a8dab11e8645204a8e02937e497ee"
+    );
+    assert_eq!(
+        base_state().hash(),
+        "sha256:93079d6fba6d5c2106aa70e1cc0accd4c3ec096ed202e5047340c26b813ddf54"
+    );
+}

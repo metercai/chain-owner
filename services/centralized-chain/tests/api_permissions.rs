@@ -1142,11 +1142,50 @@ async fn governance_proof_replay_is_rejected() {
         &fixture.owner,
         "update_operator",
         "/participants/1/operator",
-        body,
+        body.clone(),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
     let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "PROOF_REPLAY");
+
+    // A snapshot/restore round-trip keeps the proof ledger and still rejects the proof.
+    let client = reqwest::Client::new();
+    let snapshot: Value = client
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        snapshot["state"]["consumed_governance_proofs"]
+            .as_object()
+            .is_some_and(|proofs| !proofs.is_empty())
+    );
+    let restore = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&snapshot)
+        .send()
+        .await
+        .unwrap();
+    assert!(restore.status().is_success());
+    let after_restore = post(
+        &fixture,
+        &fixture.owner,
+        "update_operator",
+        "/participants/1/operator",
+        body,
+    )
+    .await;
+    assert_eq!(
+        after_restore.status(),
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let error: Value = after_restore.json().await.unwrap();
     assert_eq!(error["code"], "PROOF_REPLAY");
 }
 
@@ -1252,6 +1291,118 @@ async fn request_nonce_replay_is_rejected() {
     assert_eq!(second.status(), reqwest::StatusCode::CONFLICT);
     let error: Value = second.json().await.unwrap();
     assert_eq!(error["code"], "REQUEST_REPLAY");
+
+    // The nonce ledger is part of the state snapshot: a restore must not make the
+    // consumed request acceptable again.
+    let client = reqwest::Client::new();
+    let snapshot: Value = client
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        snapshot["state"]["consumed_request_nonces"]
+            .as_object()
+            .unwrap()
+            .contains_key(&fixture.issuer.0)
+    );
+    let restore = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&snapshot)
+        .send()
+        .await
+        .unwrap();
+    assert!(restore.status().is_success());
+    let after_restore = signed_http(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        &body,
+        &signature,
+        timestamp,
+        &nonce,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(after_restore.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = after_restore.json().await.unwrap();
+    assert_eq!(error["code"], "REQUEST_REPLAY");
+}
+
+#[tokio::test]
+async fn failed_request_does_not_consume_request_nonce() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let timestamp = chain_sdk::request_auth::current_request_timestamp();
+    let nonce = chain_sdk::request_auth::generate_request_nonce().unwrap();
+    let invalid = json!({
+        "anchor_type": {"kind": "EmailBinding"},
+        "payload_hash": "blake2b:aa",
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "alice@other.example.com"},
+        "service_id": DEFAULT_SERVICE_ID
+    });
+    let signature = sign_request(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        &invalid,
+        timestamp,
+        &nonce,
+    )
+    .await;
+    let rejected = signed_http(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        &invalid,
+        &signature,
+        timestamp,
+        &nonce,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        rejected.json::<Value>().await.unwrap()["code"],
+        "DOMAIN_NOT_AUTHORIZED"
+    );
+
+    let valid = email_anchor_body(None);
+    let signature = sign_request(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        &valid,
+        timestamp,
+        &nonce,
+    )
+    .await;
+    let accepted = signed_http(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        &valid,
+        &signature,
+        timestamp,
+        &nonce,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(accepted.status(), reqwest::StatusCode::CREATED);
 }
 
 #[tokio::test]
@@ -1811,8 +1962,23 @@ async fn snapshot_signature_and_monotonic_floor() {
         .json()
         .await
         .unwrap();
-    assert_eq!(first["manifest"]["version"], "chain-owner-snapshot/2");
+    assert_eq!(first["manifest"]["version"], "chain-owner-snapshot/3");
     assert!(!first["signature"].as_str().unwrap().is_empty());
+
+    // No legacy v2 snapshot compatibility: the old manifest version is rejected outright.
+    let mut legacy = first.clone();
+    legacy["manifest"]["version"] = json!("chain-owner-snapshot/2");
+    let response = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&legacy)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "INVALID_ARGUMENT");
+    assert_eq!(error["message"], "unsupported snapshot version");
 
     let response = post(
         &fixture,
@@ -2963,7 +3129,7 @@ async fn service_registry_and_service_id_anchor_flow() {
         &fixture.issuer,
         "register_service_role_binding",
         &format!("/services/{base_service_id}/role-bindings"),
-        json!({"credential": credential}),
+        json!({"credential": credential.clone()}),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
@@ -2977,6 +3143,42 @@ async fn service_registry_and_service_id_anchor_flow() {
         .await
         .unwrap();
     assert_eq!(service["role_bindings"][0]["state"], "revoked");
+
+    // The binding-id ledger is part of the snapshot, so a restore keeps rejecting it.
+    let client = reqwest::Client::new();
+    let snapshot: Value = client
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        snapshot["state"]["consumed_service_binding_ids"]
+            .as_object()
+            .is_some_and(|ids| !ids.is_empty())
+    );
+    let restore = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&snapshot)
+        .send()
+        .await
+        .unwrap();
+    assert!(restore.status().is_success());
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "register_service_role_binding",
+        &format!("/services/{base_service_id}/role-bindings"),
+        json!({"credential": credential}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "BINDING_ID_REPLAY");
 }
 
 #[tokio::test]
