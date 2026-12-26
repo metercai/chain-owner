@@ -31,7 +31,7 @@ use std::sync::Arc;
 use axum::Router;
 
 pub use api::ensure_own_service_host;
-pub use app::AppState;
+pub use app::{AppState, StateSnapshot};
 pub use config::{
     GenesisParticipant, GenesisSection, HostBindingsSection, HostMode, HostSection, ServiceConfig,
 };

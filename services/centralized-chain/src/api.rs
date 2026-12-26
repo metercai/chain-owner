@@ -460,13 +460,14 @@ where
 {
     let mut guard = state.state.write().await;
     let before_state = guard.clone();
-    let before_hash = guard.hash();
+    let before_hash = before_state.hash().to_string();
     let head = state.audit_head.read().await.clone();
     let id = state.db.next_audit_id()?;
-    match mutate(&mut guard) {
+    let mut candidate = before_state.state().clone();
+    match mutate(&mut candidate) {
         Ok((value, false)) => Ok((value, false)),
         Ok((value, true)) => {
-            let after_hash = guard.hash();
+            let after_hash = candidate.hash();
             let entry = AuditEntry::new(
                 id,
                 operation.to_string(),
@@ -479,20 +480,19 @@ where
                 head,
             );
             if let Err(error) = state.db.save_with_consumptions(
-                &guard,
+                &candidate,
                 &after_hash,
                 Some(&entry),
                 consumed_proof,
                 consumed_binding_id,
             ) {
-                *guard = before_state;
                 return Err(error);
             }
+            *guard = Arc::new(crate::app::StateSnapshot::with_hash(candidate, after_hash));
             *state.audit_head.write().await = entry.hash.clone();
             Ok((value, true))
         }
         Err(error) => {
-            *guard = before_state;
             if state.config.audit.log_failures {
                 let entry = AuditEntry::new(
                     id,
@@ -508,7 +508,11 @@ where
                     before_hash.clone(),
                     head,
                 );
-                if state.db.save(&guard, &before_hash, Some(&entry)).is_ok() {
+                if state
+                    .db
+                    .save(&before_state, &before_hash, Some(&entry))
+                    .is_ok()
+                {
                     *state.audit_head.write().await = entry.hash;
                 }
             }
@@ -1403,24 +1407,14 @@ async fn list_anchors(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ApiError::invalid("subject is required for anchor listing"))?;
     let now = now_unix();
-    let anchors = snapshot
-        .anchors
-        .values()
+    let candidates = snapshot.anchor_ids_for_subject(&subject);
+    let anchors = candidates
+        .into_iter()
+        .flat_map(|ids| ids.iter())
+        .filter_map(|anchor_id| snapshot.anchors.get(anchor_id))
         .filter(|anchor| anchor_type.is_none_or(|value| anchor.anchor_type.as_str() == value))
         .filter(|anchor| submitter_id.is_none_or(|value| anchor.submitter_id == value))
         .filter(|anchor| issuer_did.is_none_or(|value| &anchor.issuer_did == value))
-        .filter(|anchor| {
-            matches!(
-                anchor.subject.as_ref(),
-                Some(AnchorSubject::Email(email)) if email.eq_ignore_ascii_case(&subject)
-            ) || matches!(
-                anchor.subject.as_ref(),
-                Some(AnchorSubject::Domain(domain)) if domain.eq_ignore_ascii_case(&subject)
-            ) || matches!(
-                anchor.subject.as_ref(),
-                Some(AnchorSubject::Host(host_id)) if host_id.eq_ignore_ascii_case(&subject)
-            )
-        })
         .filter(|anchor| !anchor.revoked && (anchor.valid_until == 0 || anchor.valid_until > now))
         .map(|anchor| {
             json!({
@@ -1774,7 +1768,7 @@ async fn create_anchor(
                 issuer_host_proof,
                 subject_host,
             };
-            state.anchors.insert(anchor_id.clone(), record);
+            state.insert_anchor(record);
             if let Some(key) = idempotency_key {
                 state
                     .anchor_idempotency
@@ -1963,27 +1957,24 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
             );
             live.next_anchor_seq = live.next_anchor_seq.saturating_add(1);
             let anchor_id = format!("0x{:064x}", live.next_anchor_seq);
-            live.anchors.insert(
-                anchor_id,
-                AnchorRecord {
-                    anchor_id: format!("0x{:064x}", live.next_anchor_seq),
-                    anchor_type: AnchorType::HostIdentityAnchor,
-                    submitter_id: actor_id,
-                    issuer_did: host_id.clone(),
-                    delegated_by_did: None,
-                    payload_hash: payload_hash.clone(),
-                    revoked: false,
-                    created_at: now,
-                    valid_until,
-                    subject: Some(AnchorSubject::Host(host_id.clone())),
-                    public_payload: Some(public_payload.clone()),
-                    service_id: None,
-                    profile: Some(HOST_IDENTITY_ANCHOR_PROFILE.into()),
-                    issuer_host: None,
-                    issuer_host_proof: None,
-                    subject_host: None,
-                },
-            );
+            live.insert_anchor(AnchorRecord {
+                anchor_id: anchor_id,
+                anchor_type: AnchorType::HostIdentityAnchor,
+                submitter_id: actor_id,
+                issuer_did: host_id.clone(),
+                delegated_by_did: None,
+                payload_hash: payload_hash.clone(),
+                revoked: false,
+                created_at: now,
+                valid_until,
+                subject: Some(AnchorSubject::Host(host_id.clone())),
+                public_payload: Some(public_payload.clone()),
+                service_id: None,
+                profile: Some(HOST_IDENTITY_ANCHOR_PROFILE.into()),
+                issuer_host: None,
+                issuer_host_proof: None,
+                subject_host: None,
+            });
             Ok(())
         },
     )
@@ -2265,7 +2256,7 @@ async fn register_host_identity_anchor(
                 issuer_host_proof: None,
                 subject_host: None,
             };
-            live_state.anchors.insert(anchor_id.clone(), record);
+            live_state.insert_anchor(record);
             Ok(anchor_id)
         },
     )
@@ -3236,7 +3227,7 @@ async fn submit_delegated_anchor(
                 now,
                 &actor_did_for_closure,
             );
-            state.anchors.insert(anchor_id.clone(), record);
+            state.insert_anchor(record);
             Ok(anchor_id)
         },
     )
@@ -3502,7 +3493,7 @@ async fn snapshot(State(state): ApiState, headers: HeaderMap) -> Result<Json<Sna
     } else {
         Vec::new()
     };
-    let state_hash = snapshot_state.hash();
+    let state_hash = snapshot_state.hash().to_string();
     let audit_head = state.audit_head().await;
     let audit_id = state.db.latest_audit_id()?;
     let manifest = SnapshotManifest {
@@ -3516,7 +3507,7 @@ async fn snapshot(State(state): ApiState, headers: HeaderMap) -> Result<Json<Sna
     state.db.raise_snapshot_floor(audit_id)?;
     Ok(Json(Snapshot {
         manifest,
-        state: snapshot_state,
+        state: snapshot_state.state().clone(),
         audit,
         signer: signer.signer_did().to_string(),
         signature: hex::encode(signature),
@@ -3592,9 +3583,10 @@ async fn restore(
         .map_err(ApiError::invalid)?;
     state.db.raise_snapshot_floor(snapshot.manifest.audit_id)?;
     let mut guard = state.state.write().await;
-    let before_hash = guard.hash();
-    *guard = snapshot.state;
-    let after_hash = guard.hash();
+    let before_hash = guard.hash().to_string();
+    let mut restored = snapshot.state;
+    restored.rebuild_anchor_subject_index();
+    let after_hash = restored.hash();
     let head = state.audit_head.read().await.clone();
     let id = state.db.next_audit_id()?;
     let entry = AuditEntry::new(
@@ -3611,7 +3603,8 @@ async fn restore(
         after_hash.clone(),
         head,
     );
-    state.db.save(&guard, &after_hash, Some(&entry))?;
+    state.db.save(&restored, &after_hash, Some(&entry))?;
+    *guard = Arc::new(crate::app::StateSnapshot::with_hash(restored, after_hash));
     *state.audit_head.write().await = entry.hash;
     Ok(StatusCode::OK)
 }

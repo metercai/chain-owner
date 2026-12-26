@@ -2227,7 +2227,8 @@ async fn ensure_sib_host_support(fixture: &Fixture, service_id: &str) {
         .as_ref()
         .map(|authority| authority.host_ref())
         .unwrap_or_else(|| HostRef::from_binding(&issuer_host_hkb));
-    let mut state = fixture.state.state.write().await;
+    let mut state_guard = fixture.state.state.write().await;
+    let state = Arc::make_mut(&mut *state_guard);
     let has_service_binding = state.host_bindings.values().any(|record| {
         if record.state != "active"
             || record.subject_kind != "service"
@@ -2320,8 +2321,9 @@ async fn ensure_sib_host_support(fixture: &Fixture, service_id: &str) {
             issuer_host_proof: None,
             subject_host: None,
         };
-        state.anchors.insert(anchor.anchor_id.clone(), anchor);
+        state.insert_anchor(anchor);
     }
+    state.refresh_hash();
 }
 
 #[cfg(feature = "test-host-provider")]
@@ -3623,7 +3625,8 @@ async fn service_identity_binding_requires_service_host_and_current_host() {
     create_service("did:web:sib-policy-b.example.com").await;
     ensure_sib_host_support(&fixture, "did:web:sib-policy-b.example.com").await;
     {
-        let mut state = fixture.state.state.write().await;
+        let mut state_guard = fixture.state.state.write().await;
+        let state = Arc::make_mut(&mut *state_guard);
         let anchor_id = state
             .anchors
             .iter()
@@ -3642,6 +3645,7 @@ async fn service_identity_binding_requires_service_host_and_current_host() {
                 .unwrap();
         body.claim.host_key_binding.valid_until = Some(now_unix().saturating_sub(1));
         record.public_payload = Some(serde_json::to_value(body).unwrap());
+        state.refresh_hash();
     }
     let credential = build_service_binding_credential(
         &fixture,

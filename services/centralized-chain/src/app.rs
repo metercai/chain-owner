@@ -1,5 +1,6 @@
 //! Application state and router construction.
 
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,12 +17,70 @@ use crate::error::ApiError;
 use crate::host_authority::HostAuthority;
 use crate::state::State;
 
+/// An immutable, versioned application-state snapshot.
+///
+/// Readers clone only the `Arc`; the cached hash is computed once per successful commit.
+#[derive(Clone)]
+pub struct StateSnapshot {
+    state: State,
+    hash: String,
+}
+
+impl StateSnapshot {
+    /// Build a snapshot and compute its state hash once.
+    pub fn new(state: State) -> Self {
+        let hash = state.hash();
+        Self { state, hash }
+    }
+
+    /// Build a snapshot with an already-computed hash.
+    pub(crate) fn with_hash(state: State, hash: String) -> Self {
+        Self { state, hash }
+    }
+
+    /// Cached canonical state hash.
+    #[must_use]
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+
+    /// Borrow the immutable application state.
+    #[must_use]
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// Mutable access for tests/setup. Callers must refresh the cached hash if they rely on it.
+    pub fn state_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+
+    /// Recompute the cached hash after direct state mutation in test/setup code.
+    pub fn refresh_hash(&mut self) {
+        self.hash = self.state.hash();
+    }
+}
+
+impl Deref for StateSnapshot {
+    type Target = State;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl DerefMut for StateSnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
+}
+
 /// Shared service state.
 pub struct AppState {
     /// Resolved configuration.
     pub config: Arc<ServiceConfig>,
-    /// In-memory chain-shaped state.
-    pub state: RwLock<State>,
+    /// In-memory immutable state snapshot mirroring the chain storage.
+    pub state: RwLock<Arc<StateSnapshot>>,
     /// SQLite persistence.
     pub db: Arc<Db>,
     /// Event bus (`EventData`).
@@ -173,10 +232,11 @@ impl AppState {
                 db.save_state_only(&state, &state_hash)?;
             }
         }
+        state.rebuild_anchor_subject_index();
         let (events, _) = broadcast::channel(config.events.buffer.max(16));
         Ok(Arc::new(Self {
             config: Arc::new(config),
-            state: RwLock::new(state),
+            state: RwLock::new(Arc::new(StateSnapshot::new(state))),
             db,
             events,
             audit_head: RwLock::new(audit_head),
@@ -193,8 +253,8 @@ impl AppState {
         let _ = self.events.send(event);
     }
 
-    /// Snapshot state for reads.
-    pub async fn snapshot(&self) -> State {
+    /// Snapshot state for reads. Cloning the returned `Arc` is O(1).
+    pub async fn snapshot(&self) -> Arc<StateSnapshot> {
         self.state.read().await.clone()
     }
 

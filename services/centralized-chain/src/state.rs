@@ -1,11 +1,11 @@
 //! In-memory state mirroring the chain storage.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chain_owner_sdk::governance::business_type_str;
 use chain_owner_sdk::types::ServiceAuthorityRecord;
 use chain_sdk::{
-    AnchorRecord, AnchorType, BusinessType, ChainRole, DidRecord, ParticipantRecord,
+    AnchorRecord, AnchorSubject, AnchorType, BusinessType, ChainRole, DidRecord, ParticipantRecord,
     ServiceIdentity, ServiceRoleBinding,
 };
 use serde::{Deserialize, Serialize};
@@ -85,9 +85,52 @@ pub struct State {
     /// chain-owner issued Service HostBinding authority records (S1 dev/test storage).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub host_bindings: BTreeMap<String, HostBindingRecord>,
+    /// Derived subject -> anchor ids index. Rebuilt on load; excluded from wire/hash.
+    #[serde(skip, default)]
+    pub anchor_subject_index: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl State {
+    /// Lowercase subject key used by the derived anchor lookup index.
+    fn anchor_subject_index_key(subject: &AnchorSubject) -> String {
+        match subject {
+            AnchorSubject::Email(value) | AnchorSubject::Domain(value) => {
+                value.trim().to_ascii_lowercase()
+            }
+            AnchorSubject::Host(value) => value.trim().to_ascii_lowercase(),
+        }
+    }
+
+    /// Rebuild the derived subject -> anchor ids index from the anchor map.
+    pub fn rebuild_anchor_subject_index(&mut self) {
+        self.anchor_subject_index.clear();
+        for (anchor_id, anchor) in &self.anchors {
+            if let Some(subject) = anchor.subject.as_ref() {
+                self.anchor_subject_index
+                    .entry(Self::anchor_subject_index_key(subject))
+                    .or_default()
+                    .insert(anchor_id.clone());
+            }
+        }
+    }
+
+    /// Candidate anchor ids for a normalized subject string.
+    pub fn anchor_ids_for_subject(&self, subject: &str) -> Option<&BTreeSet<String>> {
+        self.anchor_subject_index
+            .get(&subject.trim().to_ascii_lowercase())
+    }
+
+    /// Insert an anchor while maintaining the derived subject index.
+    pub fn insert_anchor(&mut self, anchor: AnchorRecord) {
+        if let Some(subject) = anchor.subject.as_ref() {
+            self.anchor_subject_index
+                .entry(Self::anchor_subject_index_key(subject))
+                .or_default()
+                .insert(anchor.anchor_id.clone());
+        }
+        self.anchors.insert(anchor.anchor_id.clone(), anchor);
+    }
+
     /// Build state from genesis participants.
     pub fn from_genesis(genesis: &GenesisSection) -> Self {
         let mut state = Self::default();
