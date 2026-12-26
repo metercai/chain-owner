@@ -1019,11 +1019,8 @@ AIMail (did-sdk)                      Gateway (chain-sdk + did-sdk)             
 - [chain-sdk Interface Contract](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md) — 服务侧链能力、service identity、attested 读取、VC/SD 签发编排与角色门禁（v0.7.0）。
 - [did-sdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) — 密钥/DID、VC/VP/SD、HostRuntime/HostContext、Host 信任根、anchor evidence 与本地钱包（v0.7.0）。
 
-相关但不属于上述四份支撑契约的接口/产品文档：
-
-- [KeyVaultCore Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/KeyVaultCore-Interface-Contract.md)（did-sdk 内部模块的详细契约）。
-- [AIMail 内核与可信体系规划](https://github.com/metercai/aimail/blob/main/docs/aimail-core-master-plan.md)（AIMail 产品/内核规划，信任语义服从本文件）。
-- [AIMail Host 身份与 AddressWorkspaceBinding 客户端协议](https://github.com/metercai/aimail/blob/main/docs/aimail-host-identity-address-binding-client.md)（AIMail 客户端侧实现契约）。
+这五份文档构成唯一的规范闭环；其他规划、审计、历史记录或备份文档仅供追溯，不参与信任语义裁决，也不是阅读或实现上述五份文档所必需的依赖。did-sdk 的子契约已合入
+[DidSdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md)，其余旧文档已归档留存。
 
 建议阅读顺序：
 

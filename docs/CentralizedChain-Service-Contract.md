@@ -10,9 +10,6 @@
 | Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) is authoritative for the cross-contract concepts of Principal, Key, Role, Credential, Anchor, VC and Proof. This contract remains authoritative for the centralized service interface. |
 | Baseline | **v0.7.0, 2026-12-26 v8 baseline** — `HostID = HostDID = Ed25519 did:key`; single HostKeyBinding v2; HostRef = host_id + host_key_binding_hash; Host-signed `host-trust-roots`; ServiceID = did:web with ServiceRoleBinding and live Service HostBinding. Baseline reference: `2026-12-24-did-sdk-store-and-verification-foundation.md` §0.1 (2026-12-26 v8 amendment); execution evidence: `2026-12-25-did-sdk-v8-execution-status.md`. |
 
-Production targets (B/S2) and deployment configuration:
-[Host production targets and configuration](../../plans/2026-12-23-host-production-targets-and-configuration.md).
-
 **Trust-model position.** The service is the chain-owner authority/record-proof source: it stores
 authority state (participants, services, anchor records, types, DIDs, Service HostBindings), signs
 `AnchorProof`/participant/service/Service HostBinding record proofs with its anchor proof signer
