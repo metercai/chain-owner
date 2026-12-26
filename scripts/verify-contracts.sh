@@ -12,7 +12,7 @@ test -f configs/chain-owner-sdk.toml.example
 test -f configs/centralized-chain.toml.example
 test -f docs/ChainOwnerSdk-Interface-Contract.md
 test -f docs/CentralizedChain-Service-Contract.md
-test "$(find docs -maxdepth 1 -type f | wc -l | tr -d ' ')" = "2"
+test "$(find docs -maxdepth 1 -type f | wc -l | tr -d ' ')" = "4"
 
 grep -q 'pub trait ChainOwnerSdk' crates/chain-owner-sdk/src/sdk.rs
 grep -q 'pub struct GovernanceRules' crates/chain-owner-sdk/src/embedded.rs
