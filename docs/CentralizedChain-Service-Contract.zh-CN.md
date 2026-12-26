@@ -80,8 +80,7 @@ ChainOwnerRequest-v2
 {canonical_json(body)}
 ```
 
-末尾没有换行。`timestamp` 是 Unix 秒（±300 s）；`nonce` 是 32 个小写 hex 字符；nonce 在签名校验之后、participant 查询之前被 SQLite
-消费。Header 为 `x-chain-version:
+末尾没有换行。`timestamp` 是 Unix 秒（±300 s）；`nonce` 是 32 个小写 hex 字符；nonce 在 admission 阶段校验，并在写入成功提交时原子地消费进规范 State（失败或无效的写入不消费）。Header 为 `x-chain-version:
 2`、`x-chain-timestamp`、`x-chain-nonce`、`x-chain-signer`（`chain-account/<SS58>`）、`x-chain-signature`、`x-chain-op`。op
 不匹配、signer/signature 格式错误或缺少 header 是 401 `UNAUTHORIZED`；重复 nonce 是 409 `REQUEST_REPLAY`；错误
 timestamp 是 401 `REQUEST_EXPIRED`；不支持的 version 是 401 `REQUEST_AUTH_VERSION_UNSUPPORTED`。没有 body
@@ -155,7 +154,7 @@ HostBinding 为
   /participants/{participant_id}/controller-did`。`did_signature`、`new_operator_signature`、`new_did_signature`
   是小写 hex 的 `GovernanceProof` 字节。controller DID 可以是 did:web（用加固 resolver 解析）或
   did:key。operator/controller 唯一性冲突是 409；root operator 轮换是 409 `ROOT_OPERATOR_ROTATION_FORBIDDEN`；停用
-  root 签名者是 400。成功的 governance proof 持久化消费于 `consumed_governance_proofs`（在 state hash 之外）。
+  root 签名者是 400。成功的 governance proof 消费于 `consumed_governance_proofs`（属于规范 state hash 与 snapshot）。
 - `POST /anchor-types` 与 `POST /business-types` 仅 root 可调用且幂等；`business_types`
   是描述性的，从不是授权。两个集合都没有公开读取路由。removed type 以 422 `ANCHOR_TYPE_UNSUPPORTED` 拒绝；历史 anchor 仍可读取。
 
@@ -246,19 +245,19 @@ ServiceHostBindingAttestation-v1\n{nonce}\n{attested_at}\n{binding_json}
 ## 5. State、快照与限制
 
 内存 state 包括 participants 和索引、anchors、anchor types/business types、idempotency 记录、service
-authorities、service identities、role-binding history 与 `host_bindings`。`state_hash` 是完整 state 的
-canonical JSON 的 `sha256:<hex>`（包括 idempotency、service authority delegation 与非空 host bindings）。成功写入在
-SQLite 中原子更新 state、audit 与 events。启动时验证 state hash、完整 audit chain/head
-和不变量。`consumed_governance_proofs` 与 `consumed_request_nonces` 是 state hash 与 snapshot 之外的持久
-replay-protection 表。
+authorities、service identities、role-binding history、`host_bindings` 与 replay ledger（`consumed_request_nonces`、
+`consumed_governance_proofs`、`consumed_service_binding_ids`）。`state_hash` 是完整 state 的 canonical JSON
+的 `sha256:<hex>`，包含这些 ledger。成功写入在同一 SQLite 事务中更新 state 与 audit；events 在提交后
+best-effort 发出。启动时验证 state hash、完整 audit chain/head 与不变量。replay ledger 属于 state hash 与 snapshot；
+只有成功提交的写入才消费 nonce、proof fingerprint 或 binding id。
 
-Snapshot manifest version 是 `chain-owner-snapshot/2`；签名覆盖 `ChainOwnerSnapshot-v2\n` 加 canonical
+Snapshot manifest version 是 `chain-owner-snapshot/3`；签名覆盖 `ChainOwnerSnapshot-v3\n` 加 canonical
 manifest JSON。`/snapshot` 需要签名者，并抬高单调 audit floor；`/restore` 要求精确当前签名者、有效 manifest 与 state hash、在包含
-audit 时执行 audit-chain 检查，并拒绝低于 snapshot head 的 floor（409 `SNAPSHOT_HEAD_REGRESSION`）。Version 1
-snapshot 不接受。成功的 state-mutating 写入追加 hash 链审计条目；幂等 anchor replay 不追加。
+audit 时执行 audit-chain 检查，并拒绝低于 snapshot head 的 floor（409 `SNAPSHOT_HEAD_REGRESSION`）。旧 snapshot version
+不接受。成功的 state-mutating 写入追加 hash 链审计条目；幂等 anchor replay 不追加。
 
-本服务是单实例的；没有 HA、多实例协调、外部 chain 进程或事件回放。没有独立的 service/governance authority key、独立 authority state 或
-snapshot v3。HostBinding 属于 state hash 与 snapshots 中的 `host_bindings`。需要 Service HostBinding
+本服务是单实例的；没有 HA、多实例协调、外部 chain 进程或事件回放。没有独立的 service/governance authority key 或独立
+authority state。HostBinding 属于 state hash 与 snapshots 中的 `host_bindings`。需要 Service HostBinding
 证据的客户端必须使用 attested 端点并用 Host root 校验；其他路由不是替代信任来源。
 
 ## 6. 五份核心契约

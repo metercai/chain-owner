@@ -277,7 +277,7 @@ v1 and a separate did:key issuer binding are not part of the current trust model
   dev/test build, when `[host_bindings].enabled`, the anchor proof signer may also serve as the authority signer for
   Service/Participant HostBindings, while the proof domains remain separate.
 - chain-owner is a single-instance SQLite service holding authoritative state such as host_bindings, idempotency and
-  service authority/state. Its snapshot signature is `chain-owner-snapshot/2`; restore accepts only the current signer
+  service authority/state. Its snapshot signature is `chain-owner-snapshot/3`; restore accepts only the current signer
   and a monotonic floor is enforced; there is no multi-instance, HA, chain node or event replay. The admin bearer token
   is used only for snapshot/restore and `/platform/service-role-bindings` bootstrap, not as a Participant identity. The
   service stores no VC body.

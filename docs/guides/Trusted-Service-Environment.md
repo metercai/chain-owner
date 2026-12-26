@@ -242,7 +242,7 @@ Provider Credential，加密不改变其类型。只有 v2 格式可用，HostLi
   `[host_bindings].enabled` 时 anchor proof signer 也可作为 Service/Participant HostBinding 的 authority
   signer，但 proof domain 分离。
 - chain-owner 是单实例 SQLite 服务，维护 host_bindings、idempotency、service authority/state 等权威状态；快照签名为
-  `chain-owner-snapshot/2`，restore 只接受当前 signer，且有单调 floor；没有多实例、HA、链节点或事件回放。admin bearer token 只用于
+  `chain-owner-snapshot/3`，restore 只接受当前 signer，且有单调 floor；没有多实例、HA、链节点或事件回放。admin bearer token 只用于
   snapshot/restore 与 `/platform/service-role-bindings` bootstrap，不是 Participant 身份。服务不保存 VC 本体。
 - `chain-owner-sdk` 的 `GovernanceRules`/`AuthorizedEmbedded` 可在 host 内嵌运行，但 host
   必须自己提供认证、持久化、事务、审计、durable `consume_proof` 与 did:web resolver。Mock 后端只用于测试，不是生产 authority。

@@ -96,8 +96,8 @@ ChainOwnerRequest-v2
 ```
 
 There is no trailing newline. `timestamp` is Unix seconds (±300 s); `nonce` is 32 lowercase hex
-characters; `nonce` is consumed in SQLite after signature verification and before participant
-lookup. Headers: `x-chain-version: 2`, `x-chain-timestamp`, `x-chain-nonce`, `x-chain-signer`
+characters; `nonce` is verified during admission and consumed atomically in the canonical State
+when the write commits (a failed or invalid write does not consume it). Headers: `x-chain-version: 2`, `x-chain-timestamp`, `x-chain-nonce`, `x-chain-signer`
 (`chain-account/<SS58>`), `x-chain-signature`, `x-chain-op`. An op mismatch, malformed signer or
 signature, or absent header is 401 `UNAUTHORIZED`; a duplicate nonce is 409 `REQUEST_REPLAY`;
 bad timestamps are 401 `REQUEST_EXPIRED`; unsupported versions are 401
@@ -185,7 +185,7 @@ handling:
   `GovernanceProof` bytes. Controller DIDs may be did:web (resolved with the hardened resolver)
   or did:key. Operator/controller uniqueness conflicts are 409; root-operator rotation is 409
   `ROOT_OPERATOR_ROTATION_FORBIDDEN`; deactivating the root signer is 400. Successful governance
-  proofs are consumed persistently in `consumed_governance_proofs` (outside state hash).
+  proofs are consumed in `consumed_governance_proofs` (part of the canonical state hash and snapshots).
 - `POST /anchor-types` and `POST /business-types` are root-only and idempotent; `business_types`
   is descriptive and never authorization. No public read route exists for either set. Removed
   types are rejected with 422 `ANCHOR_TYPE_UNSUPPORTED`; historical anchors remain readable.
@@ -294,25 +294,26 @@ endpoint; `[host].trust_roots_file` only bootstraps the chain-owner Host's own d
 ## 5. State, snapshots and limits
 
 The in-memory state includes participants and indexes, anchors, anchor types/business types,
-idempotency records, service authorities, service identities, role-binding history and
-`host_bindings`. `state_hash` is `sha256:<hex>` over the canonical JSON of the full state
-(including idempotency, service authority delegation and non-empty host bindings). Successful
-writes update state, audit and events atomically in SQLite. Startup verifies state hash, full
-audit chain/head and invariants. `consumed_governance_proofs` and `consumed_request_nonces` are
-persistent replay-protection tables outside the state hash and snapshots.
+idempotency records, service authorities, service identities, role-binding history,
+`host_bindings`, and replay ledgers (`consumed_request_nonces`, `consumed_governance_proofs`,
+`consumed_service_binding_ids`). `state_hash` is `sha256:<hex>` over the canonical JSON of the
+full state, including those ledgers. Successful writes update state and audit in one SQLite
+transaction; events are emitted best-effort after commit. Startup verifies state hash, full
+audit chain/head and invariants. Replay ledgers are part of the state hash and snapshots; only a
+successfully committed write consumes a nonce, proof fingerprint or binding id.
 
-Snapshot manifest version is `chain-owner-snapshot/2`; the signature covers
-`ChainOwnerSnapshot-v2\n` plus canonical manifest JSON. `/snapshot` requires the signer and
+Snapshot manifest version is `chain-owner-snapshot/3`; the signature covers
+`ChainOwnerSnapshot-v3\n` plus canonical manifest JSON. `/snapshot` requires the signer and
 raises a monotonic audit floor; `/restore` requires the exact current signer, a valid manifest
 and state hash, an audit-chain check when included, and rejects a floor below the snapshot head
-(409 `SNAPSHOT_HEAD_REGRESSION`). Version 1 snapshots are not accepted. Successful state-mutating
-writes append the hash-chained audit entry; idempotent anchor replays do not.
+(409 `SNAPSHOT_HEAD_REGRESSION`). Older snapshot versions are not accepted. Successful
+state-mutating writes append the hash-chained audit entry; idempotent anchor replays do not.
 
 The service is single-instance; there is no HA, multi-instance coordination, external chain
-process or event replay. There is no separate service/governance authority key, separate
-authority state or snapshot v3. HostBindings are part of `host_bindings` in the state hash and
-snapshots. Clients that need evidence of a Service HostBinding must use the attested endpoint
-and verify it against Host roots; other routes are not alternate sources of trust.
+process or event replay. There is no separate service/governance authority key or separate
+authority state. HostBindings are part of `host_bindings` in the state hash and snapshots.
+Clients that need evidence of a Service HostBinding must use the attested endpoint and verify it
+against Host roots; other routes are not alternate sources of trust.
 
 ## 6. Five-document core
 
