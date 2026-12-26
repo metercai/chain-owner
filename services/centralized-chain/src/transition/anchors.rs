@@ -1,0 +1,784 @@
+//! Anchor state transitions: create, revoke, renew, HostIdentityAnchor and delegated anchors.
+
+use std::collections::BTreeMap;
+
+use chain_owner_sdk::governance::{build_delegated_anchor_record, delegated_anchor_payload_hash};
+use chain_sdk::did_sdk::host::{
+    HOST_IDENTITY_ANCHOR_PROFILE, HostExecutionProof, HostIdentityAnchor, HostIdentityAnchorError,
+    HostRef, PrincipalHostBinding,
+};
+use chain_sdk::{
+    AnchorProfileClass, AnchorRecord, AnchorSubject, AnchorType, ChainRole, ParticipantRecord,
+    ServiceIdentityState, ServiceKind, ServiceRole,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::host_bindings::map_host_binding_error;
+use super::{
+    TransitionActor, TransitionContext, TransitionError, TransitionOutcome, ensure_issuer,
+    ensure_root,
+};
+use crate::host_identity::{
+    ChainOwnerHostBindingAuthority, HostAuthorityIssuers, current_host_anchor,
+};
+use crate::state::{AnchorIdempotencyRecord, HostBindingRecord, State};
+
+/// Whether `anchor_type` may still be issued under the current anchor profile.
+pub fn ensure_anchor_type_issuable(anchor_type: &AnchorType) -> Result<(), TransitionError> {
+    if anchor_type.profile_class() == AnchorProfileClass::Removed {
+        return Err(TransitionError::unprocessable(
+            "ANCHOR_TYPE_UNSUPPORTED",
+            format!(
+                "anchor type {} is retired and cannot be issued",
+                anchor_type.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn subject_email_domain(subject: &AnchorSubject) -> Option<&str> {
+    match subject {
+        AnchorSubject::Email(email) => email.rsplit_once('@').map(|(_, domain)| domain),
+        AnchorSubject::Domain(_) => None,
+        AnchorSubject::Host(_) => None,
+    }
+}
+
+fn subject_domain(subject: &AnchorSubject) -> Option<&str> {
+    match subject {
+        AnchorSubject::Email(email) => email.rsplit_once('@').map(|(_, domain)| domain),
+        AnchorSubject::Domain(domain) => Some(domain),
+        AnchorSubject::Host(_) => None,
+    }
+}
+
+fn validate_subject(
+    participant: &ParticipantRecord,
+    anchor_type: &AnchorType,
+    subject: Option<&AnchorSubject>,
+) -> Result<(), TransitionError> {
+    let required_kind = match anchor_type {
+        AnchorType::EmailBinding => Some("Email"),
+        AnchorType::DomainControl => Some("Domain"),
+        _ => None,
+    };
+    let Some(expected) = required_kind else {
+        return Ok(());
+    };
+    let Some(subject) = subject else {
+        return Err(TransitionError::invalid(format!(
+            "subject is required for {anchor_type:?}"
+        )));
+    };
+    match (expected, subject) {
+        ("Email", AnchorSubject::Email(_)) | ("Domain", AnchorSubject::Domain(_)) => {}
+        _ => {
+            return Err(TransitionError::invalid(format!(
+                "subject kind does not match {anchor_type:?}"
+            )));
+        }
+    }
+    let Some(domain) = subject_domain(subject) else {
+        return Err(TransitionError::invalid("subject has no domain"));
+    };
+    if domain.is_empty()
+        || subject_email_domain(subject).is_some_and(str::is_empty)
+        || participant
+            .authorized_domains
+            .iter()
+            .all(|authorized| !authorized.eq_ignore_ascii_case(domain))
+    {
+        return Err(TransitionError::new(
+            403,
+            "DOMAIN_NOT_AUTHORIZED",
+            format!("domain {domain} is not authorized for issuer"),
+        )
+        .with_details(json!({
+            "domain": domain,
+            "authorized_domains": participant.authorized_domains,
+        })));
+    }
+    Ok(())
+}
+
+/// Reject a second active EmailBinding for the same canonical email owned by another service.
+fn ensure_unique_address_owner(
+    anchors: &BTreeMap<String, AnchorRecord>,
+    anchor_type: &AnchorType,
+    subject: Option<&AnchorSubject>,
+    requested_service_id: Option<&str>,
+    exclude_anchor_id: Option<&str>,
+    now: u64,
+) -> Result<(), TransitionError> {
+    if !matches!(anchor_type, AnchorType::EmailBinding) {
+        return Ok(());
+    }
+    let Some(AnchorSubject::Email(email)) = subject else {
+        return Ok(());
+    };
+    let email = email.trim().to_ascii_lowercase();
+    if email.is_empty() {
+        return Ok(());
+    }
+    for existing in anchors.values() {
+        if exclude_anchor_id == Some(existing.anchor_id.as_str()) {
+            continue;
+        }
+        if !matches!(existing.anchor_type, AnchorType::EmailBinding) {
+            continue;
+        }
+        if existing.revoked || (existing.valid_until != 0 && existing.valid_until <= now) {
+            continue;
+        }
+        let Some(AnchorSubject::Email(existing_email)) = existing.subject.as_ref() else {
+            continue;
+        };
+        if existing_email.trim().to_ascii_lowercase() != email {
+            continue;
+        }
+        if existing.service_id.as_deref() != requested_service_id {
+            return Err(TransitionError::conflict(
+                "ADDRESS_ISSUER_CONFLICT",
+                format!(
+                    "address {email} already has an active fact anchor owned by another service"
+                ),
+            )
+            .with_details(json!({
+                "anchor_type": anchor_type,
+                "subject": {"kind": "Email", "value": email},
+                "existing_anchor_id": &existing.anchor_id,
+                "existing_service_id": &existing.service_id,
+                "requested_service_id": requested_service_id,
+            })));
+        }
+    }
+    Ok(())
+}
+
+/// Typed command for `POST /anchors`.
+#[derive(Debug, Clone)]
+pub struct CreateAnchorCommand {
+    /// Authenticated signer.
+    pub actor: TransitionActor,
+    /// Anchor type to create.
+    pub anchor_type: AnchorType,
+    /// Payload hash covered by the anchor.
+    pub payload_hash: String,
+    /// Expiry (0 = permanent).
+    pub valid_until: u64,
+    /// Optional subject.
+    pub subject: Option<AnchorSubject>,
+    /// Optional public payload.
+    pub public_payload: Option<Value>,
+    /// Service scope.
+    pub service_id: Option<String>,
+    /// Optional idempotency key.
+    pub idempotency_key: Option<String>,
+    /// Optional anchor profile.
+    pub profile: Option<String>,
+    /// Issuer HostRef.
+    pub issuer_host: Option<HostRef>,
+    /// Issuer Host execution proof.
+    pub issuer_host_proof: Option<HostExecutionProof>,
+    /// Subject HostID.
+    pub subject_host: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn anchor_create_fingerprint(command: &CreateAnchorCommand) -> Result<String, TransitionError> {
+    let fields = json!({
+        "issuer_did": command.actor.did(),
+        "anchor_type": command.anchor_type,
+        "payload_hash": command.payload_hash,
+        "valid_until": command.valid_until,
+        "subject": command.subject,
+        "public_payload": command.public_payload,
+        "service_id": command.service_id,
+        "profile": command.profile,
+        "issuer_host": command.issuer_host,
+        "issuer_host_proof": command.issuer_host_proof,
+        "subject_host": command.subject_host,
+    });
+    let canonical = chain_sdk::canonical_json(&fields)
+        .map_err(|error| TransitionError::internal(format!("canonical create request: {error}")))?;
+    Ok(format!("sha256:{}", hex::encode(Sha256::digest(canonical))))
+}
+
+/// Apply a create-anchor command.
+pub fn apply_create_anchor(
+    state: &mut State,
+    context: &TransitionContext,
+    command: CreateAnchorCommand,
+) -> Result<TransitionOutcome<String>, TransitionError> {
+    ensure_issuer(&command.actor)?;
+    let actor_id = command.actor.id();
+    let live_actor = state
+        .participants
+        .get(&actor_id)
+        .cloned()
+        .ok_or_else(|| TransitionError::unauthorized("signer participant no longer exists"))?;
+    if !live_actor.active {
+        return Err(TransitionError::conflict(
+            "PARTICIPANT_INACTIVE",
+            "participant is inactive",
+        ));
+    }
+    if !matches!(
+        live_actor.chain_role,
+        ChainRole::Issuer | ChainRole::ChainOwner
+    ) {
+        return Err(TransitionError::forbidden(
+            "participant cannot create anchors",
+        ));
+    }
+    if live_actor.operator != command.actor.operator()
+        || live_actor.controller_did != command.actor.did()
+    {
+        return Err(TransitionError::unauthorized(
+            "participant identity changed; retry the signed request",
+        ));
+    }
+    let fingerprint = anchor_create_fingerprint(&command)?;
+    if let Some(key) = command.idempotency_key.as_deref()
+        && let Some(record) = state
+            .anchor_idempotency
+            .get(&actor_id)
+            .and_then(|records| records.get(key))
+    {
+        if record.request_fingerprint == fingerprint {
+            return Ok(TransitionOutcome::unchanged(record.anchor_id.clone()));
+        }
+        return Err(TransitionError::conflict(
+            "IDEMPOTENCY_KEY_CONFLICT",
+            "idempotency_key was already used for a different anchor request",
+        ));
+    }
+    validate_subject(&live_actor, &command.anchor_type, command.subject.as_ref())?;
+    if let Some(service_id) = command.service_id.as_deref() {
+        let identity = state.service_identities.get(service_id).ok_or_else(|| {
+            TransitionError::forbidden(format!("service {service_id} is not registered"))
+        })?;
+        if identity.state != ServiceIdentityState::Active {
+            return Err(TransitionError::forbidden(format!(
+                "service {service_id} is not active"
+            )));
+        }
+        if !identity
+            .active_role_bindings(context.block_time)
+            .iter()
+            .any(|binding| binding.role == ServiceRole::Issuer && binding.scope.is_some())
+        {
+            return Err(TransitionError::forbidden(format!(
+                "service {service_id} has no active issuer role binding"
+            )));
+        }
+    }
+    if !state.anchor_types.contains(&command.anchor_type) {
+        return Err(TransitionError::conflict(
+            "ANCHOR_TYPE_NOT_REGISTERED",
+            format!("anchor type not registered: {:?}", command.anchor_type),
+        )
+        .with_details(json!({"anchor_type": &command.anchor_type})));
+    }
+    let now = context.block_time;
+    ensure_unique_address_owner(
+        &state.anchors,
+        &command.anchor_type,
+        command.subject.as_ref(),
+        command.service_id.as_deref(),
+        None,
+        now,
+    )?;
+    state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
+    let anchor_id = format!("0x{:064x}", state.next_anchor_seq);
+    let record = AnchorRecord {
+        anchor_id: anchor_id.clone(),
+        anchor_type: command.anchor_type,
+        submitter_id: actor_id,
+        issuer_did: live_actor.controller_did,
+        delegated_by_did: None,
+        payload_hash: command.payload_hash,
+        revoked: false,
+        created_at: now,
+        valid_until: command.valid_until,
+        subject: command.subject,
+        public_payload: command.public_payload,
+        service_id: command.service_id,
+        profile: command.profile,
+        issuer_host: command.issuer_host,
+        issuer_host_proof: command.issuer_host_proof,
+        subject_host: command.subject_host,
+    };
+    state.insert_anchor(record);
+    if let Some(key) = command.idempotency_key {
+        state
+            .anchor_idempotency
+            .entry(actor_id)
+            .or_default()
+            .insert(
+                key,
+                AnchorIdempotencyRecord {
+                    anchor_id: anchor_id.clone(),
+                    request_fingerprint: fingerprint,
+                },
+            );
+    }
+    Ok(TransitionOutcome::changed(anchor_id))
+}
+
+/// Typed command for `POST /anchors/{anchor_id}/revoke`.
+#[derive(Debug, Clone)]
+pub struct RevokeAnchorCommand {
+    /// Authenticated signer.
+    pub actor: TransitionActor,
+    /// Target anchor id.
+    pub anchor_id: String,
+}
+
+/// Apply a revoke-anchor command.
+pub fn apply_revoke_anchor(
+    state: &mut State,
+    _context: &TransitionContext,
+    command: RevokeAnchorCommand,
+) -> Result<TransitionOutcome<()>, TransitionError> {
+    ensure_issuer(&command.actor)?;
+    let is_root = command.actor.role() == ChainRole::ChainOwner;
+    let anchor = state.anchors.get_mut(&command.anchor_id).ok_or_else(|| {
+        TransitionError::not_found(
+            "ANCHOR_NOT_FOUND",
+            format!("anchor {} not found", command.anchor_id),
+        )
+    })?;
+    if anchor.revoked {
+        return Err(TransitionError::conflict(
+            "ANCHOR_REVOKED",
+            format!("anchor {} already revoked", command.anchor_id),
+        ));
+    }
+    if anchor.submitter_id != command.actor.id() && !is_root {
+        return Err(TransitionError::forbidden(
+            "only submitter or ChainOwner can revoke",
+        ));
+    }
+    anchor.revoked = true;
+    Ok(TransitionOutcome::changed(()))
+}
+
+/// Typed command for `POST /anchors/{anchor_id}/renew`.
+#[derive(Debug, Clone)]
+pub struct RenewAnchorCommand {
+    /// Authenticated signer.
+    pub actor: TransitionActor,
+    /// Target anchor id.
+    pub anchor_id: String,
+    /// New validity end (must be > 0).
+    pub valid_until: u64,
+}
+
+/// Apply a renew-anchor command.
+pub fn apply_renew_anchor(
+    state: &mut State,
+    context: &TransitionContext,
+    command: RenewAnchorCommand,
+) -> Result<TransitionOutcome<()>, TransitionError> {
+    ensure_issuer(&command.actor)?;
+    let is_root = command.actor.role() == ChainRole::ChainOwner;
+    let anchor = state.anchors.get(&command.anchor_id).ok_or_else(|| {
+        TransitionError::not_found(
+            "ANCHOR_NOT_FOUND",
+            format!("anchor {} not found", command.anchor_id),
+        )
+    })?;
+    if anchor.revoked {
+        return Err(TransitionError::conflict(
+            "ANCHOR_REVOKED",
+            "anchor is revoked",
+        ));
+    }
+    ensure_anchor_type_issuable(&anchor.anchor_type)?;
+    if anchor.valid_until == 0 {
+        return Err(TransitionError::conflict(
+            "ANCHOR_PERMANENT",
+            "anchor is permanent",
+        ));
+    }
+    if anchor.submitter_id != command.actor.id() && !is_root {
+        return Err(TransitionError::forbidden(
+            "only submitter or ChainOwner can renew",
+        ));
+    }
+    if command.valid_until == 0 {
+        return Err(TransitionError::invalid("new valid_until must be > 0"));
+    }
+    ensure_unique_address_owner(
+        &state.anchors,
+        &anchor.anchor_type,
+        anchor.subject.as_ref(),
+        anchor.service_id.as_deref(),
+        Some(&command.anchor_id),
+        context.block_time,
+    )?;
+    let Some(anchor) = state.anchors.get_mut(&command.anchor_id) else {
+        return Err(TransitionError::not_found(
+            "ANCHOR_NOT_FOUND",
+            format!("anchor {} not found", command.anchor_id),
+        ));
+    };
+    anchor.valid_until = command.valid_until;
+    Ok(TransitionOutcome::changed(()))
+}
+
+/// Observed did:web-derived authority facts for HostIdentityAnchor registration.
+///
+/// The adapter resolves did:web documents and derives this allow-list before the
+/// transition; the transition itself never performs network I/O.
+#[derive(Debug, Clone, Default)]
+pub struct HostIdentityAuthorityObservation {
+    /// Chain-owner service HostBinding authority DID, when HostBindings are enabled.
+    pub service_host_binding_authority: Option<String>,
+    /// Active ServiceID issuer did:key authorities derived from did:web documents.
+    pub service_issuer_did_keys: Vec<(ServiceKind, String)>,
+}
+
+/// Typed command for `POST /host-identity-anchors`.
+#[derive(Debug, Clone)]
+pub struct RegisterHostIdentityAnchorCommand {
+    /// Authenticated signer.
+    pub actor: TransitionActor,
+    /// Signed HostIdentityAnchor body.
+    pub anchor: HostIdentityAnchor,
+}
+
+/// Map a HostIdentityAnchor verification error to the existing API semantics.
+pub fn map_host_identity_anchor_error(error: HostIdentityAnchorError) -> TransitionError {
+    TransitionError::unprocessable("INVALID_HOST_IDENTITY_ANCHOR", error.to_string())
+}
+
+/// Apply a HostIdentityAnchor registration command.
+pub async fn apply_register_host_identity_anchor(
+    state: &mut State,
+    context: &TransitionContext,
+    command: RegisterHostIdentityAnchorCommand,
+    observation: &HostIdentityAuthorityObservation,
+) -> Result<TransitionOutcome<String>, TransitionError> {
+    ensure_issuer(&command.actor)?;
+    let actor_id = command.actor.id();
+    let live_actor = state
+        .participants
+        .get(&actor_id)
+        .cloned()
+        .ok_or_else(|| TransitionError::unauthorized("signer participant no longer exists"))?;
+    if !live_actor.active {
+        return Err(TransitionError::conflict(
+            "PARTICIPANT_INACTIVE",
+            "participant is inactive",
+        ));
+    }
+    if !matches!(
+        live_actor.chain_role,
+        ChainRole::Issuer | ChainRole::ChainOwner
+    ) {
+        return Err(TransitionError::forbidden(
+            "participant cannot register HostIdentityAnchor",
+        ));
+    }
+    if live_actor.operator != command.actor.operator()
+        || live_actor.controller_did != command.actor.did()
+    {
+        return Err(TransitionError::unauthorized(
+            "participant identity changed; retry the signed request",
+        ));
+    }
+    if !state.anchor_types.contains(&AnchorType::HostIdentityAnchor) {
+        return Err(TransitionError::conflict(
+            "ANCHOR_TYPE_NOT_REGISTERED",
+            "anchor type not registered: HostIdentityAnchor",
+        )
+        .with_details(json!({"anchor_type": &AnchorType::HostIdentityAnchor})));
+    }
+    let host_id = command.anchor.claim.host_key_binding.host_id.clone();
+    if current_host_anchor(state, &host_id)
+        .map_err(TransitionError::internal)?
+        .is_some()
+    {
+        return Err(TransitionError::conflict(
+            "HOST_IDENTITY_ALREADY_REGISTERED",
+            "HostID already has a HostIdentityAnchor; v8 HostID is its key and cannot rotate",
+        ));
+    }
+    let now = context.block_time;
+    let mut authority = HostAuthorityIssuers::from_state(state, now);
+    if let Some(issuer) = observation.service_host_binding_authority.as_deref() {
+        authority.allow_service_authority(issuer);
+    }
+    for (service_kind, issuer_did) in &observation.service_issuer_did_keys {
+        authority.allow_issuer_did_key(*service_kind, issuer_did.clone());
+    }
+    let authority = ChainOwnerHostBindingAuthority::new(authority);
+    command
+        .anchor
+        .verify_initial(&authority)
+        .await
+        .map_err(map_host_identity_anchor_error)?;
+    for binding in &command.anchor.claim.initial_authority_host_bindings {
+        if !binding.claims.is_active_at(now) {
+            return Err(TransitionError::unprocessable(
+                "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE",
+                "initial authority HostBinding is not active at the request time",
+            ));
+        }
+    }
+    if !command.anchor.claim.host_key_binding.is_valid_at(now) {
+        return Err(TransitionError::unprocessable(
+            "HOST_IDENTITY_KEY_NOT_ACTIVE",
+            "HostKeyBinding is not active at the request time",
+        ));
+    }
+    {
+        let mut live_authority = HostAuthorityIssuers::from_state(state, now);
+        if let Some(issuer) = observation.service_host_binding_authority.as_deref() {
+            live_authority.allow_service_authority(issuer);
+        }
+        for (service_kind, issuer_did) in &observation.service_issuer_did_keys {
+            live_authority.allow_issuer_did_key(*service_kind, issuer_did.clone());
+        }
+        for binding in &command.anchor.claim.initial_authority_host_bindings {
+            if !live_authority.allows_binding(binding) {
+                return Err(TransitionError::conflict(
+                    "HOST_IDENTITY_AUTHORITY_CHANGED",
+                    "initial HostBinding authority is no longer active",
+                ));
+            }
+            if let Some(issuer) = observation.service_host_binding_authority.as_deref()
+                && matches!(
+                    binding.claims.subject_kind.as_str(),
+                    "service" | "participant"
+                )
+                && binding.claims.issuer == issuer
+            {
+                let binding_hash = binding.binding_hash().map_err(map_host_binding_error)?;
+                let record = state
+                    .host_bindings
+                    .get(&binding_hash)
+                    .cloned()
+                    .ok_or_else(|| {
+                        TransitionError::unprocessable(
+                            "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE",
+                            "chain-owner issued Service HostBinding record is missing",
+                        )
+                    })?;
+                let expired = record
+                    .valid_until
+                    .is_some_and(|valid_until| valid_until <= now);
+                if record.state != "active" || expired {
+                    return Err(TransitionError::unprocessable(
+                        "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE",
+                        "chain-owner issued HostBinding authority record is not active",
+                    ));
+                }
+            }
+            if !binding.claims.is_active_at(now) {
+                return Err(TransitionError::unprocessable(
+                    "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE",
+                    "initial authority HostBinding is not active",
+                ));
+            }
+        }
+    }
+    if !command.anchor.claim.host_key_binding.is_valid_at(now) {
+        return Err(TransitionError::unprocessable(
+            "HOST_IDENTITY_KEY_NOT_ACTIVE",
+            "HostKeyBinding is not active",
+        ));
+    }
+    let payload_hash = command
+        .anchor
+        .claim
+        .claim_hash()
+        .map_err(map_host_identity_anchor_error)?;
+    let public_payload = serde_json::to_value(&command.anchor).map_err(|error| {
+        TransitionError::internal(format!("serialize HostIdentityAnchor: {error}"))
+    })?;
+    let valid_until = command
+        .anchor
+        .claim
+        .host_key_binding
+        .valid_until
+        .unwrap_or(0);
+    state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
+    let anchor_id = format!("0x{:064x}", state.next_anchor_seq);
+    state.insert_anchor(AnchorRecord {
+        anchor_id: anchor_id.clone(),
+        anchor_type: AnchorType::HostIdentityAnchor,
+        submitter_id: actor_id,
+        issuer_did: host_id.clone(),
+        delegated_by_did: None,
+        payload_hash,
+        revoked: false,
+        created_at: now,
+        valid_until,
+        subject: Some(AnchorSubject::Host(host_id)),
+        public_payload: Some(public_payload),
+        service_id: None,
+        profile: Some(HOST_IDENTITY_ANCHOR_PROFILE.into()),
+        issuer_host: None,
+        issuer_host_proof: None,
+        subject_host: None,
+    });
+    Ok(TransitionOutcome::changed(anchor_id))
+}
+
+/// Typed command for `POST /delegated-anchors`.
+#[derive(Debug, Clone)]
+pub struct SubmitDelegatedAnchorCommand {
+    /// Authenticated root signer.
+    pub actor: TransitionActor,
+    /// Semantic issuer DID (`did:key`).
+    pub issuer_did: String,
+    /// VC subject DID.
+    pub subject_did: String,
+    /// VC type.
+    pub vc_type: String,
+    /// VC hash (`blake2b:<hex>`).
+    pub vc_hash: String,
+    /// Expiry (0 = permanent).
+    pub valid_until: u64,
+}
+
+/// Apply a delegated-anchor command.
+pub fn apply_submit_delegated_anchor(
+    state: &mut State,
+    context: &TransitionContext,
+    command: SubmitDelegatedAnchorCommand,
+) -> Result<TransitionOutcome<String>, TransitionError> {
+    ensure_root(&command.actor, context)?;
+    if !context.issuer_policy.allows(&command.vc_type) {
+        return Err(TransitionError::forbidden(
+            "issuer is not authorized for this VC type",
+        ));
+    }
+    if !state.anchor_types.contains(&AnchorType::IssuedVc) {
+        return Err(TransitionError::conflict(
+            "ANCHOR_TYPE_NOT_REGISTERED",
+            "IssuedVc is not registered",
+        )
+        .with_details(json!({"anchor_type": AnchorType::IssuedVc})));
+    }
+    let payload_hash = delegated_anchor_payload_hash(
+        &command.issuer_did,
+        &command.subject_did,
+        &command.vc_type,
+        &command.vc_hash,
+    )
+    .map_err(|error| match error {
+        chain_owner_sdk::ChainOwnerError::InvalidArgument(message) => {
+            TransitionError::invalid(message)
+        }
+        other => TransitionError::invalid(other.to_string()),
+    })?;
+    let actor_id = command.actor.id();
+    state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
+    let anchor_id = format!("0x{:064x}", state.next_anchor_seq);
+    let record = build_delegated_anchor_record(
+        anchor_id.clone(),
+        actor_id,
+        &command.issuer_did,
+        payload_hash,
+        command.valid_until,
+        context.block_time,
+        command.actor.did(),
+    );
+    state.insert_anchor(record);
+    Ok(TransitionOutcome::changed(anchor_id))
+}
+
+/// Typed command for the chain-owner's own HostIdentityAnchor bootstrap.
+#[derive(Debug, Clone)]
+pub struct EnsureOwnHostAnchorCommand {
+    /// Authenticated root signer.
+    pub actor: TransitionActor,
+    /// Configured chain-owner ServiceID.
+    pub service_id: String,
+    /// Chain-owner HostID.
+    pub host_id: String,
+    /// Chain-owner's self-issued Service HostBinding.
+    pub binding: PrincipalHostBinding,
+    /// HostIdentityAnchor claim hash.
+    pub payload_hash: String,
+    /// Serialized HostIdentityAnchor public payload.
+    pub public_payload: Value,
+    /// HostIdentityAnchor expiry (0 = permanent).
+    pub valid_until: u64,
+}
+
+/// Apply the chain-owner own-Host bootstrap command.
+pub fn apply_ensure_own_host_anchor(
+    state: &mut State,
+    context: &TransitionContext,
+    command: EnsureOwnHostAnchorCommand,
+) -> Result<TransitionOutcome<()>, TransitionError> {
+    if !state
+        .service_identities
+        .get(&command.service_id)
+        .is_some_and(|identity| identity.state == ServiceIdentityState::Active)
+    {
+        return Err(TransitionError::conflict(
+            "SERVICE_NOT_ACTIVE",
+            "chain-owner own service is not active",
+        ));
+    }
+    if current_host_anchor(state, &command.host_id)
+        .map_err(TransitionError::internal)?
+        .is_some()
+    {
+        return Ok(TransitionOutcome::unchanged(()));
+    }
+    let binding_hash = command
+        .binding
+        .binding_hash()
+        .map_err(map_host_binding_error)?;
+    let claims_json = serde_json::to_string(&command.binding.claims).map_err(|error| {
+        TransitionError::internal(format!("serialize HostBinding claims: {error}"))
+    })?;
+    let now = context.block_time;
+    state.host_bindings.insert(
+        binding_hash.clone(),
+        HostBindingRecord {
+            binding_hash,
+            subject_kind: "service".into(),
+            subject_id: command.service_id.clone(),
+            host_id: command.host_id.clone(),
+            issuer_did: command.binding.claims.issuer.clone(),
+            claims_json,
+            valid_until: command.binding.claims.valid_until,
+            state: "active".into(),
+            created_at: now,
+            updated_at: now,
+            revoked_at: None,
+        },
+    );
+    let actor_id = command.actor.id();
+    state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
+    let anchor_id = format!("0x{:064x}", state.next_anchor_seq);
+    state.insert_anchor(AnchorRecord {
+        anchor_id,
+        anchor_type: AnchorType::HostIdentityAnchor,
+        submitter_id: actor_id,
+        issuer_did: command.host_id.clone(),
+        delegated_by_did: None,
+        payload_hash: command.payload_hash,
+        revoked: false,
+        created_at: now,
+        valid_until: command.valid_until,
+        subject: Some(AnchorSubject::Host(command.host_id)),
+        public_payload: Some(command.public_payload),
+        service_id: None,
+        profile: Some(HOST_IDENTITY_ANCHOR_PROFILE.into()),
+        issuer_host: None,
+        issuer_host_proof: None,
+        subject_host: None,
+    });
+    Ok(TransitionOutcome::changed(()))
+}

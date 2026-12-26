@@ -178,6 +178,19 @@ impl From<chain_owner_sdk::ChainOwnerError> for ApiError {
     }
 }
 
+impl From<crate::transition::TransitionError> for ApiError {
+    fn from(error: crate::transition::TransitionError) -> Self {
+        let status =
+            StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        Self {
+            status,
+            code: error.code,
+            message: error.message,
+            details: error.details,
+        }
+    }
+}
+
 impl ApiError {
     fn from_chain_sdk(error: chain_sdk::ChainSdkError) -> Self {
         use chain_sdk::ChainSdkError as E;

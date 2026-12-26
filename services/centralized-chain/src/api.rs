@@ -1,6 +1,6 @@
 //! HTTP handlers for anchors, participants, governance and administration.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,15 +11,12 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chain_owner_sdk::governance::{
-    build_delegated_anchor_record, build_participant_record, delegated_anchor_payload_hash,
-    validate_delegated_anchor,
-};
+use chain_owner_sdk::governance::{build_participant_record, validate_delegated_anchor};
 use chain_owner_sdk::proof::{
     DEFAULT_MAX_CLOCK_SKEW_SECS, decode_signature_hex, verify_controller_did_proof,
     verify_delegation_authorization, verify_operator_rotation_proof, verify_registration_proof,
 };
-use chain_owner_sdk::types::{ServiceAuthorityRecord, ServiceRegistryRecord};
+use chain_owner_sdk::types::ServiceAuthorityRecord;
 use chain_owner_sdk::wire::{
     AnchorIdResponse, DelegatedAnchorBody, ForceUpdateControllerDidBody, NextParticipantIdResponse,
     ParticipantIdResponse, RegisterAnchorTypeBody, RegisterParticipantBody,
@@ -28,23 +25,21 @@ use chain_owner_sdk::wire::{
 };
 use chain_owner_sdk::{BusinessType, ChainOwnerError, ChainRole, RegistrationFields};
 use chain_sdk::did_sdk::host::{
-    AttestedHostIdentityStatus, HOST_IDENTITY_ANCHOR_PROFILE, HostBindingAuthoritySigner,
-    HostBindingClaims, HostBindingError, HostBindingState, HostExecutionProof, HostIdentityAnchor,
-    HostIdentityAnchorError, HostIdentityStatusKind, HostIdentityStatusProof, HostRef,
-    PrincipalHostBinding, accept_principal_host_binding, issue_principal_host_binding,
+    AttestedHostIdentityStatus, HostBindingAuthoritySigner, HostBindingClaims, HostBindingState,
+    HostExecutionProof, HostIdentityAnchor, HostIdentityStatusKind, HostIdentityStatusProof,
+    HostRef, PrincipalHostBinding, accept_principal_host_binding, issue_principal_host_binding,
 };
 use chain_sdk::did_sdk::{
-    AuthorityDelegationMode, AuthorityDelegationVerificationContext, DidSdkError,
-    ProviderAuthorityProof, SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE,
+    DidSdkError, ProviderAuthorityProof, SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE,
     SERVICE_IDENTITY_BINDING_PROFILE, ServiceIdentityBinding, ServiceIdentityBindingClaims,
 };
 use chain_sdk::keyvault_core::crypto::encode_did_key;
 use chain_sdk::keyvault_core::signing_input::host_identity_status_v1;
 use chain_sdk::{
-    AnchorProfileClass, AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor,
+    AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor,
     AttestedServiceHostBinding, DidRecord, EventData, ParticipantRecord,
     ServiceHostBindingEvidence, ServiceIdentity, ServiceIdentityState, ServiceKind, ServiceRole,
-    ServiceRoleBinding, ServiceRoleBindingState, verify_did_key_signature,
+    ServiceRoleBinding, verify_did_key_signature,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -60,7 +55,11 @@ use crate::host_authority::HostAuthority;
 use crate::host_identity::{
     ChainOwnerHostBindingAuthority, HostAuthorityIssuers, current_host_anchor, currentness_status,
 };
-use crate::state::{AnchorIdempotencyRecord, HostBindingRecord, State as ServiceState};
+use crate::state::State as ServiceState;
+use crate::transition::{
+    self, IssuerPolicy, TransitionActor, TransitionContext, active_participant_host_binding_claims,
+    map_host_binding_error, map_host_identity_anchor_error, validate_authority_host_binding_claims,
+};
 
 type ApiState = State<Arc<AppState>>;
 
@@ -206,6 +205,27 @@ fn now_unix() -> u64 {
         .unwrap_or_default()
 }
 
+fn transition_actor(actor: &Actor) -> TransitionActor {
+    TransitionActor {
+        participant_id: actor.id(),
+        controller_did: actor.did().to_string(),
+        operator: actor.operator().to_string(),
+        chain_role: actor.role(),
+    }
+}
+
+fn transition_context(state: &AppState, block_time: u64) -> TransitionContext {
+    TransitionContext {
+        block_time,
+        root_controller: state.config.service.root_controller.clone(),
+        host_bindings_enabled: state.config.host_bindings.enabled,
+        issuer_policy: IssuerPolicy {
+            allow_all_issuers: state.config.policy.allow_all_issuers,
+            allowed_vc_types: state.config.policy.allowed_vc_types.clone(),
+        },
+    }
+}
+
 fn request_target(uri: &axum::http::Uri) -> &str {
     uri.path_and_query()
         .map(|value| value.as_str())
@@ -331,38 +351,6 @@ fn validate_idempotency_key(key: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn anchor_create_fingerprint(
-    effective_issuer_did: &str,
-    anchor_type: &AnchorType,
-    payload_hash: &str,
-    valid_until: u64,
-    subject: Option<&AnchorSubject>,
-    public_payload: Option<&Value>,
-    service_id: Option<&str>,
-    profile: Option<&str>,
-    issuer_host: Option<&HostRef>,
-    issuer_host_proof: Option<&HostExecutionProof>,
-    subject_host: Option<&str>,
-) -> Result<String, ApiError> {
-    let fields = json!({
-        "issuer_did": effective_issuer_did,
-        "anchor_type": anchor_type,
-        "payload_hash": payload_hash,
-        "valid_until": valid_until,
-        "subject": subject,
-        "public_payload": public_payload,
-        "service_id": service_id,
-        "profile": profile,
-        "issuer_host": issuer_host,
-        "issuer_host_proof": issuer_host_proof,
-        "subject_host": subject_host,
-    });
-    let canonical = chain_sdk::canonical_json(&fields)
-        .map_err(|error| ApiError::internal(format!("canonical create request: {error}")))?;
-    Ok(format!("sha256:{}", hex::encode(Sha256::digest(canonical))))
-}
-
 fn proof_fingerprint(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
@@ -464,7 +452,82 @@ where
     let head = state.audit_head.read().await.clone();
     let id = state.db.next_audit_id()?;
     let mut candidate = before_state.state().clone();
-    match mutate(&mut candidate) {
+    let result = mutate(&mut candidate);
+    finish_commit(
+        state,
+        &mut guard,
+        &before_state,
+        before_hash,
+        head,
+        id,
+        actor,
+        operation,
+        params,
+        consumed_proof,
+        consumed_binding_id,
+        candidate,
+        result,
+    )
+    .await
+}
+
+/// Commit a mutation whose transition is asynchronous.
+///
+/// HostIdentityAnchor authority proof verification is a pure async trait call in the
+/// did-sdk, so its transition keeps that one `await`. Every other aspect matches
+/// [`commit_inner`]: same lock scope, candidate clone, audit and persistence behavior.
+async fn commit_outcome_async<F, T>(
+    state: &Arc<AppState>,
+    actor: &Actor,
+    operation: &str,
+    params: Value,
+    mutate: F,
+) -> Result<(T, bool), ApiError>
+where
+    F: std::ops::AsyncFnOnce(&mut ServiceState) -> Result<(T, bool), ApiError>,
+{
+    let mut guard = state.state.write().await;
+    let before_state = guard.clone();
+    let before_hash = before_state.hash().to_string();
+    let head = state.audit_head.read().await.clone();
+    let id = state.db.next_audit_id()?;
+    let mut candidate = before_state.state().clone();
+    let result = mutate(&mut candidate).await;
+    finish_commit(
+        state,
+        &mut guard,
+        &before_state,
+        before_hash,
+        head,
+        id,
+        actor,
+        operation,
+        params,
+        None,
+        None,
+        candidate,
+        result,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_commit<T>(
+    state: &Arc<AppState>,
+    guard: &mut Arc<crate::app::StateSnapshot>,
+    before_state: &Arc<crate::app::StateSnapshot>,
+    before_hash: String,
+    head: String,
+    id: i64,
+    actor: &Actor,
+    operation: &str,
+    params: Value,
+    consumed_proof: Option<&str>,
+    consumed_binding_id: Option<&str>,
+    candidate: ServiceState,
+    result: Result<(T, bool), ApiError>,
+) -> Result<(T, bool), ApiError> {
+    match result {
         Ok((value, false)) => Ok((value, false)),
         Ok((value, true)) => {
             let after_hash = candidate.hash();
@@ -568,8 +631,6 @@ async fn get_host_authority(State(state): ApiState) -> Result<Json<Value>, ApiEr
 
 // ===== chain-owner Service HostBindings =====
 
-const HOST_BINDING_OFFER_MAX_AGE_SECS: u64 = 600;
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServiceHostBindingOfferRequest {
@@ -626,17 +687,6 @@ impl HostBindingAuthoritySigner for AttestationHostBindingSigner {
     }
 }
 
-fn map_host_binding_error(error: HostBindingError) -> ApiError {
-    let (status, code) = match &error {
-        HostBindingError::SigningFailed(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "HOST_BINDING_SIGNING_FAILED",
-        ),
-        _ => (StatusCode::UNPROCESSABLE_ENTITY, "INVALID_HOST_BINDING"),
-    };
-    ApiError::new(status, code, error.to_string())
-}
-
 fn valid_host_binding_hash(value: &str) -> bool {
     value.strip_prefix("blake2b:").is_some_and(|hex| {
         hex.len() == 64
@@ -667,153 +717,6 @@ fn require_host_binding_authority(
     Ok((host, signer))
 }
 
-fn active_service<'a>(
-    snapshot: &'a ServiceState,
-    service_id: &str,
-) -> Result<&'a ServiceIdentity, ApiError> {
-    let identity = snapshot
-        .service_identities
-        .get(service_id)
-        .ok_or_else(|| ApiError::not_found("SERVICE_NOT_FOUND", "service missing"))?;
-    if identity.state != ServiceIdentityState::Active {
-        return Err(ApiError::conflict(
-            "SERVICE_NOT_ACTIVE",
-            "service is not active",
-        ));
-    }
-    Ok(identity)
-}
-
-fn active_participant(snapshot: &ServiceState, participant_id: u32) -> Result<(), ApiError> {
-    let participant = snapshot.participants.get(&participant_id).ok_or_else(|| {
-        ApiError::not_found(
-            "PARTICIPANT_NOT_FOUND",
-            format!("participant {participant_id} not found"),
-        )
-    })?;
-    if !participant.active {
-        return Err(ApiError::conflict(
-            "PARTICIPANT_INACTIVE",
-            "participant is inactive",
-        ));
-    }
-    Ok(())
-}
-
-fn participant_id_from_subject_id(subject_id: &str) -> Result<u32, ApiError> {
-    let participant_id = subject_id.parse::<u32>().map_err(|_| {
-        ApiError::unprocessable(
-            "INVALID_HOST_BINDING",
-            "participant HostBinding subject_id must be a decimal participant id",
-        )
-    })?;
-    if participant_id.to_string() != subject_id {
-        return Err(ApiError::unprocessable(
-            "INVALID_HOST_BINDING",
-            "participant HostBinding subject_id must use canonical decimal form",
-        ));
-    }
-    Ok(participant_id)
-}
-
-fn authorize_service_host_binding(
-    state: &AppState,
-    actor: &Actor,
-    snapshot: &ServiceState,
-    service_id: &str,
-) -> Result<(), ApiError> {
-    let identity = active_service(snapshot, service_id)?;
-    if !is_root_actor(state, actor)
-        && !platform_authority_allowed(snapshot, actor, identity.service_kind, service_id)
-    {
-        return Err(ApiError::forbidden(
-            "caller is not root or an approved platform authority for this service",
-        ));
-    }
-    Ok(())
-}
-
-fn authorize_service_host_binding_revoke(
-    state: &AppState,
-    actor: &Actor,
-    snapshot: &ServiceState,
-    service_id: &str,
-) -> Result<(), ApiError> {
-    if is_root_actor(state, actor) {
-        return Ok(());
-    }
-    let Some(identity) = snapshot.service_identities.get(service_id) else {
-        return Err(ApiError::forbidden(
-            "caller is not root or an approved platform authority for this service",
-        ));
-    };
-    if platform_authority_allowed(snapshot, actor, identity.service_kind, service_id) {
-        Ok(())
-    } else {
-        Err(ApiError::forbidden(
-            "caller is not root or an approved platform authority for this service",
-        ))
-    }
-}
-
-fn validate_authority_host_binding_claims(
-    claims: &HostBindingClaims,
-    expected_subject_kind: &str,
-    authority_issuer: &str,
-    issuer_host: &HostRef,
-    now: u64,
-) -> Result<(), ApiError> {
-    if claims.subject_kind != expected_subject_kind {
-        return Err(ApiError::unprocessable(
-            "INVALID_HOST_BINDING",
-            format!(
-                "{expected_subject_kind} HostBindings require subject_kind = {expected_subject_kind}"
-            ),
-        ));
-    }
-    if claims.issuer != authority_issuer {
-        return Err(ApiError::unprocessable(
-            "INVALID_HOST_BINDING",
-            "issuer does not match the current chain-owner HostBinding authority",
-        ));
-    }
-    if &claims.issuer_host != issuer_host {
-        return Err(ApiError::unprocessable(
-            "INVALID_HOST_BINDING",
-            "issuer_host does not match the current chain-owner Host",
-        ));
-    }
-    if claims.binding_state != HostBindingState::Active {
-        return Err(ApiError::unprocessable(
-            "INVALID_HOST_BINDING",
-            "issued HostBinding must be active",
-        ));
-    }
-    if claims.role.is_some() || claims.scope.is_some() || claims.workspace.is_some() {
-        return Err(ApiError::unprocessable(
-            "INVALID_HOST_BINDING",
-            format!(
-                "{expected_subject_kind} HostBindings do not carry role/scope/workspace constraints"
-            ),
-        ));
-    }
-    if claims.valid_until.is_some() {
-        return Err(ApiError::unprocessable(
-            "INVALID_HOST_BINDING",
-            format!("{expected_subject_kind} HostBindings do not carry an expiry in this build"),
-        ));
-    }
-    if claims.valid_from > now
-        || now.saturating_sub(claims.valid_from) > HOST_BINDING_OFFER_MAX_AGE_SECS
-    {
-        return Err(ApiError::unprocessable(
-            "HOST_BINDING_OFFER_STALE",
-            "HostBinding offer is from the future or older than the offer window",
-        ));
-    }
-    claims.validate().map_err(map_host_binding_error)
-}
-
 /// `POST /service-host-bindings/offer` — propose Service HostBinding claims.
 async fn offer_service_host_binding(
     State(state): ApiState,
@@ -833,7 +736,13 @@ async fn offer_service_host_binding(
     let request: ServiceHostBindingOfferRequest = parse_body(&body)?;
     let (host, signer) = require_host_binding_authority(&state)?;
     let snapshot = state.snapshot().await;
-    authorize_service_host_binding(&state, &actor, &snapshot, &request.service_id)?;
+    let context = transition_context(&state, now_unix());
+    transition::authorize_service_host_binding(
+        &snapshot,
+        &transition_actor(&actor),
+        &context,
+        &request.service_id,
+    )?;
     let claims = HostBindingClaims {
         issuer: signer.signer_did().to_string(),
         subject_kind: "service".into(),
@@ -842,7 +751,7 @@ async fn offer_service_host_binding(
         role: None,
         scope: None,
         workspace: None,
-        valid_from: now_unix().max(1),
+        valid_from: context.block_time.max(1),
         valid_until: None,
         binding_state: HostBindingState::Active,
         initial_host_key_binding_hash: request.initial_host_key_binding_hash,
@@ -870,18 +779,14 @@ async fn issue_service_host_binding(
     .await?;
     let request: ServiceHostBindingIssueRequest = parse_body(&body)?;
     let (host, signer) = require_host_binding_authority(&state)?;
-    let now = now_unix();
+    let context = transition_context(&state, now_unix());
     validate_authority_host_binding_claims(
         &request.claims,
         "service",
         signer.signer_did(),
         &host.host_ref(),
-        now,
+        context.block_time,
     )?;
-    let service_id = request.claims.subject_id.clone();
-    let snapshot = state.snapshot().await;
-    authorize_service_host_binding(&state, &actor, &snapshot, &service_id)?;
-    drop(snapshot);
     let authority_signer = AttestationHostBindingSigner {
         signer: signer.clone(),
     };
@@ -894,8 +799,6 @@ async fn issue_service_host_binding(
     .await
     .map_err(map_host_binding_error)?;
     let binding_hash = binding.binding_hash().map_err(map_host_binding_error)?;
-    let claims_json = serde_json::to_string(&binding.claims)
-        .map_err(|error| ApiError::internal(format!("serialize HostBinding claims: {error}")))?;
     let audit_params = json!({
         "binding_hash": &binding_hash,
         "subject_kind": &binding.claims.subject_kind,
@@ -904,56 +807,20 @@ async fn issue_service_host_binding(
         "issuer": &binding.claims.issuer,
         "initial_host_key_binding_hash": &binding.claims.initial_host_key_binding_hash,
     });
-    let app_state = state.clone();
-    let live_actor = actor.clone();
-    let binding_for_commit = binding.clone();
-    let binding_hash_for_commit = binding_hash.clone();
-    let claims_json_for_commit = claims_json.clone();
+    let command = transition::IssueServiceHostBindingCommand {
+        actor: transition_actor(&actor),
+        binding: binding.clone(),
+    };
     let _ = commit_outcome(
         &state,
         &actor,
         "issue_service_host_binding",
         audit_params,
         move |live_state| {
-            authorize_service_host_binding(
-                &app_state,
-                &live_actor,
-                live_state,
-                &binding_for_commit.claims.subject_id,
-            )?;
-            if let Some(existing) = live_state.host_bindings.get(&binding_hash_for_commit) {
-                if existing.state == "revoked" {
-                    return Err(ApiError::conflict(
-                        "HOST_BINDING_REVOKED",
-                        "revoked HostBinding hash cannot be revived",
-                    ));
-                }
-                if existing.claims_json != claims_json_for_commit {
-                    return Err(ApiError::conflict(
-                        "HOST_BINDING_HASH_CONFLICT",
-                        "binding hash exists with different claims",
-                    ));
-                }
-                return Ok(((), false));
-            }
-            let now = now_unix();
-            live_state.host_bindings.insert(
-                binding_hash_for_commit.clone(),
-                HostBindingRecord {
-                    binding_hash: binding_hash_for_commit,
-                    subject_kind: binding_for_commit.claims.subject_kind,
-                    subject_id: binding_for_commit.claims.subject_id,
-                    host_id: binding_for_commit.claims.host_id,
-                    issuer_did: binding_for_commit.claims.issuer,
-                    claims_json: claims_json_for_commit,
-                    valid_until: binding_for_commit.claims.valid_until,
-                    state: "active".into(),
-                    created_at: now,
-                    updated_at: now,
-                    revoked_at: None,
-                },
-            );
-            Ok(((), true))
+            let outcome =
+                transition::apply_issue_service_host_binding(live_state, &context, command)
+                    .map_err(ApiError::from)?;
+            Ok(((), outcome.changed))
         },
     )
     .await?;
@@ -1031,60 +898,31 @@ async fn revoke_service_host_binding(
         ));
     }
     let snapshot = state.snapshot().await;
-    let existing = snapshot
-        .host_bindings
-        .get(&binding_hash)
-        .cloned()
-        .ok_or_else(|| ApiError::not_found("HOST_BINDING_NOT_FOUND", "HostBinding missing"))?;
-    if existing.subject_kind != "service" {
-        return Err(ApiError::unprocessable(
-            "INVALID_HOST_BINDING",
-            "only Service HostBindings can be revoked by this endpoint",
-        ));
-    }
-    authorize_service_host_binding_revoke(&state, &actor, &snapshot, &existing.subject_id)?;
-    let audit_params = json!({
-        "binding_hash": &binding_hash,
-        "subject_id": &existing.subject_id,
-        "subject_kind": &existing.subject_kind,
-        "host_id": &existing.host_id,
-    });
-    let app_state = state.clone();
-    let live_actor = actor.clone();
-    let binding_hash_for_commit = binding_hash.clone();
-    let subject_id_for_commit = existing.subject_id;
+    let audit_params = match snapshot.host_bindings.get(&binding_hash) {
+        Some(existing) => json!({
+            "binding_hash": &binding_hash,
+            "subject_id": &existing.subject_id,
+            "subject_kind": &existing.subject_kind,
+            "host_id": &existing.host_id,
+        }),
+        None => json!({"binding_hash": &binding_hash}),
+    };
+    drop(snapshot);
+    let context = transition_context(&state, now_unix());
+    let command = transition::RevokeServiceHostBindingCommand {
+        actor: transition_actor(&actor),
+        binding_hash: binding_hash.clone(),
+    };
     let (revoked, _) = commit_outcome(
         &state,
         &actor,
         "revoke_service_host_binding",
         audit_params,
         move |live_state| {
-            authorize_service_host_binding_revoke(
-                &app_state,
-                &live_actor,
-                live_state,
-                &subject_id_for_commit,
-            )?;
-            let record = live_state
-                .host_bindings
-                .get_mut(&binding_hash_for_commit)
-                .ok_or_else(|| {
-                    ApiError::not_found("HOST_BINDING_NOT_FOUND", "HostBinding missing")
-                })?;
-            if record.subject_kind != "service" {
-                return Err(ApiError::unprocessable(
-                    "INVALID_HOST_BINDING",
-                    "only Service HostBindings can be revoked by this endpoint",
-                ));
-            }
-            if record.state == "revoked" {
-                return Ok((record.clone(), false));
-            }
-            let now = now_unix();
-            record.state = "revoked".into();
-            record.revoked_at = Some(now);
-            record.updated_at = now;
-            Ok((record.clone(), true))
+            let outcome =
+                transition::apply_revoke_service_host_binding(live_state, &context, command)
+                    .map_err(ApiError::from)?;
+            Ok((outcome.value, outcome.changed))
         },
     )
     .await?;
@@ -1117,7 +955,8 @@ async fn offer_participant_host_binding(
     let request: ParticipantHostBindingOfferRequest = parse_body(&body)?;
     let (host, signer) = require_host_binding_authority(&state)?;
     let snapshot = state.snapshot().await;
-    active_participant(&snapshot, request.participant_id)?;
+    transition::active_participant(&snapshot, request.participant_id)?;
+    let context = transition_context(&state, now_unix());
     let claims = HostBindingClaims {
         issuer: signer.signer_did().to_string(),
         subject_kind: "participant".into(),
@@ -1126,7 +965,7 @@ async fn offer_participant_host_binding(
         role: None,
         scope: None,
         workspace: None,
-        valid_from: now_unix().max(1),
+        valid_from: context.block_time.max(1),
         valid_until: None,
         binding_state: HostBindingState::Active,
         initial_host_key_binding_hash: request.initial_host_key_binding_hash,
@@ -1155,18 +994,14 @@ async fn issue_participant_host_binding(
     ensure_root(&state, &actor)?;
     let request: ParticipantHostBindingIssueRequest = parse_body(&body)?;
     let (host, signer) = require_host_binding_authority(&state)?;
-    let now = now_unix();
+    let context = transition_context(&state, now_unix());
     validate_authority_host_binding_claims(
         &request.claims,
         "participant",
         signer.signer_did(),
         &host.host_ref(),
-        now,
+        context.block_time,
     )?;
-    let participant_id = participant_id_from_subject_id(&request.claims.subject_id)?;
-    let snapshot = state.snapshot().await;
-    active_participant(&snapshot, participant_id)?;
-    drop(snapshot);
     let authority_signer = AttestationHostBindingSigner {
         signer: signer.clone(),
     };
@@ -1179,8 +1014,6 @@ async fn issue_participant_host_binding(
     .await
     .map_err(map_host_binding_error)?;
     let binding_hash = binding.binding_hash().map_err(map_host_binding_error)?;
-    let claims_json = serde_json::to_string(&binding.claims)
-        .map_err(|error| ApiError::internal(format!("serialize HostBinding claims: {error}")))?;
     let audit_params = json!({
         "binding_hash": &binding_hash,
         "subject_kind": &binding.claims.subject_kind,
@@ -1189,52 +1022,20 @@ async fn issue_participant_host_binding(
         "issuer": &binding.claims.issuer,
         "initial_host_key_binding_hash": &binding.claims.initial_host_key_binding_hash,
     });
-    let app_state = state.clone();
-    let live_actor = actor.clone();
-    let binding_for_commit = binding.clone();
-    let binding_hash_for_commit = binding_hash.clone();
-    let claims_json_for_commit = claims_json.clone();
+    let command = transition::IssueParticipantHostBindingCommand {
+        actor: transition_actor(&actor),
+        binding: binding.clone(),
+    };
     let _ = commit_outcome(
         &state,
         &actor,
         "issue_participant_host_binding",
         audit_params,
         move |live_state| {
-            ensure_root(&app_state, &live_actor)?;
-            active_participant(live_state, participant_id)?;
-            if let Some(existing) = live_state.host_bindings.get(&binding_hash_for_commit) {
-                if existing.state == "revoked" {
-                    return Err(ApiError::conflict(
-                        "HOST_BINDING_REVOKED",
-                        "revoked HostBinding hash cannot be revived",
-                    ));
-                }
-                if existing.claims_json != claims_json_for_commit {
-                    return Err(ApiError::conflict(
-                        "HOST_BINDING_HASH_CONFLICT",
-                        "binding hash exists with different claims",
-                    ));
-                }
-                return Ok(((), false));
-            }
-            let now = now_unix();
-            live_state.host_bindings.insert(
-                binding_hash_for_commit.clone(),
-                HostBindingRecord {
-                    binding_hash: binding_hash_for_commit,
-                    subject_kind: binding_for_commit.claims.subject_kind,
-                    subject_id: binding_for_commit.claims.subject_id,
-                    host_id: binding_for_commit.claims.host_id,
-                    issuer_did: binding_for_commit.claims.issuer,
-                    claims_json: claims_json_for_commit,
-                    valid_until: binding_for_commit.claims.valid_until,
-                    state: "active".into(),
-                    created_at: now,
-                    updated_at: now,
-                    revoked_at: None,
-                },
-            );
-            Ok(((), true))
+            let outcome =
+                transition::apply_issue_participant_host_binding(live_state, &context, command)
+                    .map_err(ApiError::from)?;
+            Ok(((), outcome.changed))
         },
     )
     .await?;
@@ -1265,53 +1066,31 @@ async fn revoke_participant_host_binding(
         ));
     }
     let snapshot = state.snapshot().await;
-    let existing = snapshot
-        .host_bindings
-        .get(&binding_hash)
-        .cloned()
-        .ok_or_else(|| ApiError::not_found("HOST_BINDING_NOT_FOUND", "HostBinding missing"))?;
-    if existing.subject_kind != "participant" {
-        return Err(ApiError::unprocessable(
-            "INVALID_HOST_BINDING",
-            "only Participant HostBindings can be revoked by this endpoint",
-        ));
-    }
-    let audit_params = json!({
-        "binding_hash": &binding_hash,
-        "subject_id": &existing.subject_id,
-        "subject_kind": &existing.subject_kind,
-        "host_id": &existing.host_id,
-    });
-    let app_state = state.clone();
-    let live_actor = actor.clone();
-    let binding_hash_for_commit = binding_hash.clone();
+    let audit_params = match snapshot.host_bindings.get(&binding_hash) {
+        Some(existing) => json!({
+            "binding_hash": &binding_hash,
+            "subject_id": &existing.subject_id,
+            "subject_kind": &existing.subject_kind,
+            "host_id": &existing.host_id,
+        }),
+        None => json!({"binding_hash": &binding_hash}),
+    };
+    drop(snapshot);
+    let context = transition_context(&state, now_unix());
+    let command = transition::RevokeParticipantHostBindingCommand {
+        actor: transition_actor(&actor),
+        binding_hash: binding_hash.clone(),
+    };
     let (revoked, _) = commit_outcome(
         &state,
         &actor,
         "revoke_participant_host_binding",
         audit_params,
         move |live_state| {
-            ensure_root(&app_state, &live_actor)?;
-            let record = live_state
-                .host_bindings
-                .get_mut(&binding_hash_for_commit)
-                .ok_or_else(|| {
-                    ApiError::not_found("HOST_BINDING_NOT_FOUND", "HostBinding missing")
-                })?;
-            if record.subject_kind != "participant" {
-                return Err(ApiError::unprocessable(
-                    "INVALID_HOST_BINDING",
-                    "only Participant HostBindings can be revoked by this endpoint",
-                ));
-            }
-            if record.state == "revoked" {
-                return Ok((record.clone(), false));
-            }
-            let now = now_unix();
-            record.state = "revoked".into();
-            record.revoked_at = Some(now);
-            record.updated_at = now;
-            Ok((record.clone(), true))
+            let outcome =
+                transition::apply_revoke_participant_host_binding(live_state, &context, command)
+                    .map_err(ApiError::from)?;
+            Ok((outcome.value, outcome.changed))
         },
     )
     .await?;
@@ -1433,149 +1212,11 @@ async fn list_anchors(
     Ok(Json(anchors))
 }
 
-fn subject_email_domain(subject: &AnchorSubject) -> Option<&str> {
-    match subject {
-        AnchorSubject::Email(email) => email.rsplit_once('@').map(|(_, domain)| domain),
-        AnchorSubject::Domain(_) => None,
-        AnchorSubject::Host(_) => None,
-    }
-}
-
-fn subject_domain(subject: &AnchorSubject) -> Option<&str> {
-    match subject {
-        AnchorSubject::Email(email) => email.rsplit_once('@').map(|(_, domain)| domain),
-        AnchorSubject::Domain(domain) => Some(domain),
-        AnchorSubject::Host(_) => None,
-    }
-}
-
-fn validate_subject(
-    participant: &ParticipantRecord,
-    anchor_type: &AnchorType,
-    subject: Option<&AnchorSubject>,
-) -> Result<(), ApiError> {
-    let required_kind = match anchor_type {
-        AnchorType::EmailBinding => Some("Email"),
-        AnchorType::DomainControl => Some("Domain"),
-        _ => None,
-    };
-    let Some(expected) = required_kind else {
-        return Ok(());
-    };
-    let Some(subject) = subject else {
-        return Err(ApiError::invalid(format!(
-            "subject is required for {anchor_type:?}"
-        )));
-    };
-    match (expected, subject) {
-        ("Email", AnchorSubject::Email(_)) | ("Domain", AnchorSubject::Domain(_)) => {}
-        _ => {
-            return Err(ApiError::invalid(format!(
-                "subject kind does not match {anchor_type:?}"
-            )));
-        }
-    }
-    let Some(domain) = subject_domain(subject) else {
-        return Err(ApiError::invalid("subject has no domain"));
-    };
-    if domain.is_empty()
-        || subject_email_domain(subject).is_some_and(str::is_empty)
-        || participant
-            .authorized_domains
-            .iter()
-            .all(|authorized| !authorized.eq_ignore_ascii_case(domain))
-    {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "DOMAIN_NOT_AUTHORIZED",
-            format!("domain {domain} is not authorized for issuer"),
-        )
-        .with_details(json!({
-            "domain": domain,
-            "authorized_domains": participant.authorized_domains,
-        })));
-    }
-    Ok(())
-}
-
 fn requires_service_id(anchor_type: &AnchorType) -> bool {
     matches!(
         anchor_type,
         AnchorType::EmailBinding | AnchorType::DomainControl
     )
-}
-
-fn ensure_anchor_type_issuable(anchor_type: &AnchorType) -> Result<(), ApiError> {
-    if anchor_type.profile_class() == AnchorProfileClass::Removed {
-        return Err(ApiError::unprocessable(
-            "ANCHOR_TYPE_UNSUPPORTED",
-            format!(
-                "anchor type {} is retired and cannot be issued",
-                anchor_type.as_str()
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Active EmailBinding anchors for one canonical email must all be owned by the
-/// same logical service.
-///
-/// The check is performed inside the state commit lock so two services cannot
-/// race an address onto the chain. Revoked and expired anchors never block a
-/// new owner; `renew_anchor` runs the same check so an expired old anchor cannot
-/// be revived under a different service after a new owner has been established.
-fn ensure_unique_address_owner(
-    anchors: &BTreeMap<String, AnchorRecord>,
-    anchor_type: &AnchorType,
-    subject: Option<&AnchorSubject>,
-    requested_service_id: Option<&str>,
-    exclude_anchor_id: Option<&str>,
-    now: u64,
-) -> Result<(), ApiError> {
-    if !matches!(anchor_type, AnchorType::EmailBinding) {
-        return Ok(());
-    }
-    let Some(AnchorSubject::Email(email)) = subject else {
-        return Ok(());
-    };
-    let email = email.trim().to_ascii_lowercase();
-    if email.is_empty() {
-        return Ok(());
-    }
-    for existing in anchors.values() {
-        if exclude_anchor_id == Some(existing.anchor_id.as_str()) {
-            continue;
-        }
-        if !matches!(existing.anchor_type, AnchorType::EmailBinding) {
-            continue;
-        }
-        if existing.revoked || (existing.valid_until != 0 && existing.valid_until <= now) {
-            continue;
-        }
-        let Some(AnchorSubject::Email(existing_email)) = existing.subject.as_ref() else {
-            continue;
-        };
-        if existing_email.trim().to_ascii_lowercase() != email {
-            continue;
-        }
-        if existing.service_id.as_deref() != requested_service_id {
-            return Err(ApiError::conflict(
-                "ADDRESS_ISSUER_CONFLICT",
-                format!(
-                    "address {email} already has an active fact anchor owned by another service"
-                ),
-            )
-            .with_details(json!({
-                "anchor_type": anchor_type,
-                "subject": {"kind": "Email", "value": email},
-                "existing_anchor_id": &existing.anchor_id,
-                "existing_service_id": &existing.service_id,
-                "requested_service_id": requested_service_id,
-            })));
-        }
-    }
-    Ok(())
 }
 
 async fn create_anchor(
@@ -1595,7 +1236,7 @@ async fn create_anchor(
     .await?;
     ensure_issuer(&actor)?;
     let request: CreateAnchorBody = parse_body(&body)?;
-    ensure_anchor_type_issuable(&request.anchor_type)?;
+    transition::ensure_anchor_type_issuable(&request.anchor_type)?;
     if request.anchor_type == AnchorType::HostIdentityAnchor {
         return Err(ApiError::invalid(
             "HostIdentityAnchor must use the dedicated Host identity registration endpoint",
@@ -1625,164 +1266,46 @@ async fn create_anchor(
             request.anchor_type
         )));
     }
-    let actor_clone = actor.clone();
-    let actor_id = actor.id();
-    let actor_did = actor.did().to_string();
-    let anchor_type = request.anchor_type.clone();
-    let event_anchor_type = anchor_type.clone();
-    let payload_hash = request.payload_hash.clone();
-    let valid_until = request.valid_until;
-    let subject = request.subject.clone();
-    let public_payload = request.public_payload.clone();
-    let service_id = request.service_id.clone();
-    let event_service_id = service_id.clone();
-    let idempotency_key = request.idempotency_key.clone();
-    let profile = request.profile.clone();
-    let issuer_host = request.issuer_host.clone();
-    let issuer_host_proof = request.issuer_host_proof.clone();
-    let subject_host = request.subject_host.clone();
-    let fingerprint = anchor_create_fingerprint(
-        &actor_did,
-        &anchor_type,
-        &payload_hash,
-        valid_until,
-        subject.as_ref(),
-        public_payload.as_ref(),
-        service_id.as_deref(),
-        profile.as_deref(),
-        issuer_host.as_ref(),
-        issuer_host_proof.as_ref(),
-        subject_host.as_deref(),
-    )?;
+    let event_anchor_type = request.anchor_type.clone();
+    let event_service_id = request.service_id.clone();
     let audit_params = json!({
-        "anchor_type": &anchor_type,
-        "payload_hash": &payload_hash,
-        "valid_until": valid_until,
-        "subject": &subject,
-        "public_payload": &public_payload,
-        "service_id": &service_id,
-        "issuer_did": &actor_did,
-        "idempotency_key": &idempotency_key,
-        "profile": &profile,
-        "issuer_host": &issuer_host,
-        "issuer_host_proof": &issuer_host_proof,
-        "subject_host": &subject_host
+        "anchor_type": &request.anchor_type,
+        "payload_hash": &request.payload_hash,
+        "valid_until": request.valid_until,
+        "subject": &request.subject,
+        "public_payload": &request.public_payload,
+        "service_id": &request.service_id,
+        "issuer_did": actor.did(),
+        "idempotency_key": &request.idempotency_key,
+        "profile": &request.profile,
+        "issuer_host": &request.issuer_host,
+        "issuer_host_proof": &request.issuer_host_proof,
+        "subject_host": &request.subject_host
     });
+    let command = transition::CreateAnchorCommand {
+        actor: transition_actor(&actor),
+        anchor_type: request.anchor_type,
+        payload_hash: request.payload_hash,
+        valid_until: request.valid_until,
+        subject: request.subject,
+        public_payload: request.public_payload,
+        service_id: request.service_id,
+        idempotency_key: request.idempotency_key,
+        profile: request.profile,
+        issuer_host: request.issuer_host,
+        issuer_host_proof: request.issuer_host_proof,
+        subject_host: request.subject_host,
+    };
+    let context = transition_context(&state, now_unix());
     let (anchor_id, created) = commit_outcome(
         &state,
         &actor,
         "create_anchor",
         audit_params,
         move |state| {
-            let live_actor = state
-                .participants
-                .get(&actor_id)
-                .cloned()
-                .ok_or_else(|| ApiError::unauthorized("signer participant no longer exists"))?;
-            if !live_actor.active {
-                return Err(ApiError::conflict(
-                    "PARTICIPANT_INACTIVE",
-                    "participant is inactive",
-                ));
-            }
-            if !matches!(
-                live_actor.chain_role,
-                ChainRole::Issuer | ChainRole::ChainOwner
-            ) {
-                return Err(ApiError::forbidden("participant cannot create anchors"));
-            }
-            if live_actor.operator != actor_clone.operator()
-                || live_actor.controller_did != actor_clone.did()
-            {
-                return Err(ApiError::unauthorized(
-                    "participant identity changed; retry the signed request",
-                ));
-            }
-            if let Some(key) = idempotency_key.as_deref()
-                && let Some(record) = state
-                    .anchor_idempotency
-                    .get(&actor_id)
-                    .and_then(|records| records.get(key))
-            {
-                if record.request_fingerprint == fingerprint {
-                    return Ok((record.anchor_id.clone(), false));
-                }
-                return Err(ApiError::conflict(
-                    "IDEMPOTENCY_KEY_CONFLICT",
-                    "idempotency_key was already used for a different anchor request",
-                ));
-            }
-            validate_subject(&live_actor, &anchor_type, subject.as_ref())?;
-            if let Some(service_id) = service_id.as_deref() {
-                let identity = state.service_identities.get(service_id).ok_or_else(|| {
-                    ApiError::forbidden(format!("service {service_id} is not registered"))
-                })?;
-                if identity.state != ServiceIdentityState::Active {
-                    return Err(ApiError::forbidden(format!(
-                        "service {service_id} is not active"
-                    )));
-                }
-                if !identity
-                    .active_role_bindings(now_unix())
-                    .iter()
-                    .any(|binding| binding.role == ServiceRole::Issuer && binding.scope.is_some())
-                {
-                    return Err(ApiError::forbidden(format!(
-                        "service {service_id} has no active issuer role binding"
-                    )));
-                }
-            }
-            if !state.anchor_types.contains(&anchor_type) {
-                return Err(ApiError::conflict(
-                    "ANCHOR_TYPE_NOT_REGISTERED",
-                    format!("anchor type not registered: {anchor_type:?}"),
-                )
-                .with_details(json!({"anchor_type": &anchor_type})));
-            }
-            let now = now_unix();
-            ensure_unique_address_owner(
-                &state.anchors,
-                &anchor_type,
-                subject.as_ref(),
-                service_id.as_deref(),
-                None,
-                now,
-            )?;
-            state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
-            let anchor_id = format!("0x{:064x}", state.next_anchor_seq);
-            let record = AnchorRecord {
-                anchor_id: anchor_id.clone(),
-                anchor_type,
-                submitter_id: actor_id,
-                issuer_did: live_actor.controller_did.clone(),
-                delegated_by_did: None,
-                payload_hash,
-                revoked: false,
-                created_at: now,
-                valid_until,
-                subject: subject.clone(),
-                public_payload: public_payload.clone(),
-                service_id: service_id.clone(),
-                profile,
-                issuer_host,
-                issuer_host_proof,
-                subject_host,
-            };
-            state.insert_anchor(record);
-            if let Some(key) = idempotency_key {
-                state
-                    .anchor_idempotency
-                    .entry(actor_id)
-                    .or_default()
-                    .insert(
-                        key,
-                        AnchorIdempotencyRecord {
-                            anchor_id: anchor_id.clone(),
-                            request_fingerprint: fingerprint,
-                        },
-                    );
-            }
-            Ok((anchor_id, true))
+            let outcome = transition::apply_create_anchor(state, &context, command)
+                .map_err(ApiError::from)?;
+            Ok((outcome.value, outcome.changed))
         },
     )
     .await?;
@@ -1831,25 +1354,19 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
 
     if !snapshot.service_identities.contains_key(&own_service_id) {
         let service_id = own_service_id.clone();
+        let command = transition::EnsureOwnServiceIdentityCommand {
+            actor: transition_actor(&actor),
+            service_id: service_id.clone(),
+        };
+        let context = transition_context(state, now_unix());
         commit(
             state,
             &actor,
             "register_service",
             json!({"service_id": &service_id, "service_kind": "chain_owner"}),
             move |live| {
-                if live.service_identities.contains_key(&service_id) {
-                    return Ok(());
-                }
-                live.service_identities.insert(
-                    service_id.clone(),
-                    ServiceIdentity {
-                        service_id: service_id.clone(),
-                        service_name: Some("chain-owner".into()),
-                        service_kind: ServiceKind::ChainOwner,
-                        role_bindings: Vec::new(),
-                        state: ServiceIdentityState::Active,
-                    },
-                );
+                transition::apply_ensure_own_service_identity(live, &context, command)
+                    .map_err(ApiError::from)?;
                 Ok(())
             },
         )
@@ -1890,8 +1407,6 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
             .await
             .map_err(map_host_binding_error)?;
     let binding_hash = binding.binding_hash().map_err(map_host_binding_error)?;
-    let claims_json = serde_json::to_string(&binding.claims)
-        .map_err(|error| ApiError::internal(format!("serialize HostBinding claims: {error}")))?;
     let anchor = host
         .context()
         .sign_initial_host_identity_anchor(vec![binding.clone()])
@@ -1911,8 +1426,17 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
     let public_payload = serde_json::to_value(&anchor)
         .map_err(|error| ApiError::internal(format!("serialize HostIdentityAnchor: {error}")))?;
     let valid_until = anchor.claim.host_key_binding.valid_until.unwrap_or(0);
-    let actor_id = actor.id();
     let service_id_for_commit = own_service_id;
+    let command = transition::EnsureOwnHostAnchorCommand {
+        actor: transition_actor(&actor),
+        service_id: service_id_for_commit.clone(),
+        host_id: host_id.clone(),
+        binding,
+        payload_hash,
+        public_payload,
+        valid_until,
+    };
+    let context = transition_context(state, now);
     commit(
         state,
         &actor,
@@ -1923,67 +1447,13 @@ pub async fn ensure_own_service_host(state: &Arc<AppState>) -> Result<(), ApiErr
             "binding_hash": &binding_hash,
         }),
         move |live| {
-            if !live
-                .service_identities
-                .get(&service_id_for_commit)
-                .is_some_and(|identity| identity.state == ServiceIdentityState::Active)
-            {
-                return Err(ApiError::conflict(
-                    "SERVICE_NOT_ACTIVE",
-                    "chain-owner own service is not active",
-                ));
-            }
-            if current_host_anchor(live, &host_id)
-                .map_err(ApiError::internal)?
-                .is_some()
-            {
-                return Ok(());
-            }
-            live.host_bindings.insert(
-                binding_hash.clone(),
-                HostBindingRecord {
-                    binding_hash: binding_hash.clone(),
-                    subject_kind: "service".into(),
-                    subject_id: service_id_for_commit.clone(),
-                    host_id: host_id.clone(),
-                    issuer_did: binding.claims.issuer.clone(),
-                    claims_json: claims_json.clone(),
-                    valid_until: binding.claims.valid_until,
-                    state: "active".into(),
-                    created_at: now,
-                    updated_at: now,
-                    revoked_at: None,
-                },
-            );
-            live.next_anchor_seq = live.next_anchor_seq.saturating_add(1);
-            let anchor_id = format!("0x{:064x}", live.next_anchor_seq);
-            live.insert_anchor(AnchorRecord {
-                anchor_id: anchor_id,
-                anchor_type: AnchorType::HostIdentityAnchor,
-                submitter_id: actor_id,
-                issuer_did: host_id.clone(),
-                delegated_by_did: None,
-                payload_hash: payload_hash.clone(),
-                revoked: false,
-                created_at: now,
-                valid_until,
-                subject: Some(AnchorSubject::Host(host_id.clone())),
-                public_payload: Some(public_payload.clone()),
-                service_id: None,
-                profile: Some(HOST_IDENTITY_ANCHOR_PROFILE.into()),
-                issuer_host: None,
-                issuer_host_proof: None,
-                subject_host: None,
-            });
+            transition::apply_ensure_own_host_anchor(live, &context, command)
+                .map_err(ApiError::from)?;
             Ok(())
         },
     )
     .await?;
     Ok(())
-}
-
-fn map_host_identity_anchor_error(error: HostIdentityAnchorError) -> ApiError {
-    ApiError::unprocessable("INVALID_HOST_IDENTITY_ANCHOR", error.to_string())
 }
 
 /// Derive did:key HostBinding authorities from active ServiceID issuer role bindings.
@@ -2070,197 +1540,47 @@ async fn register_host_identity_anchor(
     let now = now_unix();
     let host_id = anchor.claim.host_key_binding.host_id.clone();
     let snapshot = state.snapshot().await;
-    let current = current_host_anchor(&snapshot, &host_id).map_err(ApiError::internal)?;
-    let mut authority = HostAuthorityIssuers::from_state(&snapshot, now);
-    if let Some(issuer) = service_host_binding_authority.as_deref() {
-        authority.allow_service_authority(issuer);
-    }
     let issuer_authorities = service_issuer_authorities(&state, &snapshot, now).await;
-    for (service_kind, issuer_did) in &issuer_authorities {
-        authority.allow_issuer_did_key(*service_kind, issuer_did.clone());
-    }
-    let authority = ChainOwnerHostBindingAuthority::new(authority);
-    if current.is_some() {
-        return Err(ApiError::conflict(
-            "HOST_IDENTITY_ALREADY_REGISTERED",
-            "HostID already has a HostIdentityAnchor; v8 HostID is its key and cannot rotate",
-        ));
-    }
-    anchor
-        .verify_initial(&authority)
-        .await
-        .map_err(map_host_identity_anchor_error)?;
-    for binding in &anchor.claim.initial_authority_host_bindings {
-        if !binding.claims.is_active_at(now) {
-            return Err(ApiError::unprocessable(
-                "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE",
-                "initial authority HostBinding is not active at the request time",
-            ));
-        }
-    }
-    if !anchor.claim.host_key_binding.is_valid_at(now) {
-        return Err(ApiError::unprocessable(
-            "HOST_IDENTITY_KEY_NOT_ACTIVE",
-            "HostKeyBinding is not active at the request time",
-        ));
-    }
+    drop(snapshot);
+    let observation = transition::HostIdentityAuthorityObservation {
+        service_host_binding_authority,
+        service_issuer_did_keys: issuer_authorities,
+    };
     let payload_hash = anchor
         .claim
         .claim_hash()
         .map_err(map_host_identity_anchor_error)?;
-    let public_payload = serde_json::to_value(&anchor)
-        .map_err(|error| ApiError::internal(format!("serialize HostIdentityAnchor: {error}")))?;
-    let valid_until = anchor.claim.host_key_binding.valid_until.unwrap_or(0);
     let host_key_binding_hash = anchor.claim.host_key_binding.binding_hash();
-    let anchor_for_commit = anchor.clone();
-    let host_id_for_commit = host_id.clone();
-    let actor_clone = actor.clone();
-    let actor_id = actor.id();
     let audit_params = json!({
         "anchor_type": &AnchorType::HostIdentityAnchor,
         "host_id": &host_id,
         "host_key_binding_hash": &host_key_binding_hash,
         "payload_hash": &payload_hash,
     });
-    let anchor_id = commit(
+    let command = transition::RegisterHostIdentityAnchorCommand {
+        actor: transition_actor(&actor),
+        anchor: anchor.clone(),
+    };
+    let context = transition_context(&state, now);
+    let anchor_id = commit_outcome_async(
         &state,
         &actor,
         "register_host_identity_anchor",
         audit_params,
-        move |live_state| {
-            let live_actor = live_state
-                .participants
-                .get(&actor_id)
-                .cloned()
-                .ok_or_else(|| ApiError::unauthorized("signer participant no longer exists"))?;
-            if !live_actor.active {
-                return Err(ApiError::conflict(
-                    "PARTICIPANT_INACTIVE",
-                    "participant is inactive",
-                ));
-            }
-            if !matches!(
-                live_actor.chain_role,
-                ChainRole::Issuer | ChainRole::ChainOwner
-            ) {
-                return Err(ApiError::forbidden(
-                    "participant cannot register HostIdentityAnchor",
-                ));
-            }
-            if live_actor.operator != actor_clone.operator()
-                || live_actor.controller_did != actor_clone.did()
-            {
-                return Err(ApiError::unauthorized(
-                    "participant identity changed; retry the signed request",
-                ));
-            }
-            if !live_state
-                .anchor_types
-                .contains(&AnchorType::HostIdentityAnchor)
-            {
-                return Err(ApiError::conflict(
-                    "ANCHOR_TYPE_NOT_REGISTERED",
-                    "anchor type not registered: HostIdentityAnchor",
-                )
-                .with_details(json!({"anchor_type": &AnchorType::HostIdentityAnchor})));
-            }
-            if current_host_anchor(live_state, &host_id_for_commit)
-                .map_err(ApiError::internal)?
-                .is_some()
-            {
-                return Err(ApiError::conflict(
-                    "HOST_IDENTITY_ALREADY_REGISTERED",
-                    "HostID already has a HostIdentityAnchor; v8 HostID is its key and cannot rotate",
-                ));
-            }
-            let live_now = now_unix();
-            {
-                let mut live_authority = HostAuthorityIssuers::from_state(live_state, live_now);
-                if let Some(issuer) = service_host_binding_authority.as_deref() {
-                    live_authority.allow_service_authority(issuer);
-                }
-                for (service_kind, issuer_did) in &issuer_authorities {
-                    live_authority.allow_issuer_did_key(*service_kind, issuer_did.clone());
-                }
-                for binding in &anchor_for_commit.claim.initial_authority_host_bindings {
-                    if !live_authority.allows_binding(binding) {
-                        return Err(ApiError::conflict(
-                            "HOST_IDENTITY_AUTHORITY_CHANGED",
-                            "initial HostBinding authority is no longer active",
-                        ));
-                    }
-                    if let Some(issuer) = service_host_binding_authority.as_deref()
-                        && matches!(
-                            binding.claims.subject_kind.as_str(),
-                            "service" | "participant"
-                        )
-                        && binding.claims.issuer == issuer
-                    {
-                        let binding_hash =
-                            binding.binding_hash().map_err(map_host_binding_error)?;
-                        let record = live_state
-                            .host_bindings
-                            .get(&binding_hash)
-                            .cloned()
-                            .ok_or_else(|| {
-                                ApiError::unprocessable(
-                                    "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE",
-                                    "chain-owner issued Service HostBinding record is missing",
-                                )
-                            })?;
-                        let expired = record
-                            .valid_until
-                            .is_some_and(|valid_until| valid_until <= live_now);
-                        if record.state != "active" || expired {
-                            return Err(ApiError::unprocessable(
-                                "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE",
-                                "chain-owner issued HostBinding authority record is not active",
-                            ));
-                        }
-                    }
-                    if !binding.claims.is_active_at(live_now) {
-                        return Err(ApiError::unprocessable(
-                            "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE",
-                            "initial authority HostBinding is not active",
-                        ));
-                    }
-                }
-            }
-            if !anchor_for_commit
-                .claim
-                .host_key_binding
-                .is_valid_at(live_now)
-            {
-                return Err(ApiError::unprocessable(
-                    "HOST_IDENTITY_KEY_NOT_ACTIVE",
-                    "HostKeyBinding is not active",
-                ));
-            }
-            live_state.next_anchor_seq = live_state.next_anchor_seq.saturating_add(1);
-            let anchor_id = format!("0x{:064x}", live_state.next_anchor_seq);
-            let record = AnchorRecord {
-                anchor_id: anchor_id.clone(),
-                anchor_type: AnchorType::HostIdentityAnchor,
-                submitter_id: actor_id,
-                issuer_did: host_id_for_commit.clone(),
-                delegated_by_did: None,
-                payload_hash: payload_hash.clone(),
-                revoked: false,
-                created_at: live_now,
-                valid_until,
-                subject: Some(AnchorSubject::Host(host_id_for_commit.clone())),
-                public_payload: Some(public_payload.clone()),
-                service_id: None,
-                profile: Some(HOST_IDENTITY_ANCHOR_PROFILE.into()),
-                issuer_host: None,
-                issuer_host_proof: None,
-                subject_host: None,
-            };
-            live_state.insert_anchor(record);
-            Ok(anchor_id)
+        async move |live_state| {
+            let outcome = transition::apply_register_host_identity_anchor(
+                live_state,
+                &context,
+                command,
+                &observation,
+            )
+            .await
+            .map_err(ApiError::from)?;
+            Ok((outcome.value, outcome.changed))
         },
     )
-    .await?;
+    .await?
+    .0;
     state.emit(event(
         "AnchorCreated",
         Some(anchor_id.clone()),
@@ -2360,32 +1680,19 @@ async fn revoke_anchor(
     .await?;
     ensure_issuer(&actor)?;
     let actor_id = actor.id();
-    let is_root = actor.role() == ChainRole::ChainOwner;
+    let command = transition::RevokeAnchorCommand {
+        actor: transition_actor(&actor),
+        anchor_id: anchor_id.clone(),
+    };
+    let context = transition_context(&state, now_unix());
     commit(
         &state,
         &actor,
         "revoke_anchor",
         json!({"anchor_id": anchor_id}),
-        {
-            let anchor_id = anchor_id.clone();
-            move |state| {
-                let anchor = state.anchors.get_mut(&anchor_id).ok_or_else(|| {
-                    ApiError::not_found("ANCHOR_NOT_FOUND", format!("anchor {anchor_id} not found"))
-                })?;
-                if anchor.revoked {
-                    return Err(ApiError::conflict(
-                        "ANCHOR_REVOKED",
-                        format!("anchor {anchor_id} already revoked"),
-                    ));
-                }
-                if anchor.submitter_id != actor_id && !is_root {
-                    return Err(ApiError::forbidden(
-                        "only submitter or ChainOwner can revoke",
-                    ));
-                }
-                anchor.revoked = true;
-                Ok(())
-            }
+        move |state| {
+            transition::apply_revoke_anchor(state, &context, command).map_err(ApiError::from)?;
+            Ok(())
         },
     )
     .await?;
@@ -2416,58 +1723,25 @@ async fn renew_anchor(
     .await?;
     ensure_issuer(&actor)?;
     let actor_id = actor.id();
-    let is_root = actor.role() == ChainRole::ChainOwner;
     let request: RenewAnchorBody = parse_body(&body)?;
     let valid_until = request
         .new_valid_until
         .or(request.valid_until)
         .ok_or_else(|| ApiError::invalid("valid_until or new_valid_until is required"))?;
+    let command = transition::RenewAnchorCommand {
+        actor: transition_actor(&actor),
+        anchor_id: anchor_id.clone(),
+        valid_until,
+    };
+    let context = transition_context(&state, now_unix());
     commit(
         &state,
         &actor,
         "renew_anchor",
         json!({"anchor_id": anchor_id, "valid_until": valid_until}),
-        {
-            let anchor_id = anchor_id.clone();
-            move |state| {
-                let anchor = state.anchors.get(&anchor_id).ok_or_else(|| {
-                    ApiError::not_found("ANCHOR_NOT_FOUND", format!("anchor {anchor_id} not found"))
-                })?;
-                if anchor.revoked {
-                    return Err(ApiError::conflict("ANCHOR_REVOKED", "anchor is revoked"));
-                }
-                ensure_anchor_type_issuable(&anchor.anchor_type)?;
-                if anchor.valid_until == 0 {
-                    return Err(ApiError::conflict(
-                        "ANCHOR_PERMANENT",
-                        "anchor is permanent",
-                    ));
-                }
-                if anchor.submitter_id != actor_id && !is_root {
-                    return Err(ApiError::forbidden(
-                        "only submitter or ChainOwner can renew",
-                    ));
-                }
-                if valid_until == 0 {
-                    return Err(ApiError::invalid("new valid_until must be > 0"));
-                }
-                ensure_unique_address_owner(
-                    &state.anchors,
-                    &anchor.anchor_type,
-                    anchor.subject.as_ref(),
-                    anchor.service_id.as_deref(),
-                    Some(&anchor_id),
-                    now_unix(),
-                )?;
-                let Some(anchor) = state.anchors.get_mut(&anchor_id) else {
-                    return Err(ApiError::not_found(
-                        "ANCHOR_NOT_FOUND",
-                        format!("anchor {anchor_id} not found"),
-                    ));
-                };
-                anchor.valid_until = valid_until;
-                Ok(())
-            }
+        move |state| {
+            transition::apply_renew_anchor(state, &context, command).map_err(ApiError::from)?;
+            Ok(())
         },
     )
     .await?;
@@ -2614,6 +1888,7 @@ async fn register_participant(
     let request: RegisterParticipantBody = parse_body(&body)?;
     let signature = decode_signature_hex(&request.did_signature)?;
     let expected = state.snapshot().await.next_participant_id();
+    let now = now_unix();
     let fields = RegistrationFields {
         participant_id: expected,
         controller_did: request.controller_did.clone(),
@@ -2622,12 +1897,17 @@ async fn register_participant(
         business_types: request.business_types.clone(),
         authorized_domains: request.authorized_domains.clone(),
     };
-    let proof =
-        verify_registration_proof(&signature, &fields, now_unix(), DEFAULT_MAX_CLOCK_SKEW_SECS)?;
+    let proof = verify_registration_proof(&signature, &fields, now, DEFAULT_MAX_CLOCK_SKEW_SECS)?;
     verify_controller_did_binding(&state, &fields.controller_did, proof.signer_did.as_deref())
         .await?;
     let consumed_proof = proof_fingerprint(&signature);
     let record = build_participant_record(&fields)?;
+    let command = transition::RegisterParticipantCommand {
+        actor: transition_actor(&actor),
+        record,
+        expected_participant_id: expected,
+    };
+    let context = transition_context(&state, now);
     let id = commit_with_optional_proof(
         &state,
         &actor,
@@ -2640,36 +1920,9 @@ async fn register_participant(
         }),
         Some(&consumed_proof),
         move |state| {
-            if state.next_participant_id != expected {
-                return Err(ApiError::conflict(
-                    "PARTICIPANT_ID_MISMATCH",
-                    format!(
-                        "expected participant {expected}, next is {}",
-                        state.next_participant_id
-                    ),
-                ));
-            }
-            if state.did_participant.contains_key(&record.controller_did) {
-                return Err(ApiError::conflict(
-                    "DID_ALREADY_BOUND",
-                    "controller_did already bound",
-                ));
-            }
-            if state.account_participant.contains_key(&record.operator) {
-                return Err(ApiError::conflict(
-                    "OPERATOR_ALREADY_BOUND",
-                    "operator already bound",
-                ));
-            }
-            state
-                .did_participant
-                .insert(record.controller_did.clone(), record.participant_id);
-            state
-                .account_participant
-                .insert(record.operator.clone(), record.participant_id);
-            state.participants.insert(record.participant_id, record);
-            state.next_participant_id = state.next_participant_id.saturating_add(1);
-            Ok(expected)
+            let outcome = transition::apply_register_participant(state, &context, command)
+                .map_err(ApiError::from)?;
+            Ok(outcome.value)
         },
     )
     .await?;
@@ -2705,31 +1958,19 @@ async fn deactivate_participant(
     if participant_id == actor.id() {
         return Err(ApiError::invalid("cannot deactivate the root chain owner"));
     }
+    let command = transition::DeactivateParticipantCommand {
+        actor: transition_actor(&actor),
+        participant_id,
+    };
+    let context = transition_context(&state, now_unix());
     commit(
         &state,
         &actor,
         "deactivate_participant",
         json!({"participant_id": participant_id}),
         move |state| {
-            let record = state.participants.get_mut(&participant_id).ok_or_else(|| {
-                ApiError::not_found(
-                    "PARTICIPANT_NOT_FOUND",
-                    format!("participant {participant_id} not found"),
-                )
-            })?;
-            record.active = false;
-            let now = now_unix();
-            let subject_id = participant_id.to_string();
-            for binding in state.host_bindings.values_mut() {
-                if binding.subject_kind == "participant"
-                    && binding.subject_id == subject_id
-                    && binding.state != "revoked"
-                {
-                    binding.state = "revoked".into();
-                    binding.revoked_at = Some(now);
-                    binding.updated_at = now;
-                }
-            }
+            transition::apply_deactivate_participant(state, &context, command)
+                .map_err(ApiError::from)?;
             Ok(())
         },
     )
@@ -2766,19 +2007,19 @@ async fn update_domains(
     .await?;
     ensure_root(&state, &actor)?;
     let request: DomainsBody = parse_body(&body)?;
+    let command = transition::UpdateDomainsCommand {
+        actor: transition_actor(&actor),
+        participant_id,
+        domains: request.domains.clone(),
+    };
+    let context = transition_context(&state, now_unix());
     commit(
         &state,
         &actor,
         "update_authorized_domains",
         json!({"participant_id": participant_id, "domains": request.domains}),
         move |state| {
-            let record = state.participants.get_mut(&participant_id).ok_or_else(|| {
-                ApiError::not_found(
-                    "PARTICIPANT_NOT_FOUND",
-                    format!("participant {participant_id} not found"),
-                )
-            })?;
-            record.authorized_domains = request.domains;
+            transition::apply_update_domains(state, &context, command).map_err(ApiError::from)?;
             Ok(())
         },
     )
@@ -2821,13 +2062,10 @@ async fn update_controller_did(
         .new_controller_did
         .or(request.controller_did)
         .ok_or_else(|| ApiError::invalid("controller_did or new_controller_did is required"))?;
+    let now = now_unix();
     let signature = decode_signature_hex(&request.new_did_signature)?;
-    let proof = verify_controller_did_proof(
-        &signature,
-        participant_id,
-        now_unix(),
-        DEFAULT_MAX_CLOCK_SKEW_SECS,
-    )?;
+    let proof =
+        verify_controller_did_proof(&signature, participant_id, now, DEFAULT_MAX_CLOCK_SKEW_SECS)?;
     if proof.new_controller_did.as_deref() != Some(new_did.as_str()) {
         return Err(ApiError::unprocessable(
             "INVALID_DID_SIGNATURE",
@@ -2837,13 +2075,23 @@ async fn update_controller_did(
     verify_controller_did_binding(&state, &new_did, proof.signer_did.as_deref()).await?;
     let consumed_proof = proof_fingerprint(&signature);
     let event_did = new_did.clone();
+    let command = transition::UpdateControllerDidCommand {
+        actor: transition_actor(&actor),
+        participant_id,
+        new_controller_did: new_did.clone(),
+    };
+    let context = transition_context(&state, now);
     commit_with_optional_proof(
         &state,
         &actor,
         "update_controller_did",
         json!({"participant_id": participant_id, "new_controller_did": new_did}),
         Some(&consumed_proof),
-        move |state| update_did_index(state, participant_id, &new_did),
+        move |state| {
+            transition::apply_update_controller_did(state, &context, command)
+                .map_err(ApiError::from)?;
+            Ok(())
+        },
     )
     .await?;
     state.emit(event(
@@ -2873,13 +2121,10 @@ async fn force_controller_did(
     .await?;
     ensure_root(&state, &actor)?;
     let request: ForceUpdateControllerDidBody = parse_body(&body)?;
+    let now = now_unix();
     let signature = decode_signature_hex(&request.new_did_signature)?;
-    let proof = verify_controller_did_proof(
-        &signature,
-        participant_id,
-        now_unix(),
-        DEFAULT_MAX_CLOCK_SKEW_SECS,
-    )?;
+    let proof =
+        verify_controller_did_proof(&signature, participant_id, now, DEFAULT_MAX_CLOCK_SKEW_SECS)?;
     if proof.new_controller_did.as_deref() != Some(request.new_controller_did.as_str()) {
         return Err(ApiError::unprocessable(
             "INVALID_DID_SIGNATURE",
@@ -2895,13 +2140,23 @@ async fn force_controller_did(
     let new_did = request.new_controller_did.clone();
     let event_did = new_did.clone();
     let consumed_proof = proof_fingerprint(&signature);
+    let command = transition::ForceControllerDidCommand {
+        actor: transition_actor(&actor),
+        participant_id,
+        new_controller_did: new_did.clone(),
+    };
+    let context = transition_context(&state, now);
     commit_with_optional_proof(
         &state,
         &actor,
         "force_update_controller_did",
         json!({"participant_id": participant_id, "new_controller_did": new_did}),
         Some(&consumed_proof),
-        move |state| update_did_index(state, participant_id, &new_did),
+        move |state| {
+            transition::apply_force_controller_did(state, &context, command)
+                .map_err(ApiError::from)?;
+            Ok(())
+        },
     )
     .await?;
     state.emit(event(
@@ -2931,11 +2186,12 @@ async fn update_operator(
     .await?;
     ensure_root(&state, &actor)?;
     let request: UpdateOperatorBody = parse_body(&body)?;
+    let now = now_unix();
     let signature = decode_signature_hex(&request.new_operator_signature)?;
     let proof = verify_operator_rotation_proof(
         &signature,
         participant_id,
-        now_unix(),
+        now,
         DEFAULT_MAX_CLOCK_SKEW_SECS,
     )?;
     if proof.new_operator.as_deref() != Some(request.new_operator.as_str()) {
@@ -2946,8 +2202,13 @@ async fn update_operator(
     }
     let new_operator = request.new_operator.clone();
     let event_operator = new_operator.clone();
-    let root_controller = state.config.service.root_controller.clone();
     let consumed_proof = proof_fingerprint(&signature);
+    let command = transition::UpdateOperatorCommand {
+        actor: transition_actor(&actor),
+        participant_id,
+        new_operator: new_operator.clone(),
+    };
+    let context = transition_context(&state, now);
     commit_with_optional_proof(
         &state,
         &actor,
@@ -2955,15 +2216,8 @@ async fn update_operator(
         json!({"participant_id": participant_id, "new_operator": new_operator}),
         Some(&consumed_proof),
         move |state| {
-            if let Some(record) = state.participants.get(&participant_id)
-                && record.operator == root_controller
-            {
-                return Err(ApiError::conflict(
-                    "ROOT_OPERATOR_ROTATION_FORBIDDEN",
-                    "rotating the configured root_controller requires an out-of-band identity/config change",
-                ));
-            }
-            update_operator_index(state, participant_id, &new_operator)
+            transition::apply_update_operator(state, &context, command).map_err(ApiError::from)?;
+            Ok(())
         },
     )
     .await?;
@@ -2974,82 +2228,6 @@ async fn update_operator(
         json!({"new_operator": event_operator}),
     ));
     Ok(StatusCode::OK)
-}
-
-fn update_did_index(
-    state: &mut ServiceState,
-    participant_id: u32,
-    new_did: &str,
-) -> Result<(), ApiError> {
-    if let Some(existing) = state.did_participant.get(new_did)
-        && *existing != participant_id
-    {
-        return Err(ApiError::conflict(
-            "DID_ALREADY_BOUND",
-            "controller_did already bound",
-        ));
-    }
-    let old_did = {
-        let record = state.participants.get(&participant_id).ok_or_else(|| {
-            ApiError::not_found(
-                "PARTICIPANT_NOT_FOUND",
-                format!("participant {participant_id} not found"),
-            )
-        })?;
-        if !record.active {
-            return Err(ApiError::conflict(
-                "PARTICIPANT_INACTIVE",
-                "participant inactive",
-            ));
-        }
-        record.controller_did.clone()
-    };
-    state.did_participant.remove(&old_did);
-    if let Some(record) = state.participants.get_mut(&participant_id) {
-        record.controller_did = new_did.to_string();
-    }
-    state
-        .did_participant
-        .insert(new_did.to_string(), participant_id);
-    Ok(())
-}
-
-fn update_operator_index(
-    state: &mut ServiceState,
-    participant_id: u32,
-    new_operator: &str,
-) -> Result<(), ApiError> {
-    if let Some(existing) = state.account_participant.get(new_operator)
-        && *existing != participant_id
-    {
-        return Err(ApiError::conflict(
-            "OPERATOR_ALREADY_BOUND",
-            "operator already bound",
-        ));
-    }
-    let old_operator = {
-        let record = state.participants.get(&participant_id).ok_or_else(|| {
-            ApiError::not_found(
-                "PARTICIPANT_NOT_FOUND",
-                format!("participant {participant_id} not found"),
-            )
-        })?;
-        if !record.active {
-            return Err(ApiError::conflict(
-                "PARTICIPANT_INACTIVE",
-                "participant inactive",
-            ));
-        }
-        record.operator.clone()
-    };
-    state.account_participant.remove(&old_operator);
-    if let Some(record) = state.participants.get_mut(&participant_id) {
-        record.operator = new_operator.to_string();
-    }
-    state
-        .account_participant
-        .insert(new_operator.to_string(), participant_id);
-    Ok(())
 }
 
 // ===== types =====
@@ -3071,15 +2249,21 @@ async fn register_anchor_type(
     .await?;
     ensure_root(&state, &actor)?;
     let request: RegisterAnchorTypeBody = parse_body(&body)?;
-    ensure_anchor_type_issuable(&request.anchor_type)?;
+    transition::ensure_anchor_type_issuable(&request.anchor_type)?;
     let anchor_type = request.anchor_type.clone();
+    let command = transition::RegisterAnchorTypeCommand {
+        actor: transition_actor(&actor),
+        anchor_type: anchor_type.clone(),
+    };
+    let context = transition_context(&state, now_unix());
     commit(
         &state,
         &actor,
         "register_anchor_type",
         json!({"anchor_type": anchor_type}),
         move |state| {
-            state.anchor_types.insert(anchor_type);
+            transition::apply_register_anchor_type(state, &context, command)
+                .map_err(ApiError::from)?;
             Ok(())
         },
     )
@@ -3115,13 +2299,19 @@ async fn register_business_type(
     }
     let request: Body = parse_body(&body)?;
     let business_type = request.business_type;
+    let command = transition::RegisterBusinessTypeCommand {
+        actor: transition_actor(&actor),
+        business_type,
+    };
+    let context = transition_context(&state, now_unix());
     commit(
         &state,
         &actor,
         "register_business_type",
         json!({"business_type": business_type}),
         move |state| {
-            state.business_types.insert(business_type);
+            transition::apply_register_business_type(state, &context, command)
+                .map_err(ApiError::from)?;
             Ok(())
         },
     )
@@ -3173,17 +2363,6 @@ async fn submit_delegated_anchor(
         request.valid_until,
         now,
     )?;
-    if !state.config.issuer_allowed(&request.vc_type) {
-        return Err(ApiError::forbidden(
-            "issuer is not authorized for this VC type",
-        ));
-    }
-    let payload_hash = delegated_anchor_payload_hash(
-        &request.issuer_did,
-        &request.subject_did,
-        &request.vc_type,
-        &request.vc_hash,
-    )?;
     let issuer_did = request.issuer_did.clone();
     let subject_did = request.subject_did.clone();
     let vc_type = request.vc_type.clone();
@@ -3191,11 +2370,18 @@ async fn submit_delegated_anchor(
     let valid_until = request.valid_until;
     let actor_did = actor.did().to_string();
     let actor_id = actor.id();
-    let issuer_did_for_closure = issuer_did.clone();
     let issuer_did_for_event = issuer_did.clone();
-    let actor_did_for_closure = actor_did.clone();
     let actor_did_for_event = actor_did.clone();
     let consumed_proof = proof_fingerprint(&authorization);
+    let command = transition::SubmitDelegatedAnchorCommand {
+        actor: transition_actor(&actor),
+        issuer_did: issuer_did.clone(),
+        subject_did: subject_did.clone(),
+        vc_type: vc_type.clone(),
+        vc_hash: vc_hash.clone(),
+        valid_until,
+    };
+    let context = transition_context(&state, now);
     let anchor_id = commit_with_optional_proof(
         &state,
         &actor,
@@ -3209,26 +2395,9 @@ async fn submit_delegated_anchor(
         }),
         Some(&consumed_proof),
         move |state| {
-            if !state.anchor_types.contains(&AnchorType::IssuedVc) {
-                return Err(ApiError::conflict(
-                    "ANCHOR_TYPE_NOT_REGISTERED",
-                    "IssuedVc is not registered",
-                )
-                .with_details(json!({"anchor_type": AnchorType::IssuedVc})));
-            }
-            state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
-            let anchor_id = format!("0x{:064x}", state.next_anchor_seq);
-            let record = build_delegated_anchor_record(
-                anchor_id.clone(),
-                actor_id,
-                &issuer_did_for_closure,
-                payload_hash,
-                valid_until,
-                now,
-                &actor_did_for_closure,
-            );
-            state.insert_anchor(record);
-            Ok(anchor_id)
+            let outcome = transition::apply_submit_delegated_anchor(state, &context, command)
+                .map_err(ApiError::from)?;
+            Ok(outcome.value)
         },
     )
     .await?;
@@ -3310,33 +2479,22 @@ async fn create_did(
     )
     .await?;
     let request: CreateDidBody = parse_body(&body)?;
-    if actor.did() != request.did {
-        ensure_root(&state, &actor)?;
-    }
-    let owner = request.owner.unwrap_or_else(|| actor.did().to_string());
     let did = request.did.clone();
     let doc_hash = request.doc_hash.clone();
+    let command = transition::CreateDidCommand {
+        actor: transition_actor(&actor),
+        did: did.clone(),
+        doc_hash: doc_hash.clone(),
+        owner: request.owner,
+    };
+    let context = transition_context(&state, now_unix());
     commit(
         &state,
         &actor,
         "create_did",
         json!({"did": did, "doc_hash": doc_hash}),
         move |state| {
-            if state.dids.contains_key(&did) {
-                return Err(ApiError::conflict(
-                    "DID_ALREADY_EXISTS",
-                    "DID record exists",
-                ));
-            }
-            state.dids.insert(
-                did.clone(),
-                DidRecord {
-                    did,
-                    doc_hash,
-                    owner: Some(owner),
-                    block_number: None,
-                },
-            );
+            transition::apply_create_did(state, &context, command).map_err(ApiError::from)?;
             Ok(())
         },
     )
@@ -3375,17 +2533,19 @@ async fn update_did(
         .or(request.doc_hash)
         .ok_or_else(|| ApiError::invalid("new_hash or doc_hash is required"))?;
     let event_did = did.clone();
+    let command = transition::UpdateDidCommand {
+        actor: transition_actor(&actor),
+        did: did.clone(),
+        new_hash: new_hash.clone(),
+    };
+    let context = transition_context(&state, now_unix());
     commit(
         &state,
         &actor,
         "update_did",
         json!({"did": did, "doc_hash": new_hash}),
         move |state| {
-            let record = state
-                .dids
-                .get_mut(&did)
-                .ok_or_else(|| ApiError::not_found("DID_NOT_FOUND", "DID record not found"))?;
-            record.doc_hash = Some(new_hash);
+            transition::apply_update_did(state, &context, command).map_err(ApiError::from)?;
             Ok(())
         },
     )
@@ -3414,16 +2574,18 @@ async fn delete_did(
         ensure_root(&state, &actor)?;
     }
     let event_did = did.clone();
+    let command = transition::DeleteDidCommand {
+        actor: transition_actor(&actor),
+        did: did.clone(),
+    };
+    let context = transition_context(&state, now_unix());
     commit(
         &state,
         &actor,
         "delete_did",
         json!({"did": did}),
         move |state| {
-            state
-                .dids
-                .remove(&did)
-                .ok_or_else(|| ApiError::not_found("DID_NOT_FOUND", "DID record not found"))?;
+            transition::apply_delete_did(state, &context, command).map_err(ApiError::from)?;
             Ok(())
         },
     )
@@ -3705,128 +2867,6 @@ async fn genesis(State(state): ApiState) -> Json<Value> {
 
 // ===== M3 Self Identity supplement: authoritative service registry =====
 
-fn is_root_actor(state: &AppState, actor: &Actor) -> bool {
-    actor.role() == ChainRole::ChainOwner
-        && actor.operator() == state.config.service.root_controller
-}
-
-fn service_scope_kind(kind: ServiceKind) -> &'static str {
-    match kind {
-        ServiceKind::BaseGateway => "system",
-        ServiceKind::AdvancedPlatform => "platform",
-        ServiceKind::ChainOwner => "chain_owner",
-    }
-}
-
-fn authority_delegation_service_kind(value: &str) -> Option<ServiceKind> {
-    match value {
-        "base_gateway" => Some(ServiceKind::BaseGateway),
-        "advanced_platform" => Some(ServiceKind::AdvancedPlatform),
-        "chain_owner" => Some(ServiceKind::ChainOwner),
-        _ => None,
-    }
-}
-
-fn active_participant_host_binding_claims(
-    state: &ServiceState,
-    participant_id: u32,
-    now: u64,
-) -> Option<HostBindingClaims> {
-    state.host_bindings.values().find_map(|record| {
-        if record.state != "active"
-            || record.subject_kind != "participant"
-            || record.subject_id != participant_id.to_string()
-        {
-            return None;
-        }
-        if record
-            .valid_until
-            .is_some_and(|valid_until| valid_until < now)
-        {
-            return None;
-        }
-        let claims: HostBindingClaims = serde_json::from_str(&record.claims_json).ok()?;
-        if claims.is_active_at(now)
-            && claims.subject_kind == "participant"
-            && claims.subject_id == participant_id.to_string()
-        {
-            Some(claims)
-        } else {
-            None
-        }
-    })
-}
-
-fn active_service_host_binding_exists(
-    state: &ServiceState,
-    service_id: &str,
-    host: &HostRef,
-    now: u64,
-) -> bool {
-    state.host_bindings.values().any(|record| {
-        if record.state != "active"
-            || record.subject_kind != "service"
-            || record.subject_id != service_id
-            || record.host_id != host.host_id
-            || record
-                .valid_until
-                .is_some_and(|valid_until| valid_until < now)
-        {
-            return false;
-        }
-        serde_json::from_str::<HostBindingClaims>(&record.claims_json).is_ok_and(|claims| {
-            claims.is_active_at(now)
-                && claims.subject_kind == "service"
-                && claims.subject_id == service_id
-                && claims.host_id == host.host_id
-                && claims.initial_host_key_binding_hash == host.host_key_binding_hash
-        })
-    })
-}
-
-fn platform_authority_record_allowed(
-    state: &ServiceState,
-    authority: &ServiceAuthorityRecord,
-    service_kind: ServiceKind,
-    service_id: &str,
-    now: u64,
-) -> bool {
-    let claims = &authority.authority_delegation.claims;
-    authority.active
-        && authority.service_kind == service_kind
-        && authority.scope_id == service_id
-        && claims.delegate == authority.operator
-        && state.account_participant.get(&authority.operator)
-            == Some(&claims.delegate_participant_id)
-        && active_participant_host_binding_claims(state, claims.delegate_participant_id, now)
-            .is_some()
-}
-
-fn platform_authority_allowed(
-    state: &ServiceState,
-    actor: &Actor,
-    service_kind: ServiceKind,
-    service_id: &str,
-) -> bool {
-    let now = now_unix();
-    state
-        .service_authorities
-        .get(actor.operator())
-        .is_some_and(|authority| {
-            platform_authority_record_allowed(state, authority, service_kind, service_id, now)
-        })
-}
-
-fn registry_record(identity: &ServiceIdentity) -> ServiceRegistryRecord {
-    ServiceRegistryRecord {
-        service_id: identity.service_id.clone(),
-        service_name: identity.service_name.clone(),
-        service_kind: identity.service_kind,
-        state: identity.state,
-        role_bindings: identity.role_bindings.clone(),
-    }
-}
-
 async fn approve_platform_authority(
     State(state): ApiState,
     headers: HeaderMap,
@@ -3844,103 +2884,29 @@ async fn approve_platform_authority(
     .await?;
     ensure_root(&state, &actor)?;
     let request: RegisterServiceAuthorityBody = parse_body(&body)?;
-    let credential = request.credential;
-    credential.verify_proofs().map_err(|error| {
-        ApiError::unprocessable("INVALID_AUTHORITY_DELEGATION", error.to_string())
-    })?;
-    if credential.claims.delegation_mode != AuthorityDelegationMode::PlatformRecord {
-        return Err(ApiError::unprocessable(
-            "INVALID_AUTHORITY_DELEGATION",
-            "platform authority approval requires platform_record mode",
-        ));
-    }
-    if credential.claims.issuer != state.config.service.root_controller {
-        return Err(ApiError::unprocessable(
-            "INVALID_AUTHORITY_DELEGATION",
-            "credential issuer is not the configured root authority",
-        ));
-    }
-    let service_kind = credential
-        .claims
-        .service_kind
-        .as_deref()
-        .and_then(authority_delegation_service_kind)
-        .ok_or_else(|| {
-            ApiError::unprocessable(
-                "INVALID_AUTHORITY_DELEGATION",
-                "platform_record credential service_kind is invalid",
-            )
-        })?;
-    let scope_id = credential.claims.scope_id.clone().ok_or_else(|| {
-        ApiError::unprocessable(
-            "INVALID_AUTHORITY_DELEGATION",
-            "platform_record credential is missing scope_id",
-        )
-    })?;
-    let operator = credential.claims.delegate.clone();
-    let snapshot = state.snapshot().await;
-    let participant_id = snapshot
-        .account_participant
-        .get(&operator)
-        .copied()
-        .ok_or_else(|| {
-            ApiError::not_found("PARTICIPANT_NOT_FOUND", "authority operator not registered")
-        })?;
-    if participant_id != credential.claims.delegate_participant_id {
-        return Err(ApiError::unprocessable(
-            "INVALID_AUTHORITY_DELEGATION",
-            "delegate_participant_id does not match the delegate participant mapping",
-        ));
-    }
-    if !snapshot
-        .participants
-        .get(&participant_id)
-        .is_some_and(|record| record.active)
-    {
-        return Err(ApiError::conflict(
-            "PARTICIPANT_INACTIVE",
-            "authority operator is inactive",
-        ));
-    }
-    let now = now_unix();
-    let host_binding = active_participant_host_binding_claims(&snapshot, participant_id, now)
-        .ok_or_else(|| {
-            ApiError::conflict(
-                "PARTICIPANT_HOST_BINDING_REQUIRED",
-                "delegate participant has no active PrincipalHostBinding",
-            )
-        })?;
-    credential
-        .verify_with_context(&AuthorityDelegationVerificationContext {
-            now,
-            authority_record_active: true,
-            delegate_operator: &operator,
-            active_host_binding: Some(&host_binding),
-        })
-        .map_err(|error| {
-            ApiError::unprocessable("INVALID_AUTHORITY_DELEGATION", error.to_string())
-        })?;
+    let audit_params = json!({
+        "operator": &request.credential.claims.delegate,
+        "service_kind": &request.credential.claims.service_kind,
+        "scope_id": &request.credential.claims.scope_id,
+    });
+    let command = transition::ApprovePlatformAuthorityCommand {
+        actor: transition_actor(&actor),
+        credential: request.credential,
+    };
+    let context = transition_context(&state, now_unix());
     let record = commit(
         &state,
         &actor,
         "approve_platform_authority",
-        json!({"operator": operator, "service_kind": service_kind, "scope_id": scope_id}),
+        audit_params,
         move |state| {
-            let record = ServiceAuthorityRecord {
-                authority_id: operator.clone(),
-                operator: operator.clone(),
-                service_kind,
-                scope_id: scope_id.clone(),
-                active: true,
-                authority_delegation: credential,
-            };
-            state
-                .service_authorities
-                .insert(operator.clone(), record.clone());
-            Ok(record)
+            let outcome = transition::apply_approve_platform_authority(state, &context, command)
+                .map_err(ApiError::from)?;
+            Ok(outcome.value)
         },
     )
     .await?;
+    let participant_id = record.authority_delegation.claims.delegate_participant_id;
     state.emit(event(
         "ServiceAuthorityApproved",
         None,
@@ -3979,47 +2945,25 @@ async fn register_service(
     )
     .await?;
     let request: RegisterServiceBody = parse_body(&body)?;
-    chain_sdk::validate_service_id(&request.service_id)
-        .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_ID", error.to_string()))?;
-    if let Some(name) = request.service_name.as_deref() {
-        chain_sdk::validate_service_name(name)
-            .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_NAME", error.to_string()))?;
-    }
-    let root = is_root_actor(&state, &actor);
-    let snapshot = state.snapshot().await;
-    if !root
-        && !platform_authority_allowed(&snapshot, &actor, request.service_kind, &request.service_id)
-    {
-        return Err(ApiError::forbidden(
-            "caller is not root or an approved platform authority for this service",
-        ));
-    }
     let service_id = request.service_id.clone();
     let event_service_id = service_id.clone();
     let service_kind = request.service_kind;
+    let command = transition::RegisterServiceCommand {
+        actor: transition_actor(&actor),
+        service_id: service_id.clone(),
+        service_name: request.service_name,
+        service_kind,
+    };
+    let context = transition_context(&state, now_unix());
     let record = commit(
         &state,
         &actor,
         "register_service",
         json!({"service_id": event_service_id, "service_kind": service_kind}),
         move |state| {
-            if state.service_identities.contains_key(&service_id) {
-                return Err(ApiError::conflict(
-                    "SERVICE_ALREADY_EXISTS",
-                    format!("service {service_id} already exists"),
-                ));
-            }
-            let identity = ServiceIdentity {
-                service_id: service_id.clone(),
-                service_name: request.service_name.clone(),
-                service_kind,
-                role_bindings: Vec::new(),
-                state: ServiceIdentityState::Active,
-            };
-            state
-                .service_identities
-                .insert(service_id.clone(), identity.clone());
-            Ok(registry_record(&identity))
+            let outcome = transition::apply_register_service(state, &context, command)
+                .map_err(ApiError::from)?;
+            Ok(outcome.value)
         },
     )
     .await?;
@@ -4061,185 +3005,45 @@ async fn register_service_role_binding_with_actor(
     request: RegisterServiceRoleBindingBody,
 ) -> Result<ServiceRoleBinding, ApiError> {
     let credential = request.credential;
-    credential
-        .verify_proofs()
-        .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
-    let now = now_unix();
-    if !credential.is_active_at(now) {
-        return Err(ApiError::unprocessable(
-            "INVALID_SERVICE_BINDING",
-            "credential is expired or not yet valid",
-        ));
-    }
-    let claims = &credential.claims;
-    if claims.binding_id.trim().is_empty() {
-        return Err(ApiError::unprocessable(
-            "INVALID_SERVICE_BINDING",
-            "credential binding_id must not be empty",
-        ));
-    }
-    if claims.authority_kind != "chain_account" {
-        return Err(ApiError::unprocessable(
-            "INVALID_SERVICE_BINDING",
-            "credential authority_kind must be chain_account",
-        ));
-    }
-    if claims.service_id != service_id {
-        return Err(ApiError::unprocessable(
-            "INVALID_SERVICE_BINDING",
-            "credential service_id does not match the request service_id",
-        ));
-    }
-    chain_sdk::validate_service_id(&claims.service_id)
-        .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
-    let role = ServiceRole::parse(&claims.role).ok_or_else(|| {
-        ApiError::unprocessable(
-            "INVALID_SERVICE_BINDING",
-            format!("unsupported service role: {}", claims.role),
-        )
-    })?;
-    chain_sdk::validate_verification_method(&claims.service_id, &claims.verification_method)
-        .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
-    chain_sdk::validate_service_role_scope(role, claims.scope.as_deref())
-        .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
-
-    let snapshot = state.snapshot().await;
-    let identity = snapshot
-        .service_identities
-        .get(service_id)
-        .cloned()
-        .ok_or_else(|| {
-            ApiError::not_found(
-                "SERVICE_NOT_FOUND",
-                format!("service {service_id} not found"),
-            )
-        })?;
-    if identity.state != ServiceIdentityState::Active {
-        return Err(ApiError::conflict(
-            "SERVICE_NOT_ACTIVE",
-            format!("service {service_id} is not active"),
-        ));
-    }
-    let root = is_root_actor(state, actor);
-    let credential_authority_allowed = if root {
-        claims.authority == actor.operator()
-            || snapshot
-                .service_authorities
-                .get(&claims.authority)
-                .is_some_and(|authority| {
-                    platform_authority_record_allowed(
-                        &snapshot,
-                        authority,
-                        identity.service_kind,
-                        service_id,
-                        now,
-                    )
-                })
-    } else {
-        claims.authority == actor.operator()
-            && platform_authority_allowed(&snapshot, actor, identity.service_kind, service_id)
+    let binding_id = credential.claims.binding_id.clone();
+    let verification_method = credential.claims.verification_method.clone();
+    let role = credential.claims.role.clone();
+    let scope = credential.claims.scope.clone();
+    let service_id = service_id.to_string();
+    let context = transition_context(state, now_unix());
+    let observation = transition::ServiceRoleDocumentObservation {
+        document: state
+            .controller_resolver
+            .resolve_document(&service_id)
+            .await
+            .map_err(|error| error.to_string()),
     };
-    if !credential_authority_allowed {
-        return Err(ApiError::forbidden(
-            "credential authority is not root or an approved platform authority for this service",
-        ));
-    }
-    if state.config.host_bindings.enabled {
-        if !active_service_host_binding_exists(&snapshot, service_id, &claims.issuer_host, now) {
-            return Err(ApiError::conflict(
-                "SERVICE_HOST_BINDING_REQUIRED",
-                "issuer Host has no active Service HostBinding for this service and HostKeyBinding hash",
-            ));
-        }
-        let current = current_host_anchor(&snapshot, &claims.issuer_host.host_id)
-            .map_err(ApiError::internal)?
-            .ok_or_else(|| {
-                ApiError::conflict(
-                    "HOST_IDENTITY_REQUIRED",
-                    "credential issuer_host has no HostIdentityAnchor",
-                )
-            })?;
-        let host_status = currentness_status(&current, now).map_err(ApiError::internal)?;
-        if host_status.status != HostIdentityStatusKind::Active
-            || host_status.host_key_binding_hash != claims.issuer_host.host_key_binding_hash
-        {
-            return Err(ApiError::conflict(
-                "HOST_IDENTITY_NOT_CURRENT",
-                "credential issuer_host Host keys are not current",
-            ));
-        }
-    }
-
-    // The live did:web document must publish this method with controller == service_id and in
-    // the relationship required by the role. On any resolution/validation failure no binding is
-    // stored.
-    let document = state
-        .controller_resolver
-        .resolve_document(service_id)
-        .await
-        .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
-    chain_owner_sdk::did_web::validate_service_role_document(
-        &document,
-        service_id,
-        &claims.verification_method,
-        role,
-    )
-    .map_err(|error| ApiError::unprocessable("INVALID_SERVICE_BINDING", error.to_string()))?;
-
-    let binding = ServiceRoleBinding {
-        verification_method: claims.verification_method.clone(),
-        role,
-        scope: claims.scope.clone(),
-        state: ServiceRoleBindingState::Active,
-        authority: claims.authority.clone(),
-        epoch: claims.epoch,
-        valid_from: claims.valid_from,
-        valid_until: claims.valid_until,
+    let command = transition::RegisterServiceRoleBindingCommand {
+        actor: transition_actor(actor),
+        service_id: service_id.clone(),
+        credential,
     };
-    let binding_id = claims.binding_id.clone();
-    let event_service_id = service_id.to_string();
-    let event_verification_method = binding.verification_method.clone();
-    let event_role = binding.role;
-    let binding_for_commit = binding.clone();
     let committed = commit_with_binding_id(
         state,
         actor,
         "register_service_role_binding",
         json!({
             "service_id": service_id,
-            "verification_method": binding.verification_method,
-            "role": binding.role,
-            "scope": binding.scope,
+            "verification_method": verification_method,
+            "role": role,
+            "scope": scope,
             "binding_id": binding_id,
         }),
         &binding_id,
         move |state| {
-            let identity = state
-                .service_identities
-                .get_mut(service_id)
-                .ok_or_else(|| ApiError::not_found("SERVICE_NOT_FOUND", "service missing"))?;
-            if identity.state != ServiceIdentityState::Active {
-                return Err(ApiError::conflict(
-                    "SERVICE_NOT_ACTIVE",
-                    "service is not active",
-                ));
-            }
-            if identity.role_bindings.iter().any(|existing| {
-                existing.verification_method == binding_for_commit.verification_method
-                    && existing.state == ServiceRoleBindingState::Active
-            }) {
-                return Err(ApiError::conflict(
-                    "ROLE_BINDING_ALREADY_ACTIVE",
-                    "verification_method is already an active service role binding",
-                ));
-            }
-            identity.role_bindings.push(binding_for_commit.clone());
-            state
-                .service_binding_history
-                .entry(service_id.to_string())
-                .or_default()
-                .push(binding_for_commit.clone());
-            Ok(binding_for_commit)
+            let outcome = transition::apply_register_service_role_binding(
+                state,
+                &context,
+                command,
+                &observation,
+            )
+            .map_err(ApiError::from)?;
+            Ok(outcome.value)
         },
     )
     .await?;
@@ -4248,9 +3052,9 @@ async fn register_service_role_binding_with_actor(
         None,
         Some(actor.id()),
         json!({
-            "service_id": event_service_id,
-            "verification_method": event_verification_method,
-            "role": event_role,
+            "service_id": service_id,
+            "verification_method": committed.verification_method,
+            "role": committed.role,
         }),
     ));
     Ok(committed)
@@ -4340,24 +3144,12 @@ async fn revoke_service_role_binding(
         &body,
     )
     .await?;
-    let snapshot = state.snapshot().await;
-    let identity = snapshot
-        .service_identities
-        .get(&service_id)
-        .cloned()
-        .ok_or_else(|| {
-            ApiError::not_found(
-                "SERVICE_NOT_FOUND",
-                format!("service {service_id} not found"),
-            )
-        })?;
-    if !is_root_actor(&state, &actor)
-        && !platform_authority_allowed(&snapshot, &actor, identity.service_kind, &service_id)
-    {
-        return Err(ApiError::forbidden(
-            "caller is not root or an approved platform authority for this service",
-        ));
-    }
+    let command = transition::RevokeServiceRoleBindingCommand {
+        actor: transition_actor(&actor),
+        service_id: service_id.clone(),
+        verification_method: verification_method.clone(),
+    };
+    let context = transition_context(&state, now_unix());
     let event_service_id = service_id.clone();
     let event_verification_method = verification_method.clone();
     commit(
@@ -4366,26 +3158,8 @@ async fn revoke_service_role_binding(
         "revoke_service_role_binding",
         json!({"service_id": event_service_id, "verification_method": event_verification_method}),
         move |state| {
-            let identity = state
-                .service_identities
-                .get_mut(&service_id)
-                .ok_or_else(|| ApiError::not_found("SERVICE_NOT_FOUND", "service missing"))?;
-            let Some(binding) = identity.role_bindings.iter_mut().find(|binding| {
-                binding.verification_method == verification_method
-                    && binding.state == ServiceRoleBindingState::Active
-            }) else {
-                return Err(ApiError::not_found(
-                    "SERVICE_ROLE_BINDING_NOT_FOUND",
-                    "active service role binding not found",
-                ));
-            };
-            binding.state = ServiceRoleBindingState::Revoked;
-            let revoked = binding.clone();
-            state
-                .service_binding_history
-                .entry(service_id.clone())
-                .or_default()
-                .push(revoked);
+            transition::apply_revoke_service_role_binding(state, &context, command)
+                .map_err(ApiError::from)?;
             Ok(())
         },
     )
@@ -4416,32 +3190,18 @@ async fn revoke_service(
     )
     .await?;
     ensure_root(&state, &actor)?;
-    let path_service_id = service_id.clone();
+    let command = transition::RevokeServiceCommand {
+        actor: transition_actor(&actor),
+        service_id: service_id.clone(),
+    };
+    let context = transition_context(&state, now_unix());
     commit(
         &state,
         &actor,
         "revoke_service",
         json!({"service_id": service_id}),
         move |state| {
-            let identity = state
-                .service_identities
-                .get_mut(&path_service_id)
-                .ok_or_else(|| ApiError::not_found("SERVICE_NOT_FOUND", "service missing"))?;
-            identity.state = ServiceIdentityState::Revoked;
-            for binding in &mut identity.role_bindings {
-                binding.state = ServiceRoleBindingState::Revoked;
-            }
-            let now = now_unix();
-            for binding in state.host_bindings.values_mut() {
-                if binding.subject_kind == "service"
-                    && binding.subject_id == path_service_id
-                    && binding.state != "revoked"
-                {
-                    binding.state = "revoked".into();
-                    binding.revoked_at = Some(now);
-                    binding.updated_at = now;
-                }
-            }
+            transition::apply_revoke_service(state, &context, command).map_err(ApiError::from)?;
             Ok(())
         },
     )

@@ -25,6 +25,8 @@ mod host_authority;
 mod host_identity;
 #[allow(dead_code)]
 mod state;
+#[allow(dead_code)]
+mod transition;
 
 use std::sync::Arc;
 
