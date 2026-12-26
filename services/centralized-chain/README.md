@@ -15,3 +15,20 @@ curl http://127.0.0.1:8080/health
 
 配置中的 `[service].listen` 控制监听地址。
 接口契约：[`docs/CentralizedChain-Service-Contract.md`](../../docs/CentralizedChain-Service-Contract.md)。
+
+## P0 读路径基线（可重复）
+
+`tests/read_path_baseline.rs` 是本地基准/压测入口：把合成 anchor 直接放入状态，通过
+`tower::ServiceExt::oneshot` 在进程内调用 hot read 路由（不含网络/HTTP 客户端开销），
+输出 state JSON 大小、未缓存 state hash/clone 耗时、各 endpoint 的 p50/p95/p99，以及
+并发 1/16/64 的吞吐。它只读状态，不影响生产路由或语义。
+
+```bash
+CHAIN_OWNER_CHAIN_SDK_DIR=/private/tmp/chain-sdk-main \
+  cargo test -p centralized-chain-service --test read_path_baseline -- --ignored --nocapture
+```
+
+默认 anchor 数为 `1000,10000,100000`；可用 `CHAIN_OWNER_BASELINE_COUNTS`、
+`CHAIN_OWNER_BASELINE_ITERATIONS`、`CHAIN_OWNER_BASELINE_CONCURRENCY` 覆盖。默认不跑 1M
+（100k 的 state JSON 已约 53 MB），需要大内存机器时显式设置。普通 `cargo test` 只跑
+非 ignored 的 smoke test；基准数字请连同输出的 build profile 与 anchor count 一起做同机对比。
