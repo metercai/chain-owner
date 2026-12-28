@@ -11,7 +11,8 @@ use chain_sdk::{
 
 use crate::error::ChainOwnerError;
 use crate::types::{
-    HostBindingStatus, RegistrationChallenge, ServiceAuthorityRecord, ServiceRegistryRecord,
+    HostBindingStatus, PersonProviderInput, PersonProviderRecord, RegistrationChallenge,
+    ServiceAuthorityRecord, ServiceRegistryRecord,
 };
 
 /// Service registry governance interface (D7).
@@ -156,12 +157,84 @@ pub trait ServiceRegistryAdmin: Send + Sync {
     }
 }
 
+/// Person Provider Registry governance and read interface (v0.9).
+///
+/// The registry lists available/default identity providers and their signing and
+/// authentication metadata. It does not store PersonID, addresses, credentials
+/// or person profile data. Provider trust remains a Service policy decision.
+#[async_trait]
+pub trait PersonProviderRegistryAdmin: Send + Sync {
+    /// Register a new active provider (root/ChainOwner governance only).
+    ///
+    /// A duplicate `provider_id` is rejected; the initial revision is `1`.
+    async fn register_person_provider(
+        &self,
+        provider_id: &str,
+        provider: &PersonProviderInput,
+    ) -> Result<PersonProviderRecord, ChainOwnerError>;
+
+    /// Replace a provider's governance metadata.
+    ///
+    /// Only root/ChainOwner may update. An identical update is an unchanged
+    /// no-op. Otherwise `expected_revision` must match the current revision.
+    async fn update_person_provider(
+        &self,
+        provider_id: &str,
+        provider: &PersonProviderInput,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError>;
+
+    /// Suspend an active provider and clear its default flag.
+    async fn suspend_person_provider(
+        &self,
+        provider_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError>;
+
+    /// Activate a suspended provider again.
+    async fn activate_person_provider(
+        &self,
+        provider_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError>;
+
+    /// Permanently revoke a provider and clear its default flag.
+    async fn revoke_person_provider(
+        &self,
+        provider_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError>;
+
+    /// Set the unique default provider; the previous default is cleared.
+    ///
+    /// Only a provider that is active at the current time can become default.
+    async fn set_default_person_provider(
+        &self,
+        provider_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError>;
+
+    /// List providers that are active and currently within their validity window.
+    async fn person_providers(&self) -> Result<Vec<PersonProviderRecord>, ChainOwnerError>;
+
+    /// Read one provider record by id, including inactive/revoked records.
+    async fn person_provider(
+        &self,
+        provider_id: &str,
+    ) -> Result<PersonProviderRecord, ChainOwnerError>;
+
+    /// Read the currently available default provider, if one is set.
+    async fn default_person_provider(
+        &self,
+    ) -> Result<Option<PersonProviderRecord>, ChainOwnerError>;
+}
+
 /// Chain-owner governance SDK.
 ///
 /// The inner [`ChainSdk`] is fixed to `Issuer`; governance methods are **not**
 /// part of `chain-sdk`.
 #[async_trait]
-pub trait ChainOwnerSdk: ServiceRegistryAdmin + Send + Sync {
+pub trait ChainOwnerSdk: ServiceRegistryAdmin + PersonProviderRegistryAdmin + Send + Sync {
     /// The wrapped `chain-sdk` instance (reads and self anchor writes).
     fn chain_sdk(&self) -> &Arc<dyn ChainSdk>;
 

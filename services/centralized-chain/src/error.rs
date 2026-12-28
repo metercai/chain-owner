@@ -151,6 +151,15 @@ impl From<chain_owner_sdk::ChainOwnerError> for ApiError {
             E::InvalidServiceRoleBinding(message) => {
                 Self::unprocessable("INVALID_SERVICE_ROLE_BINDING", message)
             }
+            E::PersonProvider {
+                status,
+                code,
+                message,
+            } => Self::new(
+                StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                code,
+                message,
+            ),
             E::InvalidProof(message) => Self::unprocessable("INVALID_PROOF", message),
             E::ParticipantIdMismatch { expected, actual } => Self::conflict(
                 "PARTICIPANT_ID_MISMATCH",

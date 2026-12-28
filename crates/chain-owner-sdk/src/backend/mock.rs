@@ -23,14 +23,16 @@ use crate::governance::{
     prepare_registration as build_challenge, validate_delegated_anchor, validate_owner_identity,
 };
 use crate::keys::OwnerKeys;
+use crate::person_provider;
 use crate::proof::{
     DEFAULT_MAX_CLOCK_SKEW_SECS, proof_fingerprint, verify_controller_did_proof,
     verify_delegation_authorization, verify_operator_rotation_proof, verify_registration_proof,
 };
-use crate::sdk::{ChainOwnerSdk, ServiceRegistryAdmin};
+use crate::sdk::{ChainOwnerSdk, PersonProviderRegistryAdmin, ServiceRegistryAdmin};
 use crate::types::{
-    ForceUpdateControllerDidRequest, OwnerIdentity, RegistrationChallenge, RegistrationFields,
-    ServiceAuthorityRecord, ServiceRegistryRecord, UpdateOperatorRequest,
+    ForceUpdateControllerDidRequest, OwnerIdentity, PersonProviderInput, PersonProviderRecord,
+    RegistrationChallenge, RegistrationFields, ServiceAuthorityRecord, ServiceRegistryRecord,
+    UpdateOperatorRequest,
 };
 
 /// Mock chain-owner SDK for tests and local development.
@@ -55,6 +57,7 @@ struct MockServiceRegistry {
     authorities: BTreeMap<String, ServiceAuthorityRecord>,
     identities: BTreeMap<String, ServiceIdentity>,
     used_binding_ids: BTreeSet<String>,
+    person_providers: BTreeMap<String, PersonProviderRecord>,
 }
 
 pub(crate) fn build_with_vault(
@@ -791,5 +794,155 @@ impl ServiceRegistryAdmin for MockChainOwnerSdk {
             .ok_or_else(|| {
                 ChainOwnerError::InvalidArgument(format!("service {service_id} not found"))
             })
+    }
+}
+
+#[async_trait]
+impl PersonProviderRegistryAdmin for MockChainOwnerSdk {
+    async fn register_person_provider(
+        &self,
+        provider_id: &str,
+        provider: &PersonProviderInput,
+    ) -> Result<PersonProviderRecord, ChainOwnerError> {
+        let mut registry = self
+            .service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(person_provider::register(
+            &mut registry.person_providers,
+            provider_id,
+            provider,
+            now_unix(),
+        )?)
+    }
+
+    async fn update_person_provider(
+        &self,
+        provider_id: &str,
+        provider: &PersonProviderInput,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError> {
+        let mut registry = self
+            .service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (record, _) = person_provider::update(
+            &mut registry.person_providers,
+            provider_id,
+            provider,
+            expected_revision,
+            now_unix(),
+        )?;
+        Ok(record)
+    }
+
+    async fn suspend_person_provider(
+        &self,
+        provider_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError> {
+        let mut registry = self
+            .service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (record, _) = person_provider::suspend(
+            &mut registry.person_providers,
+            provider_id,
+            expected_revision,
+            now_unix(),
+        )?;
+        Ok(record)
+    }
+
+    async fn activate_person_provider(
+        &self,
+        provider_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError> {
+        let mut registry = self
+            .service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (record, _) = person_provider::activate(
+            &mut registry.person_providers,
+            provider_id,
+            expected_revision,
+            now_unix(),
+        )?;
+        Ok(record)
+    }
+
+    async fn revoke_person_provider(
+        &self,
+        provider_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError> {
+        let mut registry = self
+            .service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (record, _) = person_provider::revoke(
+            &mut registry.person_providers,
+            provider_id,
+            expected_revision,
+            now_unix(),
+        )?;
+        Ok(record)
+    }
+
+    async fn set_default_person_provider(
+        &self,
+        provider_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError> {
+        let mut registry = self
+            .service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (record, _) = person_provider::set_default(
+            &mut registry.person_providers,
+            provider_id,
+            expected_revision,
+            now_unix(),
+        )?;
+        Ok(record)
+    }
+
+    async fn person_providers(&self) -> Result<Vec<PersonProviderRecord>, ChainOwnerError> {
+        let registry = self
+            .service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(person_provider::active_at(
+            &registry.person_providers,
+            now_unix(),
+        ))
+    }
+
+    async fn person_provider(
+        &self,
+        provider_id: &str,
+    ) -> Result<PersonProviderRecord, ChainOwnerError> {
+        let registry = self
+            .service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(person_provider::get(
+            &registry.person_providers,
+            provider_id,
+        )?)
+    }
+
+    async fn default_person_provider(
+        &self,
+    ) -> Result<Option<PersonProviderRecord>, ChainOwnerError> {
+        let registry = self
+            .service_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(person_provider::default_at(
+            &registry.person_providers,
+            now_unix(),
+        ))
     }
 }

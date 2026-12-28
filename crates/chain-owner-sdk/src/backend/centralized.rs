@@ -22,18 +22,18 @@ use crate::error::ChainOwnerError;
 use crate::governance::{prepare_registration as build_challenge, validate_owner_identity};
 use crate::keys::OwnerKeys;
 use crate::proof::{DEFAULT_MAX_CLOCK_SKEW_SECS, encode_signature_hex};
-use crate::sdk::{ChainOwnerSdk, ServiceRegistryAdmin};
+use crate::sdk::{ChainOwnerSdk, PersonProviderRegistryAdmin, ServiceRegistryAdmin};
 use crate::types::{
-    HostBindingStatus, OwnerIdentity, RegistrationChallenge, RegistrationFields,
-    ServiceAuthorityRecord, ServiceRegistryRecord,
+    HostBindingStatus, OwnerIdentity, PersonProviderInput, PersonProviderRecord,
+    RegistrationChallenge, RegistrationFields, ServiceAuthorityRecord, ServiceRegistryRecord,
 };
 use crate::wire::{
     AnchorIdResponse, DeactivateParticipantBody, DelegatedAnchorBody, ForceUpdateControllerDidBody,
     HostBindingIssueBody, HostBindingOfferResponse, NextParticipantIdResponse,
-    ParticipantHostBindingOfferBody, ParticipantIdResponse, RegisterAnchorTypeBody,
-    RegisterParticipantBody, RegisterServiceAuthorityBody, RegisterServiceBody,
-    RegisterServiceRoleBindingBody, ServiceErrorBody, ServiceHostBindingOfferBody,
-    UpdateOperatorBody,
+    ParticipantHostBindingOfferBody, ParticipantIdResponse, PersonProviderRevisionBody,
+    RegisterAnchorTypeBody, RegisterParticipantBody, RegisterPersonProviderBody,
+    RegisterServiceAuthorityBody, RegisterServiceBody, RegisterServiceRoleBindingBody,
+    ServiceErrorBody, ServiceHostBindingOfferBody, UpdateOperatorBody, UpdatePersonProviderBody,
 };
 
 /// Centralized HTTP chain-owner SDK.
@@ -415,6 +415,137 @@ impl ChainOwnerSdk for CentralizedChainOwnerSdk {
         purpose: AssertionPurpose,
     ) -> Result<Ed25519Signature, ChainOwnerError> {
         self.keys.sign_owner_assertion(payload, purpose).await
+    }
+}
+
+impl CentralizedChainOwnerSdk {
+    async fn get_person_provider_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<T, ChainOwnerError> {
+        let url = self.url(path)?;
+        let response = self.http.get(url).send().await.map_err(|error| {
+            ChainOwnerError::ChainSdk(ChainSdkError::NetworkError(error.to_string()))
+        })?;
+        if !response.status().is_success() {
+            return Err(map_error(response, None).await);
+        }
+        parse_json(response).await
+    }
+}
+
+#[async_trait]
+impl PersonProviderRegistryAdmin for CentralizedChainOwnerSdk {
+    async fn register_person_provider(
+        &self,
+        provider_id: &str,
+        provider: &PersonProviderInput,
+    ) -> Result<PersonProviderRecord, ChainOwnerError> {
+        let body = RegisterPersonProviderBody {
+            provider_id: provider_id.to_string(),
+            provider: provider.clone(),
+        };
+        let response = self
+            .signed_post("register_person_provider", "/person-providers", &body)
+            .await?;
+        parse_json(response).await
+    }
+
+    async fn update_person_provider(
+        &self,
+        provider_id: &str,
+        provider: &PersonProviderInput,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError> {
+        let body = UpdatePersonProviderBody {
+            provider: provider.clone(),
+            expected_revision,
+        };
+        let path = self.path(&["person-providers", provider_id, "update"])?;
+        let response = self
+            .signed_post("update_person_provider", &path, &body)
+            .await?;
+        parse_json(response).await
+    }
+
+    async fn suspend_person_provider(
+        &self,
+        provider_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError> {
+        let path = self.path(&["person-providers", provider_id, "suspend"])?;
+        let body = PersonProviderRevisionBody { expected_revision };
+        let response = self
+            .signed_post("suspend_person_provider", &path, &body)
+            .await?;
+        parse_json(response).await
+    }
+
+    async fn activate_person_provider(
+        &self,
+        provider_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError> {
+        let path = self.path(&["person-providers", provider_id, "activate"])?;
+        let body = PersonProviderRevisionBody { expected_revision };
+        let response = self
+            .signed_post("activate_person_provider", &path, &body)
+            .await?;
+        parse_json(response).await
+    }
+
+    async fn revoke_person_provider(
+        &self,
+        provider_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError> {
+        let path = self.path(&["person-providers", provider_id, "revoke"])?;
+        let body = PersonProviderRevisionBody { expected_revision };
+        let response = self
+            .signed_post("revoke_person_provider", &path, &body)
+            .await?;
+        parse_json(response).await
+    }
+
+    async fn set_default_person_provider(
+        &self,
+        provider_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<PersonProviderRecord, ChainOwnerError> {
+        let path = self.path(&["person-providers", provider_id, "default"])?;
+        let body = PersonProviderRevisionBody { expected_revision };
+        let response = self
+            .signed_post("set_default_person_provider", &path, &body)
+            .await?;
+        parse_json(response).await
+    }
+
+    async fn person_providers(&self) -> Result<Vec<PersonProviderRecord>, ChainOwnerError> {
+        self.get_person_provider_json("/person-providers").await
+    }
+
+    async fn person_provider(
+        &self,
+        provider_id: &str,
+    ) -> Result<PersonProviderRecord, ChainOwnerError> {
+        let path = self.path(&["person-providers", provider_id])?;
+        self.get_person_provider_json(&path).await
+    }
+
+    async fn default_person_provider(
+        &self,
+    ) -> Result<Option<PersonProviderRecord>, ChainOwnerError> {
+        let url = self.url("/person-providers/default")?;
+        let response = self.http.get(url).send().await.map_err(|error| {
+            ChainOwnerError::ChainSdk(ChainSdkError::NetworkError(error.to_string()))
+        })?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(map_error(response, None).await);
+        }
+        parse_json(response).await.map(Some)
     }
 }
 

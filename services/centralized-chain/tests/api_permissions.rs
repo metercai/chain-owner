@@ -4652,3 +4652,676 @@ async fn retired_anchor_types_reject_new_issuance() {
         assert!(create.status().is_client_error());
     }
 }
+
+// ===== v0.9 Person Provider Registry =====
+
+fn person_provider_payload(display_name: &str) -> Value {
+    json!({
+        "display_name": display_name,
+        "service_id": "did:web:provider.example.com",
+        "verification_method": "did:web:provider.example.com#person-issuer",
+        "assurance": ["phase1-simple"],
+        "auth_endpoint": "https://provider.example.com/person/enroll",
+        "auth_metadata": {"protocol": "simple-enrollment-v1"},
+        "valid_from": 1,
+        "valid_until": null
+    })
+}
+
+async fn register_person_provider(
+    fixture: &Fixture,
+    provider_id: &str,
+    display_name: &str,
+) -> Value {
+    let mut body = person_provider_payload(display_name);
+    body["provider_id"] = json!(provider_id);
+    let response = post(
+        fixture,
+        &fixture.owner,
+        "register_person_provider",
+        "/person-providers",
+        body,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    response.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn person_provider_registry_governance_flow() {
+    let fixture = fixture().await;
+    let provider_a = "did:web:provider-a.example.com";
+    let provider_b = "did:web:provider-b.example.com";
+
+    let empty: Vec<Value> = reqwest::get(format!("{}/person-providers", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    let response = reqwest::get(format!("{}/person-providers/default", fixture.base))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "PERSON_PROVIDER_DEFAULT_NOT_FOUND");
+
+    let mut body = person_provider_payload("Provider A");
+    body["provider_id"] = json!(provider_a);
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "register_person_provider",
+        "/person-providers",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_person_provider",
+        "/person-providers",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let record: Value = response.json().await.unwrap();
+    assert_eq!(record["provider_id"], provider_a);
+    assert_eq!(record["state"], "active");
+    assert_eq!(record["default"], false);
+    assert_eq!(record["revision"], 1);
+    assert_eq!(record["created_at"], record["updated_at"]);
+    let mut keys: Vec<&str> = record
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "assurance",
+            "auth_endpoint",
+            "auth_metadata",
+            "created_at",
+            "default",
+            "display_name",
+            "provider_id",
+            "revision",
+            "service_id",
+            "state",
+            "updated_at",
+            "valid_from",
+            "valid_until",
+            "verification_method",
+        ],
+        "a provider record must not contain PersonID, address or person profile fields"
+    );
+
+    // Duplicate registration is a conflict; malformed metadata is unprocessable.
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_person_provider",
+        "/person-providers",
+        body,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "PERSON_PROVIDER_ALREADY_EXISTS");
+    let mut invalid = person_provider_payload("Invalid Provider");
+    invalid["provider_id"] = json!("did:web:bad-provider.example.com");
+    invalid["service_id"] = json!("not-a-service-id");
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_person_provider",
+        "/person-providers",
+        invalid,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "INVALID_PERSON_PROVIDER");
+
+    let record_b = register_person_provider(&fixture, provider_b, "Provider B").await;
+    assert_eq!(record_b["revision"], 1);
+
+    let listed: Vec<Value> = reqwest::get(format!("{}/person-providers", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0]["provider_id"], provider_a);
+    assert_eq!(listed[1]["provider_id"], provider_b);
+    assert!(listed.iter().all(|record| record["default"] == false));
+
+    let response = reqwest::get(format!(
+        "{}/person-providers/{provider_a}/attested?nonce=provider-nonce",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let attested: Value = response.json().await.unwrap();
+    let provider_json = attested["provider_json"].as_str().unwrap();
+    verify_attestation(
+        "PersonProviderAttestation-v1",
+        provider_json,
+        &attested["proof"],
+        &signer_did(0x11),
+        "provider-nonce",
+    );
+    let signed_provider: Value = serde_json::from_str(provider_json).unwrap();
+    assert_eq!(signed_provider["provider_id"], provider_a);
+
+    // Only root can select the default.
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "set_default_person_provider",
+        &format!("/person-providers/{provider_a}/default"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "set_default_person_provider",
+        &format!("/person-providers/{provider_a}/default"),
+        json!({"expected_revision": 1}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let default_a: Value = response.json().await.unwrap();
+    assert_eq!(default_a["default"], true);
+    assert_eq!(default_a["revision"], 2);
+
+    let default: Value = reqwest::get(format!("{}/person-providers/default", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(default["provider_id"], provider_a);
+    let response = reqwest::get(format!(
+        "{}/person-providers/default/attested?nonce=default-nonce",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    let default_attested: Value = response.json().await.unwrap();
+    verify_attestation(
+        "PersonProviderAttestation-v1",
+        default_attested["provider_json"].as_str().unwrap(),
+        &default_attested["proof"],
+        &signer_did(0x11),
+        "default-nonce",
+    );
+
+    // Switching the default clears the previous flag and bumps both revisions atomically.
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "set_default_person_provider",
+        &format!("/person-providers/{provider_b}/default"),
+        json!({"expected_revision": 1}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let default_b: Value = response.json().await.unwrap();
+    assert_eq!(default_b["default"], true);
+    assert_eq!(default_b["revision"], 2);
+    let record_a: Value = reqwest::get(format!("{}/person-providers/{provider_a}", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(record_a["default"], false);
+    assert_eq!(record_a["revision"], 3);
+    let listed: Vec<Value> = reqwest::get(format!("{}/person-providers", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|record| record["default"] == true)
+            .count(),
+        1
+    );
+
+    // Stale expected_revision is a conflict; an identical update is an unchanged no-op.
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "set_default_person_provider",
+        &format!("/person-providers/{provider_a}/default"),
+        json!({"expected_revision": 1}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "PERSON_PROVIDER_REVISION_CONFLICT");
+
+    let mut renamed = person_provider_payload("Provider A renamed");
+    renamed["expected_revision"] = json!(3);
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "update_person_provider",
+        &format!("/person-providers/{provider_a}/update"),
+        renamed.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "update_person_provider",
+        &format!("/person-providers/{provider_a}/update"),
+        renamed.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let updated: Value = response.json().await.unwrap();
+    assert_eq!(updated["display_name"], "Provider A renamed");
+    assert_eq!(updated["revision"], 4);
+    renamed["expected_revision"] = json!(999);
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "update_person_provider",
+        &format!("/person-providers/{provider_a}/update"),
+        renamed,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let unchanged: Value = response.json().await.unwrap();
+    assert_eq!(unchanged["revision"], 4);
+
+    // Suspending the default clears it; suspended providers stay readable but not listed.
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "suspend_person_provider",
+        &format!("/person-providers/{provider_b}/suspend"),
+        json!({"expected_revision": 2}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let suspended: Value = response.json().await.unwrap();
+    assert_eq!(suspended["state"], "suspended");
+    assert_eq!(suspended["default"], false);
+    assert_eq!(suspended["revision"], 3);
+    let listed: Vec<Value> = reqwest::get(format!("{}/person-providers", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["provider_id"], provider_a);
+    let response = reqwest::get(format!("{}/person-providers/default", fixture.base))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "set_default_person_provider",
+        &format!("/person-providers/{provider_b}/default"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "PERSON_PROVIDER_NOT_ACTIVE");
+    let suspended_record: Value =
+        reqwest::get(format!("{}/person-providers/{provider_b}", fixture.base))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(suspended_record["state"], "suspended");
+
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "activate_person_provider",
+        &format!("/person-providers/{provider_b}/activate"),
+        json!({"expected_revision": 3}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let activated: Value = response.json().await.unwrap();
+    assert_eq!(activated["state"], "active");
+    assert_eq!(activated["revision"], 4);
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "set_default_person_provider",
+        &format!("/person-providers/{provider_b}/default"),
+        json!({"expected_revision": 4}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    // Revocation is terminal, idempotent and clears default/listing availability.
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "revoke_person_provider",
+        &format!("/person-providers/{provider_a}/revoke"),
+        json!({"expected_revision": 4}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let revoked: Value = response.json().await.unwrap();
+    assert_eq!(revoked["state"], "revoked");
+    assert_eq!(revoked["revision"], 5);
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "revoke_person_provider",
+        &format!("/person-providers/{provider_a}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let revoked_again: Value = response.json().await.unwrap();
+    assert_eq!(revoked_again["revision"], 5);
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "activate_person_provider",
+        &format!("/person-providers/{provider_a}/activate"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "PERSON_PROVIDER_REVOKED");
+    let mut revoked_update = person_provider_payload("Provider A forever");
+    revoked_update["expected_revision"] = json!(5);
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "update_person_provider",
+        &format!("/person-providers/{provider_a}/update"),
+        revoked_update,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "PERSON_PROVIDER_REVOKED");
+
+    let listed: Vec<Value> = reqwest::get(format!("{}/person-providers", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["provider_id"], provider_b);
+
+    let response = reqwest::get(format!(
+        "{}/person-providers/attested?nonce=list-nonce",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let attested_list: Value = response.json().await.unwrap();
+    let providers_json = attested_list["providers_json"].as_str().unwrap();
+    verify_attestation(
+        "PersonProviderListAttestation-v1",
+        providers_json,
+        &attested_list["proof"],
+        &signer_did(0x11),
+        "list-nonce",
+    );
+    let signed_list: Vec<Value> = serde_json::from_str(providers_json).unwrap();
+    assert_eq!(signed_list.len(), 1);
+    assert_eq!(signed_list[0]["provider_id"], provider_b);
+    assert_eq!(signed_list[0]["default"], true);
+
+    let response = reqwest::get(format!(
+        "{}/person-providers/{provider_a}/attested?nonce=revoked-nonce",
+        fixture.base
+    ))
+    .await
+    .unwrap();
+    let revoked_attested: Value = response.json().await.unwrap();
+    verify_attestation(
+        "PersonProviderAttestation-v1",
+        revoked_attested["provider_json"].as_str().unwrap(),
+        &revoked_attested["proof"],
+        &signer_did(0x11),
+        "revoked-nonce",
+    );
+    let signed_revoked: Value =
+        serde_json::from_str(revoked_attested["provider_json"].as_str().unwrap()).unwrap();
+    assert_eq!(signed_revoked["state"], "revoked");
+
+    let audit: Value = reqwest::get(format!("{}/audit-log?limit=200", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let operations: Vec<&str> = audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["operation"].as_str())
+        .collect();
+    for operation in [
+        "register_person_provider",
+        "update_person_provider",
+        "suspend_person_provider",
+        "activate_person_provider",
+        "set_default_person_provider",
+        "revoke_person_provider",
+    ] {
+        assert!(
+            operations.contains(&operation),
+            "missing audit op {operation}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn person_provider_registry_survives_snapshot_restore_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage_url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("service.db").display()
+    );
+    let fixture = fixture_with_storage(Some("11".repeat(32)), &storage_url).await;
+    let provider = "did:web:snapshot-provider.example.com";
+    register_person_provider(&fixture, provider, "Snapshot Provider").await;
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "set_default_person_provider",
+        &format!("/person-providers/{provider}/default"),
+        json!({"expected_revision": 1}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let client = reqwest::Client::new();
+    let snapshot: Value = client
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot["state"]["person_providers"][provider]["default"],
+        true
+    );
+    assert_eq!(
+        snapshot["state"]["person_providers"][provider]["revision"],
+        2
+    );
+
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "suspend_person_provider",
+        &format!("/person-providers/{provider}/suspend"),
+        json!({"expected_revision": 2}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let listed: Vec<Value> = reqwest::get(format!("{}/person-providers", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(listed.is_empty());
+
+    let response = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&snapshot)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let restored: Value = reqwest::get(format!("{}/person-providers/default", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restored["provider_id"], provider);
+    assert_eq!(restored["default"], true);
+    assert_eq!(restored["revision"], 2);
+
+    let fixture = restart_fixture(fixture).await;
+    let listed: Vec<Value> = reqwest::get(format!("{}/person-providers", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["provider_id"], provider);
+    assert_eq!(listed[0]["default"], true);
+    let default: Value = reqwest::get(format!("{}/person-providers/default", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(default["provider_id"], provider);
+}
+
+#[tokio::test]
+async fn person_provider_concurrent_default_and_revision_are_serialized() {
+    let fixture = fixture().await;
+    let provider_a = "did:web:concurrent-a.example.com";
+    let provider_b = "did:web:concurrent-b.example.com";
+    register_person_provider(&fixture, provider_a, "Concurrent A").await;
+    register_person_provider(&fixture, provider_b, "Concurrent B").await;
+
+    let path_a = format!("/person-providers/{provider_a}/default");
+    let path_b = format!("/person-providers/{provider_b}/default");
+    let (response_a, response_b) = tokio::join!(
+        post(
+            &fixture,
+            &fixture.owner,
+            "set_default_person_provider",
+            &path_a,
+            json!({}),
+        ),
+        post(
+            &fixture,
+            &fixture.owner,
+            "set_default_person_provider",
+            &path_b,
+            json!({}),
+        )
+    );
+    assert_eq!(response_a.status(), reqwest::StatusCode::OK);
+    assert_eq!(response_b.status(), reqwest::StatusCode::OK);
+    let listed: Vec<Value> = reqwest::get(format!("{}/person-providers", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .filter(|record| record["default"] == true)
+            .count(),
+        1
+    );
+
+    // Two updates based on the same revision: exactly one wins, the other conflicts.
+    let record_a: Value = reqwest::get(format!("{}/person-providers/{provider_a}", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let revision = record_a["revision"].as_u64().unwrap();
+    let mut first = person_provider_payload("Concurrent A first");
+    first["expected_revision"] = json!(revision);
+    let mut second = person_provider_payload("Concurrent A second");
+    second["expected_revision"] = json!(revision);
+    let path = format!("/person-providers/{provider_a}/update");
+    let (first_response, second_response) = tokio::join!(
+        post(
+            &fixture,
+            &fixture.owner,
+            "update_person_provider",
+            &path,
+            first
+        ),
+        post(
+            &fixture,
+            &fixture.owner,
+            "update_person_provider",
+            &path,
+            second
+        )
+    );
+    let statuses = [first_response.status(), second_response.status()];
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == reqwest::StatusCode::OK)
+            .count(),
+        1,
+        "{statuses:?}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| **status == reqwest::StatusCode::CONFLICT)
+            .count(),
+        1,
+        "{statuses:?}"
+    );
+}

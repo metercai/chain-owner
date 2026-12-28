@@ -1,18 +1,19 @@
-# 集中式链服务契约（Centralized Chain Service Contract，v0.8.0）
+# 集中式链服务契约（Centralized Chain Service Contract，v0.9.0）
 
 > 语言 / Language: 中文 | [English](CentralizedChain-Service-Contract.md)
 
 | 项 | 值 |
 |---|---|
-| 包 | `centralized-chain-service` v0.8.0；二进制 `centralized-state-service` |
+| 包 | `centralized-chain-service` v0.9.0；二进制 `centralized-state-service` |
 | 位置 | 单进程 HTTP/WS 链主服务；进程内应用 `chain-owner-sdk` 治理规则 |
-| 依赖 | `chain-sdk` v0.8.0、`chain-owner-sdk` v0.8.0、`did-sdk` v0.8.0（经 chain-sdk re-export） |
+| 依赖 | `chain-sdk` v0.8.0、`chain-owner-sdk` v0.9.0、`did-sdk` v0.8.0（经 chain-sdk re-export） |
 | 存储 | 单实例 SQLite（WAL），带进程内 state 镜像 |
 | 信任模型 | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) 是跨契约概念 lead；本契约对本服务接口有权威 |
-| 基线 | v0.8.0，2026-12-26 |
+| 基线 | v0.9.0，2026-12-28 |
 
 本服务是链主权威与记录证明来源。它拥有参与者、锚、服务身份、服务 role binding、Service HostBinding、类型、DID、审计与快照。它用自身 anchor proof
 签名者对 AnchorProof 和记录证明证据签名，并执行治理 Role。它不保存 VC 本体，也不持有任何服务方法或 Host 的私钥。
+它还拥有 v0.9 的 **Person Provider Registry**，登记可用/默认身份 Provider 及其签名、认证元数据。该 registry 不是 Person 账本：不保存 PersonID、地址、PersonIdentityCredential 或自然人 profile 属性。
 
 ## 1. 权威与信任边界
 
@@ -23,6 +24,7 @@
   participant `PrincipalHostBinding`；使用时要求该 binding 仍 active。`platform_record` 没有内嵌过期；记录有 active
   标志，但没有公开的 deactivate 路由。撤销或过期 participant HostBinding 会禁用该 authority 的平台操作。此 authority 只覆盖 service
   registry 操作，不覆盖 HostLicense。
+- **Person Provider Registry**（v0.9）是由 root/ChainOwner 治理的 Provider discovery state。记录包含 `provider_id`、`display_name`、`service_id`、`verification_method`、assurance 列表、认证入口/元数据、state、default 标志、revision 与有效期。它不保存 PersonID、地址、凭证或自然人 profile 数据。Registry 的可用/默认只是 App 的初始建议；Service 的信任策略（`accepted_provider_ids`、`minimum_assurance`）独立决定接受哪些凭证。
 - **participant** 是 root 注册的 chain role（`Verifier`、`Issuer`、`ChainOwner`）。
 - **anchor proof 签名者** 是服务 `[attestation]` 中的专用 Ed25519 key。它不是 participant，也不是 `OwnerKeys`
   key。`[host]` 的 Host main 有自己的 HostKey 并签 HostExecutionProof；这些角色与证明 domain 不同。当
@@ -96,7 +98,8 @@ Bearer <admin token>`（未配置 token 为 503，缺失/错误为 401）。
 HostBinding 为
 `offer_service_host_binding`、`issue_service_host_binding`、`revoke_service_host_binding`；Participant
 HostBinding 为
-`offer_participant_host_binding`、`issue_participant_host_binding`、`revoke_participant_host_binding`。
+`offer_participant_host_binding`、`issue_participant_host_binding`、`revoke_participant_host_binding`；Person Provider Registry 为
+`register_person_provider`、`update_person_provider`、`suspend_person_provider`、`activate_person_provider`、`revoke_person_provider`、`set_default_person_provider`。
 
 错误 body 是 `{code, message, details}`；`details` 为 null 或结构化对象，没有 `request_id`。授权失败使用顶层 `UNAUTHORIZED`
 并带 details。HTTP 状态处理：
@@ -106,9 +109,9 @@ HostBinding 为
 | 400 | 输入无效：`INVALID_ARGUMENT`、`INVALID_IDEMPOTENCY_KEY` |
 | 401 | 认证/version/timestamp/nonce 错误 |
 | 403 | 缺少 role/root 权限；`DOMAIN_NOT_AUTHORIZED` |
-| 404 | 资源或当前证据缺失：`ANCHOR_NOT_FOUND`、`PARTICIPANT_NOT_FOUND`、`DID_NOT_FOUND`、`SERVICE_NOT_FOUND`、`SERVICE_AUTHORITY_NOT_FOUND`、`SERVICE_BINDING_NOT_FOUND`、`SERVICE_ROLE_BINDING_NOT_FOUND`、`HOST_BINDING_NOT_FOUND`、`HOST_IDENTITY_NOT_FOUND`、`HOST_IDENTITY_REQUIRED`、`HOST_IDENTITY_NOT_CURRENT`、`SERVICE_HOST_BINDING_NOT_ACTIVE`、`PARTICIPANT_HOST_BINDING_NOT_FOUND` |
-| 409 | 状态冲突：例如 `ANCHOR_REVOKED`、`ANCHOR_PERMANENT`、`ANCHOR_TYPE_NOT_REGISTERED`、`ADDRESS_ISSUER_CONFLICT`、`DID_ALREADY_BOUND`、`DID_ALREADY_EXISTS`、`PARTICIPANT_ID_MISMATCH`、`PARTICIPANT_INACTIVE`、`REQUEST_REPLAY`、`SERVICE_ALREADY_EXISTS`、`SERVICE_NOT_ACTIVE`、`SNAPSHOT_HEAD_REGRESSION`、`BINDING_ID_REPLAY`、`ROLE_BINDING_ALREADY_ACTIVE`、`HOST_BINDING_REVOKED`、`HOST_BINDING_HASH_CONFLICT`、`HOST_IDENTITY_ALREADY_REGISTERED`、`HOST_IDENTITY_AUTHORITY_CHANGED`、`SERVICE_HOST_BINDING_REQUIRED`、`HOST_IDENTITY_REQUIRED`、`HOST_IDENTITY_NOT_CURRENT` |
-| 422 | proof/credential/profile 校验：例如 `INVALID_DID_SIGNATURE`、`INVALID_OPERATOR_SIGNATURE`、`INVALID_DELEGATION_SIGNATURE`、`INVALID_AUTHORITY_DELEGATION`、`INVALID_SNAPSHOT_SIGNATURE`、`PROOF_EXPIRED`、`PROOF_REPLAY`、`INVALID_PROOF`、`INVALID_SERVICE_BINDING`、`INVALID_SERVICE_ID`、`INVALID_SERVICE_NAME`、`INVALID_HOST_BINDING`、`INVALID_HOST_IDENTITY_ANCHOR`、`HOST_IDENTITY_KEY_NOT_ACTIVE`、`HOST_IDENTITY_AUTHORITY_NOT_ACTIVE`、`HOST_BINDING_OFFER_STALE`、`ANCHOR_TYPE_UNSUPPORTED` |
+| 404 | 资源或当前证据缺失：`ANCHOR_NOT_FOUND`、`PARTICIPANT_NOT_FOUND`、`DID_NOT_FOUND`、`SERVICE_NOT_FOUND`、`SERVICE_AUTHORITY_NOT_FOUND`、`SERVICE_BINDING_NOT_FOUND`、`SERVICE_ROLE_BINDING_NOT_FOUND`、`HOST_BINDING_NOT_FOUND`、`HOST_IDENTITY_NOT_FOUND`、`HOST_IDENTITY_REQUIRED`、`HOST_IDENTITY_NOT_CURRENT`、`SERVICE_HOST_BINDING_NOT_ACTIVE`、`PARTICIPANT_HOST_BINDING_NOT_FOUND`、`PERSON_PROVIDER_NOT_FOUND`、`PERSON_PROVIDER_DEFAULT_NOT_FOUND` |
+| 409 | 状态冲突：例如 `ANCHOR_REVOKED`、`ANCHOR_PERMANENT`、`ANCHOR_TYPE_NOT_REGISTERED`、`ADDRESS_ISSUER_CONFLICT`、`DID_ALREADY_BOUND`、`DID_ALREADY_EXISTS`、`PARTICIPANT_ID_MISMATCH`、`PARTICIPANT_INACTIVE`、`REQUEST_REPLAY`、`SERVICE_ALREADY_EXISTS`、`SERVICE_NOT_ACTIVE`、`SNAPSHOT_HEAD_REGRESSION`、`BINDING_ID_REPLAY`、`ROLE_BINDING_ALREADY_ACTIVE`、`HOST_BINDING_REVOKED`、`HOST_BINDING_HASH_CONFLICT`、`HOST_IDENTITY_ALREADY_REGISTERED`、`HOST_IDENTITY_AUTHORITY_CHANGED`、`SERVICE_HOST_BINDING_REQUIRED`、`HOST_IDENTITY_REQUIRED`、`HOST_IDENTITY_NOT_CURRENT`、`PERSON_PROVIDER_ALREADY_EXISTS`、`PERSON_PROVIDER_REVISION_CONFLICT`、`PERSON_PROVIDER_REVOKED`、`PERSON_PROVIDER_NOT_ACTIVE` |
+| 422 | proof/credential/profile 校验：例如 `INVALID_DID_SIGNATURE`、`INVALID_OPERATOR_SIGNATURE`、`INVALID_DELEGATION_SIGNATURE`、`INVALID_AUTHORITY_DELEGATION`、`INVALID_SNAPSHOT_SIGNATURE`、`PROOF_EXPIRED`、`PROOF_REPLAY`、`INVALID_PROOF`、`INVALID_SERVICE_BINDING`、`INVALID_SERVICE_ID`、`INVALID_SERVICE_NAME`、`INVALID_HOST_BINDING`、`INVALID_HOST_IDENTITY_ANCHOR`、`HOST_IDENTITY_KEY_NOT_ACTIVE`、`HOST_IDENTITY_AUTHORITY_NOT_ACTIVE`、`HOST_BINDING_OFFER_STALE`、`ANCHOR_TYPE_UNSUPPORTED`、`INVALID_PERSON_PROVIDER` |
 | 500 | `INTERNAL` 或 `CONFIG` |
 | 503 | `UNAVAILABLE`、`ATTESTATION_UNAVAILABLE`、`HOST_BINDING_AUTHORITY_DISABLED`、`HOST_AUTHORITY_UNAVAILABLE`、`DID_WEB_RESOLUTION_FAILED` |
 
@@ -226,7 +229,9 @@ HostBinding 为
   broadcast，无回放）是公开的。`/snapshot` 与 `/restore` 使用 admin token。
 - 记录证明端点：`GET /anchors/{anchor_id}/attested?nonce=`、participant attested 读取、`GET
   /services/{service_id}/attested?nonce=`，以及 `GET
-  /services/{service_id}/host-bindings/{host_id}/attested?nonce=`（见 §4.3）。
+  /services/{service_id}/host-bindings/{host_id}/attested?nonce=`（见 §4.3）、
+  `GET /person-providers/{provider_id}/attested?nonce=`、
+  `GET /person-providers/attested?nonce=` 与 `GET /person-providers/default/attested?nonce=`（见 §4.6）。
 - proof 对象是 `{version: 1, nonce, attested_at, signer, signature}`。signer 是 chain-owner AnchorProof
   签名者。各 domain 为：
 
@@ -235,6 +240,8 @@ AnchorProof-v1\n{nonce}\n{attested_at}\n{anchor_json}
 ParticipantAttestation-v1\n{nonce}\n{attested_at}\n{participant_json}
 ServiceAttestation-v1\n{nonce}\n{attested_at}\n{service_json}
 ServiceHostBindingAttestation-v1\n{nonce}\n{attested_at}\n{binding_json}
+PersonProviderAttestation-v1\n{nonce}\n{attested_at}\n{provider_json}
+PersonProviderListAttestation-v1\n{nonce}\n{attested_at}\n{providers_json}
 ```
 
 记录 JSON 从当前 state 序列化一次，并作为该精确字符串返回。proof 每次请求重新生成，并原样包含 inactive/revoked 记录。缺少签名者返回 503
@@ -242,14 +249,30 @@ ServiceHostBindingAttestation-v1\n{nonce}\n{attested_at}\n{binding_json}
 签名的 `host-trust-roots` 文档中的 AnchorProofRoots。服务没有 AnchorProof trust-root
 配置或轮换端点；`[host].trust_roots_file` 只 bootstrap chain-owner Host 自己的文档。
 
+### 4.6 Person Provider Registry（v0.9）
+
+`PersonProviderRecord` 正好是 `{provider_id, display_name, service_id, verification_method,
+assurance, auth_endpoint, auth_metadata?, state, default, revision, valid_from, valid_until,
+created_at, updated_at}`。`state` 为 `active`、`suspended` 或 `revoked`；`default` 是至多一个的默认标志；`revision` 从 1 开始，每次改变 state 的写入递增；`valid_until: null` 表示不过期。该 registry 是 Provider discovery 元数据，**不是** Person 账本：记录绝不包含 PersonID、地址、PersonIdentityCredential 或自然人 profile 属性。它也不定义 Service 信任：`accepted_provider_ids` 与 `minimum_assurance` 仍属 Service 策略，默认 Provider 只是 App 的初始建议。
+
+- `POST /person-providers`（operation `register_person_provider`）仅 root/ChainOwner，返回 201 与记录。body 为 `provider_id` 加上述元数据字段（不含 `state`、`default`、`revision` 与时间戳）。注册后为 active、非默认、revision 1，`created_at = updated_at = block_time`。`provider_id` 是稳定标识：推荐 canonical bare did:web ServiceID；其他 id 为 1..=128 个 ASCII 字母/数字，中间可有 `.`、`_` 或 `-`；静态路由段 `default` 与 `attested` 保留。`service_id` 是 canonical bare did:web ServiceID，`verification_method` 是该 `service_id` 下的完整 DID URL。`display_name` 为 1..=128 个去除首尾空白后的字符；`assurance` 为 1..=16 个不同值（各 1..=64 个字符、排序规范化）；`auth_endpoint` 是绝对 http(s) URL，最多 2048 字节；可选 `auth_metadata` 是 Provider 级 JSON object，最多 4096 序列化字节；`valid_from` 必填，`valid_until`（若提供）必须大于 `valid_from`。元数据非法为 422 `INVALID_PERSON_PROVIDER`；已存在的 `provider_id`（active、suspended 或 revoked）为 409 `PERSON_PROVIDER_ALREADY_EXISTS`，永不复用。
+- `POST /person-providers/{provider_id}/update`（operation `update_person_provider`，body：替换元数据加可选 `expected_revision`）仅 root，返回记录。它替换可变元数据，绝不改变 `provider_id` 或 `state`；revoked provider 为 409 `PERSON_PROVIDER_REVOKED`。与当前元数据完全相同的 update 是 200 no-op。否则若提供 `expected_revision`，必须等于当前 revision，否则 409 `PERSON_PROVIDER_REVISION_CONFLICT`。update 若使某个 default provider 在 `block_time` 不再 active（有效期窗口），会在同一原子写入中清除其 default 标志。
+- `POST /person-providers/{provider_id}/suspend|activate|revoke`（operation `suspend_person_provider`、`activate_person_provider`、`revoke_person_provider`；body：可选 `expected_revision`）仅 root。`suspend` 将 active→suspended、清除 default，已 suspended 时为 no-op；`activate` 将 suspended→active（active 为 no-op；revoked 为 409 `PERSON_PROVIDER_REVOKED`）；`revoke` 是终态、清除 default，已 revoked 时为 no-op。revoked provider 不能被 update、suspend 或 activate。
+- `POST /person-providers/{provider_id}/default`（operation `set_default_person_provider`；body：可选 `expected_revision`）仅 root。只有 `block_time` 时 active（state 为 active 且有效期窗口包含 block time）的记录可以成为 default；否则 409 `PERSON_PROVIDER_NOT_ACTIVE`。设置 default 会在同一原子写入中清除之前 default 并同时递增两条记录的 revision；对已经是 default 的 provider 再次设置是 no-op。
+- 所有 no-op 请求返回 200 与该未变记录，不递增 `revision`/`updated_at`，不持久化 state、不写 audit、不发 event。所有改变 state 的写入在唯一 state 写锁下执行，并原子地消费 request nonce、持久化 state 与 audit、发出 best-effort event（`PersonProviderRegistered|Updated|Suspended|Activated|Revoked|DefaultSet`）。`expected_revision` 是 compare-and-set：基于同一 revision 的并发 update 只有一个成功，另一个 409 `PERSON_PROVIDER_REVISION_CONFLICT`；不提供时写入仍被锁串行化，revision 显示提交顺序。
+- 公开读取：`GET /person-providers` 返回当前时间有效窗口内的 active 记录，按 `provider_id` 稳定顺序；`GET /person-providers/{provider_id}` 返回任意状态的记录（含 suspended/revoked）；`GET /person-providers/default` 返回 active default，否则 404 `PERSON_PROVIDER_DEFAULT_NOT_FOUND`。attested 读取沿用 §4.5 的 nonce 规则：`GET /person-providers/{provider_id}/attested?nonce=` 返回 `{provider_json, proof}`（任意状态，domain `PersonProviderAttestation-v1`）；`GET /person-providers/attested?nonce=` 返回 `{providers_json, proof}`，其中 `providers_json` 是 active 记录的精确 JSON 数组（domain `PersonProviderListAttestation-v1`）；`GET /person-providers/default/attested?nonce=` 返回 active default（domain `PersonProviderAttestation-v1`）。
+
+Registry state 位于 `state.person_providers`，属于 canonical state hash、snapshots 与 audit。State 不变量要求 map key 与记录 id 相等、`revision >= 1`、有效期窗口合法、至多一个 default 且 default 记录的 state 为 active。
+
 ## 5. State、快照与限制
 
 内存 state 包括 participants 和索引、anchors、anchor types/business types、idempotency 记录、service
-authorities、service identities、role-binding history、`host_bindings` 与 replay ledger（`consumed_request_nonces`、
+authorities、service identities、role-binding history、`host_bindings`、`person_providers` 与 replay ledger（`consumed_request_nonces`、
 `consumed_governance_proofs`、`consumed_service_binding_ids`）。`state_hash` 是完整 state 的 canonical JSON
 的 `sha256:<hex>`，包含这些 ledger。成功写入在同一 SQLite 事务中更新 state 与 audit；events 在提交后
 best-effort 发出。启动时验证 state hash、完整 audit chain/head 与不变量。replay ledger 属于 state hash 与 snapshot；
 只有成功提交的写入才消费 nonce、proof fingerprint 或 binding id。
+`person_providers` 为空时不出现在 canonical JSON 中，因此没有 provider 的 pre-v0.9 state hash 不变；snapshot manifest version 仍为 `chain-owner-snapshot/3`，其 state JSON 携带该可选字段。
 
 Snapshot manifest version 是 `chain-owner-snapshot/3`；签名覆盖 `ChainOwnerSnapshot-v3\n` 加 canonical
 manifest JSON。`/snapshot` 需要签名者，并抬高单调 audit floor；`/restore` 要求精确当前签名者、有效 manifest 与 state hash、在包含

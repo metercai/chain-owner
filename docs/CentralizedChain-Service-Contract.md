@@ -1,20 +1,23 @@
-# Centralized Chain Service Contract (v0.8.0)
+# Centralized Chain Service Contract (v0.9.0)
 
 > Language / 语言: English | [中文](CentralizedChain-Service-Contract.zh-CN.md)
 
 | Item | Value |
 |---|---|
-| Package | `centralized-chain-service` v0.8.0; binary `centralized-state-service` |
+| Package | `centralized-chain-service` v0.9.0; binary `centralized-state-service` |
 | Position | Single-process HTTP/WS chain-owner service; applies `chain-owner-sdk` governance rules in-process |
-| Dependencies | `chain-sdk` v0.8.0, `chain-owner-sdk` v0.8.0, `did-sdk` v0.8.0 through chain-sdk re-exports |
+| Dependencies | `chain-sdk` v0.8.0, `chain-owner-sdk` v0.9.0, `did-sdk` v0.8.0 through chain-sdk re-exports |
 | Storage | Single-instance SQLite (WAL) with an in-process state mirror |
 | Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.en.md) is the lead for cross-contract concepts; this contract is authoritative for this service's interface |
-| Baseline | v0.8.0, 2026-12-26 |
+| Baseline | v0.9.0, 2026-12-28 |
 
 The service is the chain-owner authority and record-proof source. It owns participants, anchors,
 service identities, service role bindings, Service HostBindings, types, DIDs, audit and snapshots.
 It signs AnchorProof and record-attestation evidence with its anchor proof signer and enforces
 governance Roles. It stores no VC bodies and holds no service method or Host private keys.
+It also owns the v0.9 **Person Provider Registry**, which lists available/default identity
+providers and their signing/authentication metadata. The registry is not a Person ledger: it
+stores no PersonID, address, PersonIdentityCredential or person profile data.
 
 ## 1. Authority and trust boundaries
 
@@ -27,6 +30,12 @@ governance Roles. It stores no VC bodies and holds no service method or Host pri
   embedded expiry; the record has an active flag but there is no public deactivate route.
   Revoking/expiring the participant HostBinding disables the authority's platform operations.
   This authority covers service-registry operations only, not HostLicense.
+- **Person Provider Registry** (v0.9) is root/ChainOwner-governed Provider discovery state. Its
+  records list `provider_id`, `display_name`, `service_id`, `verification_method`, assurance
+  values, authentication endpoint/metadata, state, the default flag, revision and validity
+  window. It stores no PersonID, address, credential or person profile data. Registry
+  availability/default is only an App suggestion; Service trust policy
+  (`accepted_provider_ids`, `minimum_assurance`) remains independent.
 - **participant** is a root-registered chain role (`Verifier`, `Issuer`, `ChainOwner`).
 - **anchor proof signer** is the service's dedicated Ed25519 key from `[attestation]`. It is not a
   participant and is not an `OwnerKeys` key. The `[host]` Host main has its own HostKey and signs
@@ -114,7 +123,9 @@ registry `approve_platform_authority`, `register_service`, `register_service_rol
 `revoke_service_role_binding`, `revoke_service`; Service HostBindings
 `offer_service_host_binding`, `issue_service_host_binding`, `revoke_service_host_binding`;
 Participant HostBindings `offer_participant_host_binding`, `issue_participant_host_binding`,
-`revoke_participant_host_binding`.
+`revoke_participant_host_binding`; Person Provider Registry `register_person_provider`,
+`update_person_provider`, `suspend_person_provider`, `activate_person_provider`,
+`revoke_person_provider`, `set_default_person_provider`.
 
 Error bodies are `{code, message, details}`; `details` is null or structured, and there is no
 `request_id`. Authorization failures use top-level `UNAUTHORIZED` with details. HTTP status
@@ -125,9 +136,9 @@ handling:
 | 400 | invalid input: `INVALID_ARGUMENT`, `INVALID_IDEMPOTENCY_KEY` |
 | 401 | authentication/version/timestamp/nonce errors |
 | 403 | missing role/root permission; `DOMAIN_NOT_AUTHORIZED` |
-| 404 | missing resource or current evidence: `ANCHOR_NOT_FOUND`, `PARTICIPANT_NOT_FOUND`, `DID_NOT_FOUND`, `SERVICE_NOT_FOUND`, `SERVICE_AUTHORITY_NOT_FOUND`, `SERVICE_BINDING_NOT_FOUND`, `SERVICE_ROLE_BINDING_NOT_FOUND`, `HOST_BINDING_NOT_FOUND`, `HOST_IDENTITY_NOT_FOUND`, `HOST_IDENTITY_REQUIRED`, `HOST_IDENTITY_NOT_CURRENT`, `SERVICE_HOST_BINDING_NOT_ACTIVE`, `PARTICIPANT_HOST_BINDING_NOT_FOUND` |
-| 409 | state conflicts: e.g. `ANCHOR_REVOKED`, `ANCHOR_PERMANENT`, `ANCHOR_TYPE_NOT_REGISTERED`, `ADDRESS_ISSUER_CONFLICT`, `DID_ALREADY_BOUND`, `DID_ALREADY_EXISTS`, `PARTICIPANT_ID_MISMATCH`, `PARTICIPANT_INACTIVE`, `REQUEST_REPLAY`, `SERVICE_ALREADY_EXISTS`, `SERVICE_NOT_ACTIVE`, `SNAPSHOT_HEAD_REGRESSION`, `BINDING_ID_REPLAY`, `ROLE_BINDING_ALREADY_ACTIVE`, `HOST_BINDING_REVOKED`, `HOST_BINDING_HASH_CONFLICT`, `HOST_IDENTITY_ALREADY_REGISTERED`, `HOST_IDENTITY_AUTHORITY_CHANGED`, `SERVICE_HOST_BINDING_REQUIRED`, `HOST_IDENTITY_REQUIRED`, `HOST_IDENTITY_NOT_CURRENT` |
-| 422 | proof/credential/profile validation: e.g. `INVALID_DID_SIGNATURE`, `INVALID_OPERATOR_SIGNATURE`, `INVALID_DELEGATION_SIGNATURE`, `INVALID_AUTHORITY_DELEGATION`, `INVALID_SNAPSHOT_SIGNATURE`, `PROOF_EXPIRED`, `PROOF_REPLAY`, `INVALID_PROOF`, `INVALID_SERVICE_BINDING`, `INVALID_SERVICE_ID`, `INVALID_SERVICE_NAME`, `INVALID_HOST_BINDING`, `INVALID_HOST_IDENTITY_ANCHOR`, `HOST_IDENTITY_KEY_NOT_ACTIVE`, `HOST_IDENTITY_AUTHORITY_NOT_ACTIVE`, `HOST_BINDING_OFFER_STALE`, `ANCHOR_TYPE_UNSUPPORTED` |
+| 404 | missing resource or current evidence: `ANCHOR_NOT_FOUND`, `PARTICIPANT_NOT_FOUND`, `DID_NOT_FOUND`, `SERVICE_NOT_FOUND`, `SERVICE_AUTHORITY_NOT_FOUND`, `SERVICE_BINDING_NOT_FOUND`, `SERVICE_ROLE_BINDING_NOT_FOUND`, `HOST_BINDING_NOT_FOUND`, `HOST_IDENTITY_NOT_FOUND`, `HOST_IDENTITY_REQUIRED`, `HOST_IDENTITY_NOT_CURRENT`, `SERVICE_HOST_BINDING_NOT_ACTIVE`, `PARTICIPANT_HOST_BINDING_NOT_FOUND`, `PERSON_PROVIDER_NOT_FOUND`, `PERSON_PROVIDER_DEFAULT_NOT_FOUND` |
+| 409 | state conflicts: e.g. `ANCHOR_REVOKED`, `ANCHOR_PERMANENT`, `ANCHOR_TYPE_NOT_REGISTERED`, `ADDRESS_ISSUER_CONFLICT`, `DID_ALREADY_BOUND`, `DID_ALREADY_EXISTS`, `PARTICIPANT_ID_MISMATCH`, `PARTICIPANT_INACTIVE`, `REQUEST_REPLAY`, `SERVICE_ALREADY_EXISTS`, `SERVICE_NOT_ACTIVE`, `SNAPSHOT_HEAD_REGRESSION`, `BINDING_ID_REPLAY`, `ROLE_BINDING_ALREADY_ACTIVE`, `HOST_BINDING_REVOKED`, `HOST_BINDING_HASH_CONFLICT`, `HOST_IDENTITY_ALREADY_REGISTERED`, `HOST_IDENTITY_AUTHORITY_CHANGED`, `SERVICE_HOST_BINDING_REQUIRED`, `HOST_IDENTITY_REQUIRED`, `HOST_IDENTITY_NOT_CURRENT`, `PERSON_PROVIDER_ALREADY_EXISTS`, `PERSON_PROVIDER_REVISION_CONFLICT`, `PERSON_PROVIDER_REVOKED`, `PERSON_PROVIDER_NOT_ACTIVE` |
+| 422 | proof/credential/profile validation: e.g. `INVALID_DID_SIGNATURE`, `INVALID_OPERATOR_SIGNATURE`, `INVALID_DELEGATION_SIGNATURE`, `INVALID_AUTHORITY_DELEGATION`, `INVALID_SNAPSHOT_SIGNATURE`, `PROOF_EXPIRED`, `PROOF_REPLAY`, `INVALID_PROOF`, `INVALID_SERVICE_BINDING`, `INVALID_SERVICE_ID`, `INVALID_SERVICE_NAME`, `INVALID_HOST_BINDING`, `INVALID_HOST_IDENTITY_ANCHOR`, `HOST_IDENTITY_KEY_NOT_ACTIVE`, `HOST_IDENTITY_AUTHORITY_NOT_ACTIVE`, `HOST_BINDING_OFFER_STALE`, `ANCHOR_TYPE_UNSUPPORTED`, `INVALID_PERSON_PROVIDER` |
 | 500 | `INTERNAL` or `CONFIG` |
 | 503 | `UNAVAILABLE`, `ATTESTATION_UNAVAILABLE`, `HOST_BINDING_AUTHORITY_DISABLED`, `HOST_AUTHORITY_UNAVAILABLE`, `DID_WEB_RESOLUTION_FAILED` |
 
@@ -273,7 +284,10 @@ handling:
   `/snapshot` and `/restore` use the admin token.
 - Record-proof endpoints: `GET /anchors/{anchor_id}/attested?nonce=`, participant attested reads,
   `GET /services/{service_id}/attested?nonce=`, and
-  `GET /services/{service_id}/host-bindings/{host_id}/attested?nonce=` (see §4.3).
+  `GET /services/{service_id}/host-bindings/{host_id}/attested?nonce=` (see §4.3), plus
+  `GET /person-providers/{provider_id}/attested?nonce=`,
+  `GET /person-providers/attested?nonce=` and
+  `GET /person-providers/default/attested?nonce=` (see §4.6).
 - The proof object is `{version: 1, nonce, attested_at, signer, signature}`. The signer is the
   chain-owner anchor proof signer. Distinct domains:
 
@@ -282,6 +296,8 @@ AnchorProof-v1\n{nonce}\n{attested_at}\n{anchor_json}
 ParticipantAttestation-v1\n{nonce}\n{attested_at}\n{participant_json}
 ServiceAttestation-v1\n{nonce}\n{attested_at}\n{service_json}
 ServiceHostBindingAttestation-v1\n{nonce}\n{attested_at}\n{binding_json}
+PersonProviderAttestation-v1\n{nonce}\n{attested_at}\n{provider_json}
+PersonProviderListAttestation-v1\n{nonce}\n{attested_at}\n{providers_json}
 ```
 
 The record JSON is serialized once from current state and returned as that exact string. Proofs
@@ -291,16 +307,87 @@ not a trust root: verifiers must use AnchorProofRoots from the verifying Host's 
 `host-trust-roots` document. The service has no AnchorProof trust-root config and no rotation
 endpoint; `[host].trust_roots_file` only bootstraps the chain-owner Host's own document.
 
+### 4.6 Person Provider Registry (v0.9)
+
+A `PersonProviderRecord` is exactly `{provider_id, display_name, service_id,
+verification_method, assurance, auth_endpoint, auth_metadata?, state, default, revision,
+valid_from, valid_until, created_at, updated_at}`. `state` is `active`, `suspended` or
+`revoked`; `default` is the at-most-one default flag; `revision` starts at 1 and increments on
+every state-changing write; `valid_until: null` means no expiry. The registry is Provider
+discovery metadata, **not** a Person ledger: records never contain PersonID, addresses,
+PersonIdentityCredential or person profile data. It also does not define Service trust:
+`accepted_provider_ids` and `minimum_assurance` remain Service policy, and the default is only
+an App initial suggestion.
+
+- `POST /person-providers` (operation `register_person_provider`) is root/ChainOwner-only and
+  returns 201 with the record. The body is `provider_id` plus the metadata fields above
+  (without `state`, `default`, `revision` or timestamps). Registration starts active, not
+  default, at revision 1 with `created_at = updated_at = block_time`. `provider_id` is a stable
+  identifier: a canonical bare did:web ServiceID is recommended; another id is 1..=128 ASCII
+  letters/digits with internal `.`, `_` or `-`, and the static route segments `default` and
+  `attested` are reserved. `service_id` is a canonical bare did:web ServiceID and
+  `verification_method` is a full DID URL under that `service_id`. `display_name` is 1..=128
+  trimmed characters; `assurance` is 1..=16 distinct values (1..=64 trimmed characters each,
+  normalized sorted); `auth_endpoint` is an absolute http(s) URL of at most 2048 bytes;
+  optional `auth_metadata` is a Provider-level JSON object of at most 4096 serialized bytes;
+  `valid_from` is required and `valid_until` (when present) must be greater than `valid_from`.
+  Invalid metadata is 422 `INVALID_PERSON_PROVIDER`; an existing `provider_id` (active,
+  suspended or revoked) is 409 `PERSON_PROVIDER_ALREADY_EXISTS` and is never reused.
+- `POST /person-providers/{provider_id}/update` (operation `update_person_provider`, body:
+  replacement metadata plus optional `expected_revision`) is root-only and returns the record.
+  It replaces the mutable metadata, never `provider_id` or `state`; a revoked provider is 409
+  `PERSON_PROVIDER_REVOKED`. An update identical to the current metadata is an unchanged 200
+  no-op. Otherwise, when `expected_revision` is present it must equal the current revision or
+  the request is 409 `PERSON_PROVIDER_REVISION_CONFLICT`. An update that makes a default
+  provider inactive at `block_time` (validity window) clears its default flag atomically.
+- `POST /person-providers/{provider_id}/suspend|activate|revoke` (operations
+  `suspend_person_provider`, `activate_person_provider`, `revoke_person_provider`; body:
+  optional `expected_revision`) are root-only. `suspend` moves active→suspended, clears the
+  default flag, and is a no-op when already suspended; `activate` moves suspended→active (active
+  is a no-op; revoked is 409 `PERSON_PROVIDER_REVOKED`); `revoke` is terminal, clears the
+  default flag and is an unchanged no-op on an already-revoked record. A revoked provider cannot
+  be updated, suspended or activated.
+- `POST /person-providers/{provider_id}/default` (operation `set_default_person_provider`;
+  body: optional `expected_revision`) is root-only. Only a record that is active at
+  `block_time` (state active and validity window containing the block time) can become
+  default; otherwise 409 `PERSON_PROVIDER_NOT_ACTIVE`. Setting default clears the previous
+  default and increments both records' revisions atomically; setting the already-default
+  provider is an unchanged no-op.
+- All no-op requests return 200 with the unchanged record and do not bump `revision`/`updated_at`,
+  persist state, append audit or emit an event. Every state-changing write runs under the single
+  state write lock and atomically consumes the request nonce, persists state and audit and emits
+  a best-effort event (`PersonProviderRegistered|Updated|Suspended|Activated|Revoked|DefaultSet`).
+  `expected_revision` is compare-and-set: concurrent updates based on the same revision
+  produce one success and one 409 `PERSON_PROVIDER_REVISION_CONFLICT`; without it, writes are
+  still serialized by the lock and the revision shows the committed order.
+- Public reads: `GET /person-providers` returns the active records whose validity window
+  contains the current time, in stable `provider_id` order; `GET /person-providers/{provider_id}`
+  returns any record including suspended/revoked; `GET /person-providers/default` returns the
+  active default or 404 `PERSON_PROVIDER_DEFAULT_NOT_FOUND`. Attested reads use the same
+  nonce rules as §4.5: `GET /person-providers/{provider_id}/attested?nonce=` returns
+  `{provider_json, proof}` for any state with domain `PersonProviderAttestation-v1`;
+  `GET /person-providers/attested?nonce=` returns
+  `{providers_json, proof}` where `providers_json` is the exact active-record JSON array
+  (domain `PersonProviderListAttestation-v1`); `GET /person-providers/default/attested?nonce=`
+  returns the active default with domain `PersonProviderAttestation-v1`.
+
+Registry state is in `state.person_providers`, part of the canonical state hash, snapshots and
+audit. State invariants require map-key/record-id equality, `revision >= 1`, a nonzero validity
+window, at most one default flag and a default record whose state is active.
+
 ## 5. State, snapshots and limits
 
 The in-memory state includes participants and indexes, anchors, anchor types/business types,
 idempotency records, service authorities, service identities, role-binding history,
-`host_bindings`, and replay ledgers (`consumed_request_nonces`, `consumed_governance_proofs`,
-`consumed_service_binding_ids`). `state_hash` is `sha256:<hex>` over the canonical JSON of the
+`host_bindings`, `person_providers`, and replay ledgers (`consumed_request_nonces`,
+`consumed_governance_proofs`, `consumed_service_binding_ids`). `state_hash` is `sha256:<hex>` over the canonical JSON of the
 full state, including those ledgers. Successful writes update state and audit in one SQLite
 transaction; events are emitted best-effort after commit. Startup verifies state hash, full
 audit chain/head and invariants. Replay ledgers are part of the state hash and snapshots; only a
 successfully committed write consumes a nonce, proof fingerprint or binding id.
+`person_providers` is omitted from the canonical JSON while empty, so hashes of pre-v0.9 states
+without providers are unchanged; the snapshot manifest version remains `chain-owner-snapshot/3`
+and its state JSON carries the optional field.
 
 Snapshot manifest version is `chain-owner-snapshot/3`; the signature covers
 `ChainOwnerSnapshot-v3\n` plus canonical manifest JSON. `/snapshot` requires the signer and

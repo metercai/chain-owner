@@ -12,16 +12,18 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chain_owner_sdk::governance::{build_participant_record, validate_delegated_anchor};
+use chain_owner_sdk::person_provider;
 use chain_owner_sdk::proof::{
     DEFAULT_MAX_CLOCK_SKEW_SECS, decode_signature_hex, verify_controller_did_proof,
     verify_delegation_authorization, verify_operator_rotation_proof, verify_registration_proof,
 };
-use chain_owner_sdk::types::ServiceAuthorityRecord;
+use chain_owner_sdk::types::{PersonProviderRecord, ServiceAuthorityRecord};
 use chain_owner_sdk::wire::{
-    AnchorIdResponse, DelegatedAnchorBody, ForceUpdateControllerDidBody, NextParticipantIdResponse,
-    ParticipantIdResponse, RegisterAnchorTypeBody, RegisterParticipantBody,
-    RegisterServiceAuthorityBody, RegisterServiceBody, RegisterServiceRoleBindingBody,
-    UpdateOperatorBody,
+    AnchorIdResponse, AttestedPersonProvider, AttestedPersonProviderList, DelegatedAnchorBody,
+    ForceUpdateControllerDidBody, NextParticipantIdResponse, ParticipantIdResponse,
+    PersonProviderRevisionBody, RegisterAnchorTypeBody, RegisterParticipantBody,
+    RegisterPersonProviderBody, RegisterServiceAuthorityBody, RegisterServiceBody,
+    RegisterServiceRoleBindingBody, UpdateOperatorBody, UpdatePersonProviderBody,
 };
 use chain_owner_sdk::{BusinessType, ChainOwnerError, ChainRole, RegistrationFields};
 use chain_sdk::did_sdk::host::{
@@ -183,6 +185,47 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/services/{service_id}/revoke", post(revoke_service))
         .route("/services/{service_id}/history", get(get_service_history))
+        .route(
+            "/person-providers",
+            get(list_person_providers).post(register_person_provider),
+        )
+        .route(
+            "/person-providers/default",
+            get(get_default_person_provider),
+        )
+        .route(
+            "/person-providers/attested",
+            get(list_person_providers_attested),
+        )
+        .route(
+            "/person-providers/default/attested",
+            get(get_default_person_provider_attested),
+        )
+        .route("/person-providers/{provider_id}", get(get_person_provider))
+        .route(
+            "/person-providers/{provider_id}/attested",
+            get(get_person_provider_attested),
+        )
+        .route(
+            "/person-providers/{provider_id}/update",
+            post(update_person_provider),
+        )
+        .route(
+            "/person-providers/{provider_id}/suspend",
+            post(suspend_person_provider),
+        )
+        .route(
+            "/person-providers/{provider_id}/activate",
+            post(activate_person_provider),
+        )
+        .route(
+            "/person-providers/{provider_id}/revoke",
+            post(revoke_person_provider),
+        )
+        .route(
+            "/person-providers/{provider_id}/default",
+            post(set_default_person_provider),
+        )
         .route("/dids/{did}", get(get_did))
         .route("/dids", post(create_did))
         .route("/dids/{did}/update", post(update_did))
@@ -266,6 +309,8 @@ fn parse_body<T: DeserializeOwned>(body: &Bytes) -> Result<T, ApiError> {
 const ANCHOR_ATTESTATION_DOMAIN: &str = "AnchorProof-v1";
 const PARTICIPANT_ATTESTATION_DOMAIN: &str = "ParticipantAttestation-v1";
 const SERVICE_ATTESTATION_DOMAIN: &str = "ServiceAttestation-v1";
+const PERSON_PROVIDER_ATTESTATION_DOMAIN: &str = "PersonProviderAttestation-v1";
+const PERSON_PROVIDER_LIST_ATTESTATION_DOMAIN: &str = "PersonProviderListAttestation-v1";
 const MAX_ATTESTATION_NONCE_BYTES: usize = 256;
 
 #[derive(Debug, Serialize)]
@@ -3393,4 +3438,379 @@ async fn get_service_history(
             .cloned()
             .unwrap_or_default(),
     )
+}
+
+// ===== v0.9 Person Provider Registry =====
+
+fn default_person_provider_not_found() -> ApiError {
+    ApiError::not_found(
+        "PERSON_PROVIDER_DEFAULT_NOT_FOUND",
+        "no active default person provider is set",
+    )
+}
+
+async fn list_person_providers(State(state): ApiState) -> Json<Vec<PersonProviderRecord>> {
+    let snapshot = state.snapshot().await;
+    Json(person_provider::active_at(
+        &snapshot.person_providers,
+        now_unix(),
+    ))
+}
+
+async fn get_default_person_provider(
+    State(state): ApiState,
+) -> Result<Json<PersonProviderRecord>, ApiError> {
+    let snapshot = state.snapshot().await;
+    person_provider::default_at(&snapshot.person_providers, now_unix())
+        .map(Json)
+        .ok_or_else(default_person_provider_not_found)
+}
+
+async fn get_person_provider(
+    State(state): ApiState,
+    Path(provider_id): Path<String>,
+) -> Result<Json<PersonProviderRecord>, ApiError> {
+    let snapshot = state.snapshot().await;
+    snapshot
+        .person_providers
+        .get(&provider_id)
+        .cloned()
+        .map(Json)
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "PERSON_PROVIDER_NOT_FOUND",
+                format!("person provider {provider_id} not found"),
+            )
+        })
+}
+
+async fn list_person_providers_attested(
+    State(state): ApiState,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<AttestedPersonProviderList>, ApiError> {
+    let nonce = attestation_nonce(&query)?;
+    let signer = require_attestation(&state)?;
+    let snapshot = state.snapshot().await;
+    let providers = person_provider::active_at(&snapshot.person_providers, now_unix());
+    let (providers_json, proof) = attest_record(
+        signer,
+        PERSON_PROVIDER_LIST_ATTESTATION_DOMAIN,
+        &nonce,
+        &providers,
+    )
+    .await?;
+    Ok(Json(AttestedPersonProviderList {
+        providers_json,
+        proof,
+    }))
+}
+
+async fn get_person_provider_attested(
+    State(state): ApiState,
+    Path(provider_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<AttestedPersonProvider>, ApiError> {
+    let nonce = attestation_nonce(&query)?;
+    let signer = require_attestation(&state)?;
+    let snapshot = state.snapshot().await;
+    let provider = snapshot.person_providers.get(&provider_id).ok_or_else(|| {
+        ApiError::not_found(
+            "PERSON_PROVIDER_NOT_FOUND",
+            format!("person provider {provider_id} not found"),
+        )
+    })?;
+    let (provider_json, proof) =
+        attest_record(signer, PERSON_PROVIDER_ATTESTATION_DOMAIN, &nonce, provider).await?;
+    Ok(Json(AttestedPersonProvider {
+        provider_json,
+        proof,
+    }))
+}
+
+async fn get_default_person_provider_attested(
+    State(state): ApiState,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<AttestedPersonProvider>, ApiError> {
+    let nonce = attestation_nonce(&query)?;
+    let signer = require_attestation(&state)?;
+    let snapshot = state.snapshot().await;
+    let provider = person_provider::default_at(&snapshot.person_providers, now_unix())
+        .ok_or_else(default_person_provider_not_found)?;
+    let (provider_json, proof) = attest_record(
+        signer,
+        PERSON_PROVIDER_ATTESTATION_DOMAIN,
+        &nonce,
+        &provider,
+    )
+    .await?;
+    Ok(Json(AttestedPersonProvider {
+        provider_json,
+        proof,
+    }))
+}
+
+async fn register_person_provider(
+    State(state): ApiState,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "register_person_provider",
+        &body,
+    )
+    .await?;
+    ensure_root(&state, &actor)?;
+    let request: RegisterPersonProviderBody = parse_body(&body)?;
+    let provider_id = request.provider_id;
+    let event_provider_id = provider_id.clone();
+    let context = transition_context(&state, now_unix());
+    let command = transition::RegisterPersonProviderCommand {
+        actor: transition_actor(&actor),
+        provider_id: provider_id.clone(),
+        input: request.provider,
+    };
+    let record = commit(
+        &state,
+        &actor,
+        context.block_time,
+        "register_person_provider",
+        json!({"provider_id": event_provider_id.clone()}),
+        move |state| {
+            let outcome = transition::apply_register_person_provider(state, &context, command)
+                .map_err(ApiError::from)?;
+            Ok(outcome.value)
+        },
+    )
+    .await?;
+    state.emit(event(
+        "PersonProviderRegistered",
+        None,
+        Some(actor.id()),
+        json!({"provider_id": event_provider_id, "revision": record.revision}),
+    ));
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn update_person_provider(
+    State(state): ApiState,
+    Path(provider_id): Path<String>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<Json<PersonProviderRecord>, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "update_person_provider",
+        &body,
+    )
+    .await?;
+    ensure_root(&state, &actor)?;
+    let request: UpdatePersonProviderBody = parse_body(&body)?;
+    let expected_revision = request.expected_revision;
+    let event_provider_id = provider_id.clone();
+    let context = transition_context(&state, now_unix());
+    let command = transition::UpdatePersonProviderCommand {
+        actor: transition_actor(&actor),
+        provider_id: provider_id.clone(),
+        input: request.provider,
+        expected_revision,
+    };
+    let (record, changed) = commit_outcome(
+        &state,
+        &actor,
+        context.block_time,
+        "update_person_provider",
+        json!({"provider_id": event_provider_id.clone(), "expected_revision": expected_revision}),
+        move |state| {
+            let outcome = transition::apply_update_person_provider(state, &context, command)
+                .map_err(ApiError::from)?;
+            Ok((outcome.value, outcome.changed))
+        },
+    )
+    .await?;
+    if changed {
+        state.emit(event(
+            "PersonProviderUpdated",
+            None,
+            Some(actor.id()),
+            json!({"provider_id": event_provider_id, "revision": record.revision}),
+        ));
+    }
+    Ok(Json(record))
+}
+
+type PersonProviderStateTransition =
+    fn(
+        &mut ServiceState,
+        &TransitionContext,
+        transition::PersonProviderStateCommand,
+    )
+        -> Result<transition::TransitionOutcome<PersonProviderRecord>, transition::TransitionError>;
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_person_provider_state_change(
+    state: &Arc<AppState>,
+    actor: &Actor,
+    provider_id: String,
+    expected_revision: Option<u64>,
+    operation: &'static str,
+    event_name: &'static str,
+    apply: PersonProviderStateTransition,
+) -> Result<Json<PersonProviderRecord>, ApiError> {
+    let event_provider_id = provider_id.clone();
+    let context = transition_context(state, now_unix());
+    let command = transition::PersonProviderStateCommand {
+        actor: transition_actor(actor),
+        provider_id: provider_id.clone(),
+        expected_revision,
+    };
+    let (record, changed) = commit_outcome(
+        state,
+        actor,
+        context.block_time,
+        operation,
+        json!({"provider_id": event_provider_id.clone(), "expected_revision": expected_revision}),
+        move |state| {
+            let outcome = apply(state, &context, command).map_err(ApiError::from)?;
+            Ok((outcome.value, outcome.changed))
+        },
+    )
+    .await?;
+    if changed {
+        state.emit(event(
+            event_name,
+            None,
+            Some(actor.id()),
+            json!({"provider_id": event_provider_id, "revision": record.revision}),
+        ));
+    }
+    Ok(Json(record))
+}
+
+async fn suspend_person_provider(
+    State(state): ApiState,
+    Path(provider_id): Path<String>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<Json<PersonProviderRecord>, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "suspend_person_provider",
+        &body,
+    )
+    .await?;
+    ensure_root(&state, &actor)?;
+    let request: PersonProviderRevisionBody = parse_body(&body)?;
+    commit_person_provider_state_change(
+        &state,
+        &actor,
+        provider_id,
+        request.expected_revision,
+        "suspend_person_provider",
+        "PersonProviderSuspended",
+        transition::apply_suspend_person_provider,
+    )
+    .await
+}
+
+async fn activate_person_provider(
+    State(state): ApiState,
+    Path(provider_id): Path<String>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<Json<PersonProviderRecord>, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "activate_person_provider",
+        &body,
+    )
+    .await?;
+    ensure_root(&state, &actor)?;
+    let request: PersonProviderRevisionBody = parse_body(&body)?;
+    commit_person_provider_state_change(
+        &state,
+        &actor,
+        provider_id,
+        request.expected_revision,
+        "activate_person_provider",
+        "PersonProviderActivated",
+        transition::apply_activate_person_provider,
+    )
+    .await
+}
+
+async fn revoke_person_provider(
+    State(state): ApiState,
+    Path(provider_id): Path<String>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<Json<PersonProviderRecord>, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "revoke_person_provider",
+        &body,
+    )
+    .await?;
+    ensure_root(&state, &actor)?;
+    let request: PersonProviderRevisionBody = parse_body(&body)?;
+    commit_person_provider_state_change(
+        &state,
+        &actor,
+        provider_id,
+        request.expected_revision,
+        "revoke_person_provider",
+        "PersonProviderRevoked",
+        transition::apply_revoke_person_provider,
+    )
+    .await
+}
+
+async fn set_default_person_provider(
+    State(state): ApiState,
+    Path(provider_id): Path<String>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<Json<PersonProviderRecord>, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "set_default_person_provider",
+        &body,
+    )
+    .await?;
+    ensure_root(&state, &actor)?;
+    let request: PersonProviderRevisionBody = parse_body(&body)?;
+    commit_person_provider_state_change(
+        &state,
+        &actor,
+        provider_id,
+        request.expected_revision,
+        "set_default_person_provider",
+        "PersonProviderDefaultSet",
+        transition::apply_set_default_person_provider,
+    )
+    .await
 }

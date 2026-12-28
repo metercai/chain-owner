@@ -6,7 +6,7 @@
 
 | Item | Value |
 |---|---|
-| Version | v0.8.0 · 2026-12-26 v8 baseline |
+| Version | v0.9.0 · 2026-12-28 v8 baseline |
 | Nature | Normative |
 | Authority | This document is authoritative for the cross-contract model and decision rules; interface details follow the corresponding supporting contract |
 | Supporting contracts | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md), [Centralized Chain Service](../CentralizedChain-Service-Contract.md), [chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md), [did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) |
@@ -24,8 +24,8 @@ Boundaries of the components:
 |---|---|---|
 | `did-sdk` | HostRuntime/HostContext, KeyVault and DidStore, DID/VC/VP/SD, HostKeyBinding, HostExecutionProof, HostKeyAgreement, the Host's `host-trust-roots` document, `AnchorVerifier` | chain access, issuer authorization, credentialStatus, did:web network resolution |
 | `chain-sdk` | service-side chain reads/writes, attested raw-evidence reads, `ServiceSigner`, service-identity verification, VC/SD orchestration | chain-owner governance writes, persistent governance state |
-| `chain-owner-sdk` | chain-owner governance rules, governance proofs, Service/Participant HostBinding administration | HTTP, persistence, audit, process lifecycle |
-| `chain-owner` service | authoritative state, AnchorProof record proofs, Service HostBinding proofs, SQLite/audit/snapshots | VC bodies, Gateway/AIMail private keys |
+| `chain-owner-sdk` | chain-owner governance rules, governance proofs, Service/Participant HostBinding administration, Person Provider Registry rules | HTTP, persistence, audit, process lifecycle |
+| `chain-owner` service | authoritative state, AnchorProof record proofs, Service HostBinding proofs, Person Provider Registry state/evidence, SQLite/audit/snapshots | VC bodies, Gateway/AIMail private keys, Person profiles |
 
 **Trust assumptions.** The chain-owner service, its root authority and its AnchorProof signing key are trusted
 prerequisites; a verifier must also trust its own Host's HostKey and the `host-trust-roots` document signed by that
@@ -198,6 +198,23 @@ roots-less Service read path or a role binding without a HostBinding for authori
 revocation, HostBinding revocation or HostIdentityAnchor invalidation make subsequent signing fail; they do not
 automatically invalidate existing anchors/VCs, which require separate revocation or state checks.
 
+### 5.1 Person Provider Registry (v0.9)
+
+The chain-owner **Person Provider Registry** lists available/default identity providers. It is not a Person ledger
+and never stores PersonID, addresses, PersonIdentityCredential or person profile data. A record carries `provider_id`
+(a canonical did:web ServiceID is recommended), `display_name`, `service_id`, `verification_method`, the `assurance`
+list, `auth_endpoint`/`auth_metadata`, `state` (`active|suspended|revoked`), the at-most-one `default` flag,
+`revision`, `valid_from`/`valid_until` and `created_at`/`updated_at`. Root/ChainOwner governance registers, updates,
+suspends, activates, revokes and sets the default. Public reads list only active providers inside their validity
+window, return the active default, or return a record by id; attested reads use domains
+`PersonProviderAttestation-v1`/`PersonProviderListAttestation-v1` and are verified against the verifier's own
+AnchorProof roots. A provider that is suspended, revoked or outside its validity window is not available.
+
+Registry availability is not Service trust. A Service independently enforces its `accepted_provider_ids` and
+`minimum_assurance` when validating a PersonIdentityCredential, and must check the Provider, its assurance, the
+current anchor/credential status and its own policy. An App may choose any active provider the Service accepts; the
+default is only an initial preselection suggestion, not a forced choice.
+
 ## 6. Host identity, Host currentness and HostLicense v2
 
 ### 6.1 Host identity
@@ -265,7 +282,7 @@ v1 and a separate did:key issuer binding are not part of the current trust model
 
 - **root** is the Role of an active `ChainOwner` Participant whose operator equals the chain-owner's configured
   `[service].root_controller`. Root governs participants, anchor types, domains, operator/controller rotation and the
-  service registry. **platform authority** is an operator approved by root through an `AuthorityDelegation` v2
+  service registry, including the root-only Person Provider Registry. **platform authority** is an operator approved by root through an `AuthorityDelegation` v2
   `platform_record`, limited by `service_kind`/`scope_id` to specific service-registry operations; approval and every
   use require the delegate participant's Participant HostBinding to remain active. That `platform_record` has no
   embedded expiry, and there is currently no public deactivate/inactive route; revoking the HostBinding disables the
@@ -276,7 +293,7 @@ v1 and a separate did:key issuer binding are not part of the current trust model
   proofs. The `[host]` Host main signs HostExecutionProof with its own HostKey, a different key/role; in the current
   dev/test build, when `[host_bindings].enabled`, the anchor proof signer may also serve as the authority signer for
   Service/Participant HostBindings, while the proof domains remain separate.
-- chain-owner is a single-instance SQLite service holding authoritative state such as host_bindings, idempotency and
+- chain-owner is a single-instance SQLite service holding authoritative state such as host_bindings, person_providers, idempotency and
   service authority/state. Its snapshot signature is `chain-owner-snapshot/3`; restore accepts only the current signer
   and a monotonic floor is enforced; there is no multi-instance, HA, chain node or event replay. The admin bearer token
   is used only for snapshot/restore and `/platform/service-role-bindings` bootstrap, not as a Participant identity. The
@@ -288,7 +305,8 @@ v1 and a separate did:key issuer binding are not part of the current trust model
   canonical body; the timestamp is ±300 s and the nonce is persisted to prevent replay. Reads are public except for
   specific administrative surfaces, but a public read is not a proof; every security decision must go through §4
   verification. Service permissions: anchor writes require active Issuer/ChainOwner; root operations require root;
-  service-registry operations are performed by root or the matching platform authority.
+  service-registry operations are performed by root or the matching platform authority; Person Provider Registry
+  writes require root/ChainOwner.
 
 ## 8. End-to-end principles and checklist
 
@@ -323,7 +341,7 @@ traceability only and do not decide trust semantics:
 - [Centralized Chain Service Contract](../CentralizedChain-Service-Contract.md) — chain-owner authoritative state, HTTP/WS
   wire protocol, permissions, record proofs and snapshots.
 - [ChainOwnerSdk Interface Contract](../ChainOwnerSdk-Interface-Contract.md) — governance proofs and the Service
-  Registry/HostBinding administration surface.
+  Registry/HostBinding and Person Provider Registry administration surface.
 - [chain-sdk Interface Contract](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md) —
   service-side chain capability, ServiceSigner, attested reads and VC/SD orchestration.
 - [did-sdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) —

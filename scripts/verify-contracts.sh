@@ -23,6 +23,8 @@ grep -q 'services/{service_id}/attested' services/centralized-chain/src/api.rs
 grep -q 'idempotency_key' services/centralized-chain/src/api.rs
 grep -q 'route("/genesis"' services/centralized-chain/src/api.rs
 grep -q 'route("/events"' services/centralized-chain/src/api.rs
+grep -q 'list_person_providers' services/centralized-chain/src/api.rs
+grep -q 'pub trait PersonProviderRegistryAdmin' crates/chain-owner-sdk/src/sdk.rs
 
 if [[ -f ../chain-sdk/src/lib.rs ]]; then
   if grep -q 'fn register_participant' ../chain-sdk/src/lib.rs; then
@@ -36,4 +38,4 @@ if grep -RIn --include='*.rs' 'PRIVATE KEY' crates services >/dev/null 2>&1; the
   exit 1
 fi
 
-echo "[OK] v0.8.0 contracts"
+echo "[OK] v0.9.0 contracts"

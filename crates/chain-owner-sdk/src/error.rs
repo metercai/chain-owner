@@ -87,6 +87,17 @@ pub enum ChainOwnerError {
     #[error("Invalid service role binding: {0}")]
     InvalidServiceRoleBinding(String),
 
+    /// Person Provider Registry validation or state transition failed.
+    #[error("Person provider error {status} {code}: {message}")]
+    PersonProvider {
+        /// HTTP-style status hint (`404`, `409` or `422`).
+        status: u16,
+        /// Stable error code.
+        code: String,
+        /// Human-readable message.
+        message: String,
+    },
+
     /// The centralized service returned a structured error.
     #[error("Service error {status} {code}: {message}")]
     Service {
@@ -134,6 +145,16 @@ impl From<chain_sdk::keyvault_core::KeyVaultError> for ChainOwnerError {
                 Self::SigningFailed("keystore locked or invalid password".into())
             }
             other => Self::SigningFailed(other.to_string()),
+        }
+    }
+}
+
+impl From<crate::person_provider::PersonProviderError> for ChainOwnerError {
+    fn from(error: crate::person_provider::PersonProviderError) -> Self {
+        Self::PersonProvider {
+            status: error.status,
+            code: error.code.to_string(),
+            message: error.message,
         }
     }
 }

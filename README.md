@@ -15,9 +15,13 @@ centralized-chain-service
                     └── keyvault-core（模块）
 ```
 
-当前版本 **v0.8.0**（final tag），依赖 `chain-sdk` **v0.8.0**（final tag）与 `did-sdk`
+当前版本 **v0.9.0**（Phase 1），依赖 `chain-sdk` **v0.8.0**（final tag）与 `did-sdk`
 **v0.8.0**（final tag）；`did-sdk`（含 `keyvault-core` 模块）只通过 `chain-sdk` 的
 re-export 消费。仓库内不直接依赖 `did-sdk`。
+
+> **0.9.0:** 新增 Person Provider Registry（`/person-providers` 与 `PersonProviderRegistryAdmin`）：
+> root/ChainOwner 治理注册、更新、暂停/激活、撤销与默认设置；公开/attested 读取；记录 Provider
+> 元数据与签发/认证信息，不保存 PersonID、地址或 Person profile，Service 信任策略保持不变。
 
 > **0.5.1 patch:** CI 从 `Cargo.toml` 锁定的 chain-sdk tag checkout 共享 m3 fixtures，
 > 不再依赖 workspace 之外的 sibling 路径；依赖 `chain-sdk` v0.5.1（`mini_cli`
@@ -33,7 +37,7 @@ re-export 消费。仓库内不直接依赖 `did-sdk`。
 ## 当前状态
 
 `chain-owner-sdk` 提供 Mock / Centralized 治理后端、治理证明与委托锚定、服务注册表治理，
-以及可供宿主内嵌的 `GovernanceRules` / `AuthorizedEmbedded` / `GovernanceState` 规则引擎。中心化服务支持
+Person Provider Registry 治理，以及可供宿主内嵌的 `GovernanceRules` / `AuthorizedEmbedded` / `GovernanceState` 规则引擎。中心化服务支持
 `profile = "development"` / `"production"`：生产启动强制显式 G8 signer、拒绝公开 dev root、并对文件型
 SQLite 获取单实例锁。中心化服务提供
 锚定、参与方、DID、治理、委托、服务注册表、审计、事件和快照 API，使用单实例 SQLite；
@@ -49,12 +53,13 @@ SQLite 获取单实例锁。中心化服务提供
 | 中心化服务 | ✅ 单实例 SQLite |
 | participant/service attestation | ✅ 服务端；chain-sdk CS-2 已验证消费 |
 | create-anchor 幂等 | ✅ 服务端持久化 |
+| Person Provider Registry（v0.9） | ✅ root 治理写 + active/default/attested 读取；SQLite/快照/审计；不存 Person 数据 |
 | 选择性披露兼容 | ✅ `anchor_payload_hash` / `vc_hash` 与 did-sdk 对齐 |
 | 服务进程 Host main/home | ⏸️ 可选 `[host]` 配置与 `GET /host-authority`；chain-owner 自身 Service HostBinding/HostIdentityAnchor 尚未接入 |
 | Service/Participant HostBinding authority | ✅ `[host_bindings]`（需 `[host]` + G8 signer）：Service 与 Participant（Participant 仅 root）offer/issue/status/revoke、初始锚校验；dev/test 采用 A/S1（State/state_hash/snapshot/audit）；Centralized SDK 客户端已提供；生产目标 B/S2 待接 |
 | 多实例 HA | ⏭️ 未实现 |
 
-- 接口契约（v0.8.0）：
+- 接口契约（v0.9.0）：
   [`docs/ChainOwnerSdk-Interface-Contract.md`](docs/ChainOwnerSdk-Interface-Contract.md)、
   [`docs/CentralizedChain-Service-Contract.md`](docs/CentralizedChain-Service-Contract.md)
 - 跨 SDK / 服务的总体可信模型与规约：

@@ -30,6 +30,7 @@ pub mod embedded;
 pub mod error;
 pub mod governance;
 pub mod keys;
+pub mod person_provider;
 pub mod proof;
 pub mod sdk;
 pub mod types;
@@ -47,12 +48,14 @@ pub use embedded::{
 };
 pub use error::ChainOwnerError;
 pub use keys::OwnerKeys;
-pub use sdk::{ChainOwnerSdk, ServiceRegistryAdmin};
+pub use person_provider::PersonProviderError;
+pub use sdk::{ChainOwnerSdk, PersonProviderRegistryAdmin, ServiceRegistryAdmin};
 pub use types::{
     AnchorRecord, AnchorType, AuthorityDelegation, BusinessType, ChainRole, DelegatedAnchorRequest,
     ForceUpdateControllerDidRequest, GovernanceProof, HostBindingStatus, OwnerIdentity,
-    ParticipantRecord, ProofPurpose, RegisterParticipantRequest, RegistrationChallenge,
-    RegistrationFields, ServiceAuthorityRecord, ServiceHostBindingStatus, ServiceIdentityBinding,
+    ParticipantRecord, PersonProviderInput, PersonProviderRecord, PersonProviderState,
+    ProofPurpose, RegisterParticipantRequest, RegistrationChallenge, RegistrationFields,
+    ServiceAuthorityRecord, ServiceHostBindingStatus, ServiceIdentityBinding,
     ServiceRegistryRecord, UpdateOperatorRequest,
 };
 

@@ -1,27 +1,30 @@
-# ChainOwnerSdk Interface Contract (v0.8.0)
+# ChainOwnerSdk Interface Contract (v0.9.0)
 
 > Language / 语言: English | [中文](ChainOwnerSdk-Interface-Contract.zh-CN.md)
 
 | Item | Value |
 |---|---|
-| Package | `chain-owner-sdk` v0.8.0 |
+| Package | `chain-owner-sdk` v0.9.0 |
 | Position | Governance library above `chain-sdk`; embedded by host services |
 | Dependencies | `chain-sdk` v0.8.0; `did-sdk` v0.8.0 (including `keyvault-core`) reached only through chain-sdk re-exports |
 | Form | Library crate; no binary, runtime, HTTP server or database |
 | Trust model | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.en.md) is the lead for cross-contract concepts; this contract is authoritative for the chain-owner-sdk interface |
-| Baseline | v0.8.0, 2026-12-26 |
+| Baseline | v0.9.0, 2026-12-28 |
 
 `chain-owner-sdk` is the chain owner's governance library. It wraps an `Arc<dyn ChainSdk>` fixed
 to role `Issuer` and adds participant governance, anchor-type registration, operator/controller
 rotation, delegated anchoring, service-registry governance and governance-proof validation. It
 does not own the anchor proof signer, HTTP transport, persistence, audit, snapshots or the VC
-wallet. `OwnerKeys` has only the chain-account and participant assertion keys.
+wallet. `OwnerKeys` has only the chain-account and participant assertion keys. v0.9 adds the
+`PersonProviderRegistryAdmin` governance/read surface and its pure registry rules. The registry
+lists Provider metadata only; it is not a Person ledger.
 
 ## 1. Position and boundaries
 
 - **Owner rules and proofs** live here: participant registration/deactivation, authorized
   domains, anchor types, operator rotation, forced controller-DID rotation, delegated anchoring,
-  and the ServiceRegistryAdmin surface.
+  the ServiceRegistryAdmin surface, and the PersonProviderRegistryAdmin surface. Pure Person
+  Provider validation, revision, default and lifecycle rules live in `person_provider`.
 - **Chain operations** go through the wrapped `chain-sdk`: anchors, participants, DIDs, events
   and participant assertions.
 - **Host/service interface** belongs to the centralized service contract: routes, request
@@ -40,9 +43,9 @@ root/platform-authority model.
 ### 2.1 Standalone governance: `ChainOwnerSdk`
 
 `build_chain_owner_sdk(config)` returns `Arc<dyn ChainOwnerSdk>`. `ChainOwnerSdk` has
-`ServiceRegistryAdmin` as a supertrait. In `Centralized` mode governance calls are owner-signed
-HTTP requests (the SDK does not implement the server); the wrapped chain-sdk Centralized client
-handles reads and self anchors.
+`ServiceRegistryAdmin` and `PersonProviderRegistryAdmin` as supertraits. In `Centralized` mode
+governance calls are owner-signed HTTP requests (the SDK does not implement the server); the
+wrapped chain-sdk Centralized client handles reads and self anchors.
 
 `ChainOwnerSdk` methods: `chain_sdk()`, `owner_participant_id()`, `owner_controller_did()`,
 `owner_operator()`, `register_participant`, `deactivate_participant`,
@@ -60,6 +63,18 @@ initial_host_key_binding_hash)`, `issue_participant_host_binding`,
 `participant_host_binding_status`, `revoke_participant_host_binding`. HostBinding offers take
 only the subject, HostID and `initial_host_key_binding_hash`; HostID is one fixed did:key and
 HostKeyBinding is single.
+
+`PersonProviderRegistryAdmin` methods: `register_person_provider(provider_id,
+&PersonProviderInput)`, `update_person_provider(provider_id, &PersonProviderInput,
+expected_revision)`, `suspend_person_provider(provider_id, expected_revision)`,
+`activate_person_provider(provider_id, expected_revision)`,
+`revoke_person_provider(provider_id, expected_revision)`,
+`set_default_person_provider(provider_id, expected_revision)`, `person_providers()`,
+`person_provider(provider_id)` and `default_person_provider()`. `PersonProviderInput` is
+`{display_name, service_id, verification_method, assurance, auth_endpoint, auth_metadata?,
+valid_from, valid_until}`. `PersonProviderRecord` adds `{state, default, revision, created_at,
+updated_at}` and never contains PersonID, address or profile data; `default` is the JSON name
+of the `is_default` flag. `PersonProviderState` is `active|suspended|revoked`.
 
 `ServiceRegistryRecord` contains `service_id`, optional `service_name`, `service_kind`, `state`
 and `role_bindings`. `ServiceAuthorityRecord` contains `authority_id`, `operator`,
@@ -106,7 +121,8 @@ Anchor proof roots come only from the verifying Host's signed `host-trust-roots`
 `ParticipantAlreadyExists`, `KeyNamespaceViolation`, `InvalidArgument`, `OwnerIdentityMismatch`,
 `OwnerNotRegistered`, `ParticipantIdMismatch`, `InvalidProof`, `ProofExpired`, `ProofReplay`,
 `BindingIdReplay`, `InvalidServiceRoleBinding`, `Unsupported`, `ConfigError`, `SigningFailed`
-and `UserRejected`. The Centralized backend maps known service error codes to these variants;
+`PersonProvider {status, code, message}` and `UserRejected`. The Centralized backend maps
+known service error codes to these variants;
 unknown codes become `Service`. The default proof clock skew is 300 seconds.
 
 ## 4. Governance rules
@@ -230,6 +246,49 @@ attestation verification; consumers must use chain-sdk `service_identity_atteste
 explicit `AnchorProofRoots` and did-sdk verification, or `ServiceSigner` (which requires
 trust roots, expected authority, positive minimum epoch and HostRef every sign). The two
 external contracts define the wire shapes of `ServiceIdentityBinding` and ServiceSigner.
+
+### 5.1 Person Provider Registry (v0.9)
+
+The Person Provider Registry is chain-owner's list of available/default identity providers. It is
+**not** a Person ledger and stores no PersonID, addresses, PersonIdentityCredential or profile
+data. Service trust stays independent: `accepted_provider_ids`/`minimum_assurance` are Service
+policy and are not derived from registry membership or from the default flag. The registry's
+shared pure rules live in `chain_owner_sdk::person_provider`; the Mock backend and the
+centralized service transition layer call the same rules.
+
+- `provider_id` is a stable identifier: a canonical bare did:web ServiceID is recommended;
+  otherwise 1..=128 ASCII letters/digits with internal `.`, `_` or `-` (the static segments
+  `default` and `attested` are reserved). `service_id` is a canonical bare did:web ServiceID.
+  `verification_method` is a full DID URL under `service_id`. `display_name` is 1..=128 trimmed
+  characters; `assurance` is 1..=16 distinct values (normalized sorted); `auth_endpoint` is an
+  absolute http(s) URL of at most 2048 bytes; optional `auth_metadata` is a Provider-level JSON
+  object of at most 4096 serialized bytes; `valid_until` (when present) must be greater than
+  `valid_from`. Validation failures are `INVALID_PERSON_PROVIDER`.
+- Registration creates `state=active`, `default=false`, `revision=1` and
+  `created_at=updated_at=block_time`. A duplicate `provider_id`, including a revoked one, is
+  `PERSON_PROVIDER_ALREADY_EXISTS`; provider identifiers are never reused.
+- `revision` starts at 1 and increments by 1 on every state-changing write. `update` replaces
+  metadata, never `provider_id` or `state`; `suspend`/`activate` move between active and
+  suspended; `revoke` is terminal; `set_default` requires an active provider inside its validity
+  window and clears the previous default. Suspend/revoke clear the default flag; an update whose
+  validity window makes a default inactive also clears it. At most one record can be default.
+- All write methods accept an optional `expected_revision`. It is compare-and-set: when present
+  it must equal the current revision for a state-changing write, else
+  `PERSON_PROVIDER_REVISION_CONFLICT`. An update identical to the current metadata and a
+  lifecycle/default command already in the desired state are unchanged no-ops: revision and
+  `updated_at` stay, `expected_revision` is not checked, and the Centralized service skips
+  persistence, audit, event and request-nonce consumption.
+- `person_providers()` lists only records that are active and currently inside their validity
+  window. `person_provider(id)` returns any state. `default_person_provider()` returns `Some`
+  only for an active default (the Centralized backend maps 404
+  `PERSON_PROVIDER_DEFAULT_NOT_FOUND` to `None`). These SDK reads are unsigned discovery;
+  consumers must use the Centralized attestation endpoints (`PersonProviderAttestation-v1`,
+  `PersonProviderListAttestation-v1`) and the chain-sdk/chain-owner evidence path with their own
+  trusted AnchorProof roots. This crate adds no attestation verification.
+- In Centralized mode every write is root/ChainOwner-signed and enforced by the service; state,
+  audit, snapshots and invariants are durable. In Mock mode the registry is process-local (not
+  persisted with chain-sdk Mock state), the configured owner acts as caller, and the same pure
+  validation/revision/default rules apply.
 
 ## 6. Wire encoding and limits
 

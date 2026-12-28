@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chain_owner_sdk::governance::business_type_str;
-use chain_owner_sdk::types::ServiceAuthorityRecord;
+use chain_owner_sdk::types::{PersonProviderRecord, PersonProviderState, ServiceAuthorityRecord};
 use chain_sdk::{
     AnchorRecord, AnchorSubject, AnchorType, BusinessType, ChainRole, DidRecord, ParticipantRecord,
     ServiceIdentity, ServiceRoleBinding,
@@ -85,6 +85,9 @@ pub struct State {
     /// chain-owner issued Service HostBinding authority records (S1 dev/test storage).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub host_bindings: BTreeMap<String, HostBindingRecord>,
+    /// Person Provider Registry records (v0.9 Provider metadata only, never Person data).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub person_providers: BTreeMap<String, PersonProviderRecord>,
     /// Consumed request nonces: signer -> nonce -> expiry (Unix seconds).
     ///
     /// The ledger is part of the canonical state so the state hash and snapshots
@@ -232,6 +235,10 @@ impl State {
             value["host_bindings"] =
                 serde_json::to_value(&self.host_bindings).unwrap_or(serde_json::Value::Null);
         }
+        if !self.person_providers.is_empty() {
+            value["person_providers"] =
+                serde_json::to_value(&self.person_providers).unwrap_or(serde_json::Value::Null);
+        }
         value
     }
 
@@ -369,6 +376,41 @@ impl State {
                 return Err(format!(
                     "active host binding {binding_hash} has a revocation time"
                 ));
+            }
+        }
+        let mut default_provider: Option<&String> = None;
+        for (provider_id, provider) in &self.person_providers {
+            if provider.provider_id != *provider_id {
+                return Err(format!(
+                    "person provider map key {provider_id} does not match record id {}",
+                    provider.provider_id
+                ));
+            }
+            if provider.revision == 0 {
+                return Err(format!(
+                    "person provider {provider_id} revision must be at least 1"
+                ));
+            }
+            if provider
+                .valid_until
+                .is_some_and(|valid_until| valid_until <= provider.valid_from)
+            {
+                return Err(format!(
+                    "person provider {provider_id} valid_until must be after valid_from"
+                ));
+            }
+            if provider.is_default {
+                if let Some(previous) = default_provider {
+                    return Err(format!(
+                        "person providers {previous} and {provider_id} are both default"
+                    ));
+                }
+                if provider.state != PersonProviderState::Active {
+                    return Err(format!(
+                        "default person provider {provider_id} is not active"
+                    ));
+                }
+                default_provider = Some(provider_id);
             }
         }
         Ok(())

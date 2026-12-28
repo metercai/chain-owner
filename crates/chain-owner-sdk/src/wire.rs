@@ -2,8 +2,10 @@
 
 use chain_sdk::did_sdk::host::{HostBindingClaims, HostExecutionProof};
 use chain_sdk::did_sdk::{AuthorityDelegation, ServiceIdentityBinding};
-use chain_sdk::{AnchorType, BusinessType, ChainRole, ServiceKind};
+use chain_sdk::{AnchorProof, AnchorType, BusinessType, ChainRole, ServiceKind};
 use serde::{Deserialize, Serialize};
+
+use crate::types::PersonProviderInput;
 
 /// `POST /participants` body.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +138,53 @@ pub struct RegisterServiceBody {
 pub struct RegisterServiceRoleBindingBody {
     /// Host-grounded `ServiceIdentityBinding` credential (v2 claim shape).
     pub credential: ServiceIdentityBinding,
+}
+
+/// `POST /person-providers` body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterPersonProviderBody {
+    /// Stable provider identifier (canonical did:web ServiceID recommended).
+    pub provider_id: String,
+    /// Provider governance metadata.
+    #[serde(flatten)]
+    pub provider: PersonProviderInput,
+}
+
+/// `POST /person-providers/{provider_id}/update` body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdatePersonProviderBody {
+    /// Replacement provider governance metadata.
+    #[serde(flatten)]
+    pub provider: PersonProviderInput,
+    /// Optional compare-and-set revision. Required to match when the update changes state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+/// Body for Person Provider state changes and default selection.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PersonProviderRevisionBody {
+    /// Optional compare-and-set revision. Required to match when the command changes state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+/// `GET /person-providers/{provider_id}/attested?nonce=` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttestedPersonProvider {
+    /// Exact serialized `PersonProviderRecord` covered by `proof`.
+    pub provider_json: String,
+    /// Chain-owner record attestation over `provider_json`.
+    pub proof: AnchorProof,
+}
+
+/// `GET /person-providers/attested?nonce=` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttestedPersonProviderList {
+    /// Exact serialized JSON array of active `PersonProviderRecord` values covered by `proof`.
+    pub providers_json: String,
+    /// Chain-owner record attestation over `providers_json`.
+    pub proof: AnchorProof,
 }
 
 /// `POST /service-host-bindings/offer` body.

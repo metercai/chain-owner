@@ -218,6 +218,98 @@ pub struct ServiceRegistryRecord {
     pub role_bindings: Vec<ServiceRoleBinding>,
 }
 
+/// Person Provider Registry lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersonProviderState {
+    /// The provider is available when its validity window also contains `now`.
+    Active,
+    /// The provider is temporarily unavailable and can be activated again.
+    Suspended,
+    /// The provider is permanently revoked and cannot be activated again.
+    Revoked,
+}
+
+/// Governance-supplied metadata for one Person Provider Registry record.
+///
+/// The input deliberately has no Person fields: the registry stores Provider
+/// discovery/verification metadata only, never PersonID, addresses or person
+/// profile data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonProviderInput {
+    /// Human-readable provider display name (governance metadata only).
+    pub display_name: String,
+    /// ServiceID of the provider service identity.
+    pub service_id: String,
+    /// Full DID URL verification method that identifies the provider signing key.
+    pub verification_method: String,
+    /// Assurance values this provider can issue (for example `phase1-simple`).
+    pub assurance: Vec<String>,
+    /// Authentication/enrollment endpoint (absolute http(s) URL).
+    pub auth_endpoint: String,
+    /// Optional Provider-level authentication discovery metadata (JSON object).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_metadata: Option<serde_json::Value>,
+    /// Unix seconds from which the provider metadata is valid.
+    pub valid_from: u64,
+    /// Unix seconds after which the provider metadata is no longer valid;
+    /// `None` means no expiry.
+    pub valid_until: Option<u64>,
+}
+
+/// Chain-owner Person Provider Registry record.
+///
+/// This is a registry of available/default identity providers. It is **not** a
+/// Person ledger: it never stores PersonID, addresses or person profile data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonProviderRecord {
+    /// Stable provider identifier (a canonical did:web ServiceID is recommended).
+    pub provider_id: String,
+    /// Human-readable provider display name.
+    pub display_name: String,
+    /// ServiceID of the provider service identity.
+    pub service_id: String,
+    /// Full DID URL verification method that identifies the provider signing key.
+    pub verification_method: String,
+    /// Assurance values this provider supports.
+    pub assurance: Vec<String>,
+    /// Authentication/enrollment endpoint.
+    pub auth_endpoint: String,
+    /// Optional Provider-level authentication discovery metadata (JSON object).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_metadata: Option<serde_json::Value>,
+    /// Current lifecycle state.
+    pub state: PersonProviderState,
+    /// Whether this provider is the registry default (at most one record).
+    #[serde(rename = "default")]
+    pub is_default: bool,
+    /// Monotonic record revision, starting at 1.
+    pub revision: u64,
+    /// Unix seconds from which the record metadata is valid.
+    pub valid_from: u64,
+    /// Unix seconds after which the record metadata is no longer valid;
+    /// `None` means no expiry.
+    pub valid_until: Option<u64>,
+    /// Creation time (Unix seconds).
+    pub created_at: u64,
+    /// Last state-changing update time (Unix seconds).
+    pub updated_at: u64,
+}
+
+impl PersonProviderRecord {
+    /// Whether this provider is available at `now`.
+    ///
+    /// Availability requires `state == active` and a validity window containing
+    /// `now`. Consumers still decide provider trust separately: registry
+    /// availability is not a Service trust policy.
+    #[must_use]
+    pub fn is_active_at(&self, now: u64) -> bool {
+        self.state == PersonProviderState::Active
+            && now >= self.valid_from
+            && self.valid_until.is_none_or(|until| now <= until)
+    }
+}
+
 /// Public status of a chain-owner issued authority HostBinding record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostBindingStatus {

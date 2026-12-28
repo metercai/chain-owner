@@ -6,7 +6,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.8.0 · 2026-12-26 v8 baseline |
+| 版本 | v0.9.0 · 2026-12-28 v8 baseline |
 | 性质 | 规范（Normative） |
 | 权威 | 跨契约模型与判定规则以本文件为准；接口细节以对应支撑契约为准 |
 | 支撑契约 | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md)、[Centralized Chain Service](../CentralizedChain-Service-Contract.md)、[chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.zh-CN.md)、[did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md) |
@@ -22,8 +22,8 @@
 |---|---|---|
 | `did-sdk` | HostRuntime/HostContext、KeyVault 与 DidStore、DID/VC/VP/SD、HostKeyBinding、HostExecutionProof、HostKeyAgreement、Host 的 `host-trust-roots` 文档、`AnchorVerifier` | 链访问、issuer 授权、credentialStatus、did:web 网络解析 |
 | `chain-sdk` | 服务侧链读写、attested 原始证据读取、`ServiceSigner`、服务身份校验、VC/SD 编排 | 链主治理写操作、持久化治理状态 |
-| `chain-owner-sdk` | 链主治理规则、治理 proof、Service/ Participant HostBinding 管理接口 | HTTP、持久化、审计、进程生命周期 |
-| `chain-owner` 服务 | 权威状态、AnchorProof 记录证明、Service HostBinding 证明、SQLite/审计/快照 | VC 本体、Gateway/AIMail 私钥 |
+| `chain-owner-sdk` | 链主治理规则、治理 proof、Service/ Participant HostBinding 管理接口、Person Provider Registry 规则 | HTTP、持久化、审计、进程生命周期 |
+| `chain-owner` 服务 | 权威状态、AnchorProof 记录证明、Service HostBinding 证明、Person Provider Registry 状态/证据、SQLite/审计/快照 | VC 本体、Gateway/AIMail 私钥、Person profile |
 
 **信任假设。** chain-owner 服务、其 root 权限和 AnchorProof 签名密钥是可信前提；验证方还要信任自己 Host 的 HostKey 与由 Host 签名的
 `host-trust-roots` 文档。系统不是无信任假设的系统；链主服务被攻破会同时影响权威状态与证明根。
@@ -169,6 +169,12 @@ proof，精确匹配 `service_id`、`host_id` 与 `host_key_binding_hash`；③ 
 做授权。role binding 撤销、Service 撤销、HostBinding 撤销或 HostIdentityAnchor 失效都会使后续签名失败；不会自动使既有 anchor/VC
 失效，需要另行撤销或状态检查。
 
+### 5.1 Person Provider Registry（v0.9）
+
+chain-owner 的 **Person Provider Registry** 列出可用/默认身份 Provider。它不是 Person 账本，绝不保存 PersonID、地址、PersonIdentityCredential 或自然人 profile 数据。记录包含 `provider_id`（推荐 canonical did:web ServiceID）、`display_name`、`service_id`、`verification_method`、`assurance` 列表、`auth_endpoint`/`auth_metadata`、`state`（`active|suspended|revoked`）、至多一个的 `default` 标志、`revision`、`valid_from`/`valid_until` 与 `created_at`/`updated_at`。root/ChainOwner 治理负责注册、更新、暂停、激活、撤销与设置默认。公开读取只列出有效窗口内的 active Provider、返回 active 默认或按 id 查询；attested 读取使用 `PersonProviderAttestation-v1`/`PersonProviderListAttestation-v1`，并须用验证方自己的 AnchorProof roots 校验。suspended、revoked 或已过有效期的 Provider 不可用。
+
+Registry 可用不等于 Service 信任。Service 验证 PersonIdentityCredential 时独立执行自己的 `accepted_provider_ids` 与 `minimum_assurance`，并检查 Provider、assurance、当前 anchor/credential 状态与自身策略。App 可以在 Service 接受的 active Provider 中自选；默认只是初始预选建议，不是强制选择。
+
 ## 6. Host 身份、Host 当前性与 HostLicense v2
 
 ### 6.1 Host 身份
@@ -232,7 +238,7 @@ Provider Credential，加密不改变其类型。只有 v2 格式可用，HostLi
 
 - **root** 是 active `ChainOwner` Participant 的 Role，且其 operator 等于 chain-owner 配置的
   `[service].root_controller`。root 负责参与者、anchor type、domain、operator/controller 轮换与 service registry
-  治理。**platform authority** 是 root 以 `AuthorityDelegation` v2 `platform_record` 批准的 operator，按
+  治理，包括仅 root 可写的 Person Provider Registry。**platform authority** 是 root 以 `AuthorityDelegation` v2 `platform_record` 批准的 operator，按
   `service_kind`/`scope_id` 限定在 service registry 的特定操作；审批和每次使用都要求 delegate participant 的 Participant
   HostBinding 仍 active。该 `platform_record` 无内嵌过期，当前没有公开的 deactivate/inactive 路由；HostBinding
   撤销会禁用其平台操作。AuthorityDelegation v2 只用于 service registry 平台授权，不是 HostLicense 的授权链。
@@ -241,14 +247,14 @@ Provider Credential，加密不改变其类型。只有 v2 格式可用，HostLi
   记录证明。`[host]` 的 Host main 用自己的 HostKey 签 HostExecutionProof，是另一个 key/角色；当前 dev/test 下
   `[host_bindings].enabled` 时 anchor proof signer 也可作为 Service/Participant HostBinding 的 authority
   signer，但 proof domain 分离。
-- chain-owner 是单实例 SQLite 服务，维护 host_bindings、idempotency、service authority/state 等权威状态；快照签名为
+- chain-owner 是单实例 SQLite 服务，维护 host_bindings、person_providers、idempotency、service authority/state 等权威状态；快照签名为
   `chain-owner-snapshot/3`，restore 只接受当前 signer，且有单调 floor；没有多实例、HA、链节点或事件回放。admin bearer token 只用于
   snapshot/restore 与 `/platform/service-role-bindings` bootstrap，不是 Participant 身份。服务不保存 VC 本体。
 - `chain-owner-sdk` 的 `GovernanceRules`/`AuthorizedEmbedded` 可在 host 内嵌运行，但 host
   必须自己提供认证、持久化、事务、审计、durable `consume_proof` 与 did:web resolver。Mock 后端只用于测试，不是生产 authority。
 - 链写请求使用 v2 签名（`ChainOwnerRequest-v2`），绑定 method、path/query、op、timestamp、nonce 与 canonical
   body；timestamp ±300 秒，nonce 持久化消费防重放。读取除特定管理面外公开，但公开读取不等于已证明；所有安全决策必须再走 §4 的验证。服务权限：anchor 写入要求
-  active Issuer/ChainOwner；root 操作要求 root；service registry 操作由 root 或匹配的 platform authority 执行。
+  active Issuer/ChainOwner；root 操作要求 root；service registry 操作由 root 或匹配的 platform authority 执行；Person Provider Registry 写入要求 root/ChainOwner。
 
 ## 8. 端到端原则与检查表
 
@@ -275,7 +281,7 @@ Host roots 经 `AnchorVerifier` 验证 → Gateway 签发并内联交付 EmailBi
 - [Centralized Chain Service Contract](../CentralizedChain-Service-Contract.md) — 链主权威状态、HTTP/WS
   线协议、权限、记录证明与快照。
 - [ChainOwnerSdk Interface Contract](../ChainOwnerSdk-Interface-Contract.md) — 治理 proof、Service
-  Registry 与 HostBinding 管理面。
+  Registry、HostBinding 与 Person Provider Registry 管理面。
 - [chain-sdk Interface
   Contract](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.zh-CN.md) —
   服务侧链能力、ServiceSigner、attested 读取与 VC/SD 编排。

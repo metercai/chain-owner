@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chain_owner_sdk::{
     AnchorType, ChainOwnerConfig, ChainOwnerError, ChainOwnerSdk, ChainRole, HostBindingStatus,
-    build_centralized_chain_owner_sdk_with_vault,
+    PersonProviderInput, build_centralized_chain_owner_sdk_with_vault,
 };
 use chain_sdk::did_sdk::host::{
     HOST_BINDING_ACCEPT_PURPOSE, HOST_BINDING_ISSUE_PURPOSE, HOST_EXECUTION_PROOF_PROFILE,
@@ -591,4 +591,301 @@ async fn participant_host_binding_authority_requests_are_signed_and_parsed() {
         .find(|request| request.url.path() == revoke_path)
         .unwrap();
     verify_request(revoke_request, &public, "revoke_participant_host_binding");
+}
+
+fn sample_person_provider_record(
+    provider_id: &str,
+    revision: u64,
+    state: &str,
+    is_default: bool,
+) -> serde_json::Value {
+    json!({
+        "provider_id": provider_id,
+        "display_name": "Simple Person Identity Provider",
+        "service_id": "did:web:provider.example.com",
+        "verification_method": "did:web:provider.example.com#person-issuer",
+        "assurance": ["phase1-simple"],
+        "auth_endpoint": "https://provider.example.com/person/enroll",
+        "auth_metadata": {"protocol": "simple-enrollment-v1"},
+        "state": state,
+        "default": is_default,
+        "revision": revision,
+        "valid_from": 1,
+        "valid_until": null,
+        "created_at": 1,
+        "updated_at": revision
+    })
+}
+
+#[tokio::test]
+async fn person_provider_registry_uses_signed_person_provider_routes() {
+    let server = MockServer::start().await;
+    mount_owner(&server).await;
+    let provider_id = "did:web:provider.example.com";
+    for (suffix, operation, response) in [
+        (
+            "",
+            "register_person_provider",
+            (
+                201,
+                sample_person_provider_record(provider_id, 1, "active", false),
+            ),
+        ),
+        (
+            "/update",
+            "update_person_provider",
+            (
+                200,
+                sample_person_provider_record(provider_id, 2, "active", false),
+            ),
+        ),
+        (
+            "/suspend",
+            "suspend_person_provider",
+            (
+                200,
+                sample_person_provider_record(provider_id, 3, "suspended", false),
+            ),
+        ),
+        (
+            "/activate",
+            "activate_person_provider",
+            (
+                200,
+                sample_person_provider_record(provider_id, 4, "active", false),
+            ),
+        ),
+        (
+            "/default",
+            "set_default_person_provider",
+            (
+                200,
+                sample_person_provider_record(provider_id, 5, "active", true),
+            ),
+        ),
+        (
+            "/revoke",
+            "revoke_person_provider",
+            (
+                200,
+                sample_person_provider_record(provider_id, 6, "revoked", false),
+            ),
+        ),
+    ] {
+        let request_path = if suffix.is_empty() {
+            "/person-providers".to_string()
+        } else {
+            format!("/person-providers/{provider_id}{suffix}")
+        };
+        Mock::given(method("POST"))
+            .and(path(request_path))
+            .and(header("x-chain-op", operation))
+            .respond_with(ResponseTemplate::new(response.0 as u16).set_body_json(response.1))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/person-providers"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            sample_person_provider_record(provider_id, 5, "active", true)
+        ])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/person-providers/{provider_id}")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(sample_person_provider_record(
+                provider_id,
+                5,
+                "active",
+                true,
+            )),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/person-providers/default"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(sample_person_provider_record(
+                provider_id,
+                5,
+                "active",
+                true,
+            )),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (sdk, _, public) = sdk(&server).await;
+    let input = PersonProviderInput {
+        display_name: "Simple Person Identity Provider".into(),
+        service_id: "did:web:provider.example.com".into(),
+        verification_method: "did:web:provider.example.com#person-issuer".into(),
+        assurance: vec!["phase1-simple".into()],
+        auth_endpoint: "https://provider.example.com/person/enroll".into(),
+        auth_metadata: Some(json!({"protocol": "simple-enrollment-v1"})),
+        valid_from: 1,
+        valid_until: None,
+    };
+    assert_eq!(
+        sdk.register_person_provider(provider_id, &input)
+            .await
+            .unwrap()
+            .revision,
+        1
+    );
+    assert_eq!(
+        sdk.update_person_provider(provider_id, &input, Some(1))
+            .await
+            .unwrap()
+            .revision,
+        2
+    );
+    assert_eq!(
+        sdk.suspend_person_provider(provider_id, Some(2))
+            .await
+            .unwrap()
+            .state,
+        chain_owner_sdk::PersonProviderState::Suspended
+    );
+    assert_eq!(
+        sdk.activate_person_provider(provider_id, Some(3))
+            .await
+            .unwrap()
+            .state,
+        chain_owner_sdk::PersonProviderState::Active
+    );
+    assert!(
+        sdk.set_default_person_provider(provider_id, Some(4))
+            .await
+            .unwrap()
+            .is_default
+    );
+    assert_eq!(
+        sdk.revoke_person_provider(provider_id, Some(5))
+            .await
+            .unwrap()
+            .state,
+        chain_owner_sdk::PersonProviderState::Revoked
+    );
+    assert_eq!(sdk.person_providers().await.unwrap().len(), 1);
+    assert_eq!(
+        sdk.person_provider(provider_id).await.unwrap().provider_id,
+        provider_id
+    );
+    assert_eq!(
+        sdk.default_person_provider()
+            .await
+            .unwrap()
+            .unwrap()
+            .provider_id,
+        provider_id
+    );
+
+    let requests = server.received_requests().await.unwrap();
+    let register_request = requests
+        .iter()
+        .find(|request| {
+            request.method == wiremock::http::Method::POST
+                && request.url.path() == "/person-providers"
+        })
+        .unwrap();
+    let body = verify_request(register_request, &public, "register_person_provider");
+    assert_eq!(body["provider_id"], provider_id);
+    assert_eq!(body["display_name"], "Simple Person Identity Provider");
+    assert_eq!(body["assurance"], json!(["phase1-simple"]));
+    assert_eq!(body["auth_metadata"]["protocol"], "simple-enrollment-v1");
+    assert!(body.get("provider").is_none());
+
+    for (suffix, operation, expected_revision) in [
+        ("/update", "update_person_provider", 1),
+        ("/suspend", "suspend_person_provider", 2),
+        ("/activate", "activate_person_provider", 3),
+        ("/default", "set_default_person_provider", 4),
+        ("/revoke", "revoke_person_provider", 5),
+    ] {
+        let request = requests
+            .iter()
+            .find(|request| {
+                request.method == wiremock::http::Method::POST
+                    && request.url.path() == format!("/person-providers/{provider_id}{suffix}")
+            })
+            .unwrap();
+        let body = verify_request(request, &public, operation);
+        assert_eq!(body["expected_revision"], expected_revision);
+        if suffix == "/update" {
+            assert_eq!(body["display_name"], "Simple Person Identity Provider");
+        }
+    }
+}
+
+#[tokio::test]
+async fn person_provider_registry_reads_and_errors_are_mapped() {
+    let server = MockServer::start().await;
+    mount_owner(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/person-providers/default"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "code": "PERSON_PROVIDER_DEFAULT_NOT_FOUND",
+            "message": "no active default person provider is set"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/person-providers/missing"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "code": "PERSON_PROVIDER_NOT_FOUND",
+            "message": "person provider missing not found"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/person-providers/did:web:provider.example.com/update",
+        ))
+        .respond_with(ResponseTemplate::new(409).set_body_json(json!({
+            "code": "PERSON_PROVIDER_REVISION_CONFLICT",
+            "message": "expected revision 1, current revision 2"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (sdk, _, _) = sdk(&server).await;
+    assert!(sdk.default_person_provider().await.unwrap().is_none());
+    let error = sdk.person_provider("missing").await.unwrap_err();
+    match error {
+        ChainOwnerError::Service { status, code, .. } => {
+            assert_eq!(status, 404);
+            assert_eq!(code, "PERSON_PROVIDER_NOT_FOUND");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    let input = PersonProviderInput {
+        display_name: "Simple Person Identity Provider".into(),
+        service_id: "did:web:provider.example.com".into(),
+        verification_method: "did:web:provider.example.com#person-issuer".into(),
+        assurance: vec!["phase1-simple".into()],
+        auth_endpoint: "https://provider.example.com/person/enroll".into(),
+        auth_metadata: None,
+        valid_from: 1,
+        valid_until: None,
+    };
+    let error = sdk
+        .update_person_provider("did:web:provider.example.com", &input, Some(1))
+        .await
+        .unwrap_err();
+    match error {
+        ChainOwnerError::Service { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(code, "PERSON_PROVIDER_REVISION_CONFLICT");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
 }

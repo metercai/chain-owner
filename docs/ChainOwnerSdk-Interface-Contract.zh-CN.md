@@ -1,24 +1,25 @@
-# ChainOwnerSdk 接口契约（ChainOwnerSdk Interface Contract，v0.8.0）
+# ChainOwnerSdk 接口契约（ChainOwnerSdk Interface Contract，v0.9.0）
 
 > 语言 / Language: 中文 | [English](ChainOwnerSdk-Interface-Contract.md)
 
 | 项 | 值 |
 |---|---|
-| 包 | `chain-owner-sdk` v0.8.0 |
+| 包 | `chain-owner-sdk` v0.9.0 |
 | 位置 | 构建在 `chain-sdk` 之上的治理库；由 host 服务嵌入 |
 | 依赖 | `chain-sdk` v0.8.0；`did-sdk` v0.8.0（包括 `keyvault-core`）只经 chain-sdk re-export 到达 |
 | 形态 | 库 crate；没有 binary、runtime、HTTP server 或数据库 |
 | 信任模型 | [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) 是跨契约概念的 lead；本契约对 chain-owner-sdk 接口有权威 |
-| 基线 | v0.8.0，2026-12-26 |
+| 基线 | v0.9.0，2026-12-28 |
 
 `chain-owner-sdk` 是链主的治理库。它包裹一个固定为 `Issuer` 角色的 `Arc<dyn ChainSdk>`，增加参与者治理、anchor type
 注册、operator/controller 轮换、委托锚定、service-registry 治理与 governance-proof 校验。它不拥有 anchor proof 签名者、HTTP
 传输、持久化、审计、快照或 VC 钱包。`OwnerKeys` 只有 chain-account key 与 participant assertion key。
+v0.9 增加 `PersonProviderRegistryAdmin` 治理/读取接口及其纯 registry 规则。该 registry 只登记 Provider 元数据，不是 Person 账本。
 
 ## 1. 位置与边界
 
 - **owner 规则与 proof** 在本库中：参与者注册/停用、authorized domain、anchor type、operator 轮换、强制 controller-DID
-  轮换、委托锚定，以及 ServiceRegistryAdmin 接口。
+  轮换、委托锚定、ServiceRegistryAdmin 接口与 PersonProviderRegistryAdmin 接口。Person Provider 的纯校验、revision、default 与生命周期规则位于 `person_provider`。
 - **链操作** 通过所包裹的 `chain-sdk` 进行：anchor、participant、DID、event 与 participant assertion。
 - **Host/服务接口** 属于 centralized service 契约：路由、请求签名校验、root/platform 权限检查、审计、SQLite state、snapshot 与
   event。
@@ -32,7 +33,7 @@ chain-sdk Mock state 持久化，也不是生产 authority。只有 Centralized 
 ### 2.1 Standalone 治理：`ChainOwnerSdk`
 
 `build_chain_owner_sdk(config)` 返回 `Arc<dyn ChainOwnerSdk>`。`ChainOwnerSdk` 的 supertrait 是
-`ServiceRegistryAdmin`。在 `Centralized` 模式下，治理调用是 owner 签名的 HTTP 请求（SDK 不实现服务端）；所包裹的 chain-sdk
+`ServiceRegistryAdmin` 与 `PersonProviderRegistryAdmin`。在 `Centralized` 模式下，治理调用是 owner 签名的 HTTP 请求（SDK 不实现服务端）；所包裹的 chain-sdk
 Centralized client 处理读取与 self anchor。
 
 `ChainOwnerSdk`
@@ -46,6 +47,15 @@ host_acceptance)`、`service_host_binding_status`、`revoke_service_host_binding
 host_id,
 initial_host_key_binding_hash)`、`issue_participant_host_binding`、`participant_host_binding_status`、`revoke_participant_host_binding`。HostBinding
 offer 只接受 subject、HostID 与 `initial_host_key_binding_hash`；HostID 是一个固定的 did:key，HostKeyBinding 是单条。
+
+`PersonProviderRegistryAdmin` 方法：`register_person_provider(provider_id, &PersonProviderInput)`、
+`update_person_provider(provider_id, &PersonProviderInput, expected_revision)`、
+`suspend_person_provider(provider_id, expected_revision)`、`activate_person_provider(provider_id, expected_revision)`、
+`revoke_person_provider(provider_id, expected_revision)`、`set_default_person_provider(provider_id, expected_revision)`、
+`person_providers()`、`person_provider(provider_id)` 与 `default_person_provider()`。`PersonProviderInput` 是
+`{display_name, service_id, verification_method, assurance, auth_endpoint, auth_metadata?, valid_from, valid_until}`。
+`PersonProviderRecord` 另含 `{state, default, revision, created_at, updated_at}`，且绝不包含 PersonID、地址或 profile 数据；`default` 是
+`is_default` 标志的 JSON 名。`PersonProviderState` 是 `active|suspended|revoked`。
 
 `ServiceRegistryRecord` 包含 `service_id`、可选 `service_name`、`service_kind`、`state` 与
 `role_bindings`。`ServiceAuthorityRecord` 包含
@@ -80,8 +90,7 @@ mode（`mock`/`centralized`）、`owner`、`key_vault`、`did_vc_storage_path`�
 只来自验证方 Host 签名的 `host-trust-roots` 文档。
 
 `ChainOwnerError` 包含 `ChainSdk`、`Service {status, code,
-message}`、`NotChainOwner`、`InvalidDidSignature`、`DidWebResolution`、`InvalidOperatorSignature`、`InvalidDelegationSignature`、`InvalidAuthorityDelegation`、`IssuerNotAuthorizedForVcType`、`ParticipantAlreadyExists`、`KeyNamespaceViolation`、`InvalidArgument`、`OwnerIdentityMismatch`、`OwnerNotRegistered`、`ParticipantIdMismatch`、`InvalidProof`、`ProofExpired`、`ProofReplay`、`BindingIdReplay`、`InvalidServiceRoleBinding`、`Unsupported`、`ConfigError`、`SigningFailed`
-与 `UserRejected`。Centralized 后端将已知服务 error code 映射到这些 variant；未知 code 成为 `Service`。默认 proof 时钟偏差是
+message}`、`NotChainOwner`、`InvalidDidSignature`、`DidWebResolution`、`InvalidOperatorSignature`、`InvalidDelegationSignature`、`InvalidAuthorityDelegation`、`IssuerNotAuthorizedForVcType`、`ParticipantAlreadyExists`、`KeyNamespaceViolation`、`InvalidArgument`、`OwnerIdentityMismatch`、`OwnerNotRegistered`、`ParticipantIdMismatch`、`InvalidProof`、`ProofExpired`、`ProofReplay`、`BindingIdReplay`、`InvalidServiceRoleBinding`、`Unsupported`、`ConfigError`、`SigningFailed`、`PersonProvider {status, code, message}` 与 `UserRejected`。Centralized 后端将已知服务 error code 映射到这些 variant；未知 code 成为 `Service`。默认 proof 时钟偏差是
 300 秒。
 
 ## 4. 治理规则
@@ -178,6 +187,17 @@ participant HostBinding state。Centralized 服务跨 service 与重启持久、
 `AnchorProofRoots` 与 did-sdk 校验的 chain-sdk `service_identity_attested`，或者用 `ServiceSigner`（它每次签名都要求
 trust roots、expected authority、正数 minimum epoch 与 HostRef）。两份外部契约定义 `ServiceIdentityBinding` 与
 ServiceSigner 的线格式。
+
+### 5.1 Person Provider Registry（v0.9）
+
+Person Provider Registry 是 chain-owner 的可用/默认身份 Provider 列表。它**不是** Person 账本，不保存 PersonID、地址、PersonIdentityCredential 或 profile 数据。Service 信任保持独立：`accepted_provider_ids`/`minimum_assurance` 属于 Service 策略，并非由 registry 成员关系或 default 标志推导而来。共享纯规则位于 `chain_owner_sdk::person_provider`；Mock 后端与 centralized service transition 层调用同一组规则。
+
+- `provider_id` 是稳定标识：推荐 canonical bare did:web ServiceID；其他形式为 1..=128 个 ASCII 字母/数字，中间可有 `.`、`_` 或 `-`（静态段 `default` 与 `attested` 保留）。`service_id` 是 canonical bare did:web ServiceID。`verification_method` 是该 `service_id` 下的完整 DID URL。`display_name` 为 1..=128 个去除首尾空白后的字符；`assurance` 为 1..=16 个不同值（排序规范化）；`auth_endpoint` 为绝对 http(s) URL，最多 2048 字节；可选 `auth_metadata` 是 Provider 级 JSON object，最多 4096 序列化字节；`valid_until`（若提供）必须大于 `valid_from`。校验失败为 `INVALID_PERSON_PROVIDER`。
+- 注册创建 `state=active`、`default=false`、`revision=1` 与 `created_at=updated_at=block_time`。重复的 `provider_id`（含 revoked）为 `PERSON_PROVIDER_ALREADY_EXISTS`；provider 标识永不复用。
+- `revision` 从 1 开始，每次改变 state 的写入递增 1。`update` 替换元数据，绝不改变 `provider_id` 或 `state`；`suspend`/`activate` 在 active 与 suspended 之间切换；`revoke` 是终态；`set_default` 要求 provider active 且位于有效期窗口内，并清除之前的 default。suspend/revoke 清除 default 标志；update 若因有效期窗口使 default 不再 active，也会清除它。至多一条记录是 default。
+- 所有写方法都接受可选 `expected_revision`。它是 compare-and-set：对于会改变 state 的写入，若提供则必须等于当前 revision，否则 `PERSON_PROVIDER_REVISION_CONFLICT`。与当前元数据完全相同的 update，以及已处于目标状态的 lifecycle/default 命令，是未变 no-op：revision 与 `updated_at` 不变，不校验 `expected_revision`，Centralized service 不持久化、不写 audit、不发 event、也不消费 request nonce。
+- `person_providers()` 只列出当前处于有效窗口内的 active 记录。`person_provider(id)` 返回任意状态。`default_person_provider()` 只在 active default 存在时返回 `Some`（Centralized 后端把 404 `PERSON_PROVIDER_DEFAULT_NOT_FOUND` 映射为 `None`）。这些 SDK 读取是无签名 discovery；消费者必须使用 Centralized attestation 端点（`PersonProviderAttestation-v1`、`PersonProviderListAttestation-v1`）及 chain-sdk/chain-owner evidence 路径，并用自己的 AnchorProof trust root 校验。本 crate 不增加 attestation 校验。
+- Centralized 模式下每个写请求都经 root/ChainOwner 签名并由服务强制校验；state、audit、snapshots 与不变量持久化。Mock 模式下 registry 位于进程内（不随 chain-sdk Mock state 持久化），配置的 owner 作为调用方，应用相同的纯校验/revision/default 规则。
 
 ## 6. 线编码与限制
 
