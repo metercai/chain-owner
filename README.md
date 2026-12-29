@@ -114,3 +114,11 @@ cp configs/chain-owner-sdk.toml.example configs/chain-owner-sdk.toml
 ## 许可
 
 Apache-2.0，见 [`LICENSE`](LICENSE)。
+
+## Phase-1 issuance governance and taxonomy
+
+- Anchor issuance now evaluates the versioned `IssuancePolicy` layer
+  (`services/centralized-chain/src/issuance_policy.rs` plus the root governance transitions in
+  `transition/issuance_policies.rs`). EmailBinding v1 is structural-only and does not use
+  `authorized_domains`; DomainControl v1 keeps the domain allowlist. See the central-service
+  contract §4.1.1 and `docs/CredentialKind-Taxonomy.md`.

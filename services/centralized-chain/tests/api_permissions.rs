@@ -1340,13 +1340,14 @@ async fn request_nonce_replay_is_rejected() {
 async fn failed_request_does_not_consume_request_nonce() {
     let fixture = fixture().await;
     register_anchor_type(&fixture, "EmailBinding").await;
+    register_anchor_type(&fixture, "DomainControl").await;
     let timestamp = chain_sdk::request_auth::current_request_timestamp();
     let nonce = chain_sdk::request_auth::generate_request_nonce().unwrap();
     let invalid = json!({
-        "anchor_type": {"kind": "EmailBinding"},
+        "anchor_type": {"kind": "DomainControl"},
         "payload_hash": "blake2b:aa",
         "valid_until": 0,
-        "subject": {"kind": "Email", "value": "alice@other.example.com"},
+        "subject": {"kind": "Domain", "value": "other.example.com"},
         "service_id": DEFAULT_SERVICE_ID
     });
     let signature = sign_request(
@@ -1639,20 +1640,38 @@ async fn metrics(base: &str) -> String {
 }
 
 #[tokio::test]
-async fn create_anchor_rejects_unauthorized_subject_domain() {
+async fn domain_control_rejects_unauthorized_subject_domain() {
     let fixture = fixture().await;
-    register_anchor_type(&fixture, "EmailBinding").await;
+    register_anchor_type(&fixture, "DomainControl").await;
     let body = json!({
-        "anchor_type": {"kind": "EmailBinding"},
+        "anchor_type": {"kind": "DomainControl"},
         "payload_hash": "blake2b:aa",
         "valid_until": 0,
-        "subject": {"kind": "Email", "value": "alice@other.example.com"},
+        "subject": {"kind": "Domain", "value": "other.example.com"},
         "service_id": DEFAULT_SERVICE_ID
     });
     let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
     assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
     let value: Value = response.json().await.unwrap();
     assert_eq!(value["code"], "DOMAIN_NOT_AUTHORIZED");
+
+    // The DomainControl v1 policy still permits the issuer's authorized domain.
+    let allowed = json!({
+        "anchor_type": {"kind": "DomainControl"},
+        "payload_hash": "blake2b:aa",
+        "valid_until": 0,
+        "subject": {"kind": "Domain", "value": "issuer.example.com"},
+        "service_id": DEFAULT_SERVICE_ID
+    });
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        allowed,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
 }
 
 #[tokio::test]
@@ -1791,6 +1810,7 @@ async fn idempotent_create_anchor_replays_without_state_or_audit_changes() {
 async fn idempotent_create_anchor_rejects_conflicts_and_invalid_keys() {
     let fixture = fixture().await;
     register_anchor_type(&fixture, "EmailBinding").await;
+    register_anchor_type(&fixture, "DomainControl").await;
     let response = post(
         &fixture,
         &fixture.issuer,
@@ -1832,10 +1852,10 @@ async fn idempotent_create_anchor_rejects_conflicts_and_invalid_keys() {
 
     // A rejected request must not consume the key.
     let unauthorized = json!({
-        "anchor_type": {"kind": "EmailBinding"},
+        "anchor_type": {"kind": "DomainControl"},
         "payload_hash": "blake2b:aa",
         "valid_until": 0,
-        "subject": {"kind": "Email", "value": "alice@other.example.com"},
+        "subject": {"kind": "Domain", "value": "other.example.com"},
         "idempotency_key": "retry-after-failure",
         "service_id": DEFAULT_SERVICE_ID
     });
@@ -5324,4 +5344,205 @@ async fn person_provider_concurrent_default_and_revision_are_serialized() {
         1,
         "{statuses:?}"
     );
+}
+
+#[tokio::test]
+async fn email_binding_v1_accepts_qq_domain_without_authorized_domain() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let participant: Value = reqwest::get(format!("{}/participants/1", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        participant["authorized_domains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|domain| domain != "qq.com")
+    );
+    let body = json!({
+        "anchor_type": {"kind": "EmailBinding"},
+        "payload_hash": "blake2b:aa",
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "alice@qq.com"},
+        "service_id": DEFAULT_SERVICE_ID
+    });
+    let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let anchor_id = response.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let anchor: Value = reqwest::get(format!("{}/anchors/{anchor_id}", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(anchor["anchor_type"]["kind"], "EmailBinding");
+    assert_eq!(anchor["subject"]["value"], "alice@qq.com");
+
+    let listing: Value = reqwest::get(format!("{}/issuance-policies", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let email_policy = listing["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|definition| {
+            definition["policy_id"] == "email-binding-structural" && definition["version"] == 1
+        })
+        .unwrap();
+    assert_eq!(email_policy["rule"]["kind"], "email_binding_structural");
+    assert_eq!(
+        listing["active"]["EmailBinding"]["policy_id"],
+        "email-binding-structural"
+    );
+    assert_eq!(listing["active"]["EmailBinding"]["enabled"], true);
+}
+
+#[tokio::test]
+async fn issuance_policy_v2_can_cap_validity_and_disable_fails_closed() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let cap = now + 3600;
+    let v2 = json!({
+        "policy_id": "email-binding-structural",
+        "version": 2,
+        "anchor_type": {"kind": "EmailBinding"},
+        "description": "v2 structural policy with a validity cap",
+        "rule": {"kind": "email_binding_structural"},
+        "max_valid_until": cap
+    });
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_issuance_policy",
+        "/issuance-policies",
+        v2.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "register_issuance_policy",
+        "/issuance-policies",
+        v2,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "ISSUANCE_POLICY_ALREADY_EXISTS");
+
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "activate_issuance_policy",
+        "/issuance-policies/activate",
+        json!({
+            "anchor_type": {"kind": "EmailBinding"},
+            "policy_id": "email-binding-structural",
+            "version": 2
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let body = json!({
+        "anchor_type": {"kind": "EmailBinding"},
+        "payload_hash": "blake2b:aa",
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "capped@qq.com"},
+        "service_id": DEFAULT_SERVICE_ID
+    });
+    let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let anchor_id = response.json::<Value>().await.unwrap()["anchor_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let anchor: Value = reqwest::get(format!("{}/anchors/{anchor_id}", fixture.base))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(anchor["valid_until"], cap);
+
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "disable_issuance_policy",
+        "/issuance-policies/disable",
+        json!({"anchor_type": {"kind": "EmailBinding"}}),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body = json!({
+        "anchor_type": {"kind": "EmailBinding"},
+        "payload_hash": "blake2b:bb",
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "blocked@qq.com"},
+        "service_id": DEFAULT_SERVICE_ID
+    });
+    let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "ISSUANCE_POLICY_DISABLED");
+
+    // Re-activating the immutable v1 definition restores structural-only issue.
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "activate_issuance_policy",
+        "/issuance-policies/activate",
+        json!({
+            "anchor_type": {"kind": "EmailBinding"},
+            "policy_id": "email-binding-structural",
+            "version": 1
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body = json!({
+        "anchor_type": {"kind": "EmailBinding"},
+        "payload_hash": "blake2b:cc",
+        "valid_until": 0,
+        "subject": {"kind": "Email", "value": "restored@qq.com"},
+        "service_id": DEFAULT_SERVICE_ID
+    });
+    let response = post(&fixture, &fixture.issuer, "create_anchor", "/anchors", body).await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn activating_unknown_issuance_policy_fails_closed() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "EmailBinding").await;
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "activate_issuance_policy",
+        "/issuance-policies/activate",
+        json!({
+            "anchor_type": {"kind": "EmailBinding"},
+            "policy_id": "no-such-policy",
+            "version": 77
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "ISSUANCE_POLICY_NOT_FOUND");
 }

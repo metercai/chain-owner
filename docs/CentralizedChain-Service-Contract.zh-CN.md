@@ -92,7 +92,7 @@ Bearer <admin token>`（未配置 token 为 503，缺失/错误为 401）。
 签名的 operation 名：anchor 为
 `create_anchor`、`revoke_anchor`、`renew_anchor`、`register_host_identity_anchor`；participant 为
 `register_participant`、`deactivate_participant`、`update_authorized_domains`、`update_controller_did`、`update_operator`、`force_update_controller_did`；type
-为 `register_anchor_type`、`register_business_type`；delegation 为 `submit_delegated_anchor`；DID 为
+为 `register_anchor_type`、`register_business_type`、`register_issuance_policy`、`activate_issuance_policy`、`disable_issuance_policy`；delegation 为 `submit_delegated_anchor`；DID 为
 `create_did`、`update_did`、`delete_did`；service registry 为
 `approve_platform_authority`、`register_service`、`register_service_role_binding`、`revoke_service_role_binding`、`revoke_service`；Service
 HostBinding 为
@@ -126,8 +126,7 @@ HostBinding 为
   永久）。可选：`issuer_did`（若提供，必须等于签名者的 controller
   DID）、`subject`、`public_payload`、`service_id`、`profile`、`issuer_host`（HostRef）、`issuer_host_proof`、`subject_host`、`idempotency_key`。anchor
   type 必须已注册。`HostIdentityAnchor` 专用于其独立端点。`IssuedVc` 是 opt-in extension。
-- `EmailBinding` 与 `DomainControl` 要求 subject 和 `service_id`；subject 的 domain 必须与签名者的
-  `authorized_domains` 匹配，否则 403 `DOMAIN_NOT_AUTHORIZED`。带 `service_id` 时，该 service 必须 active，且必须有
+- `EmailBinding` 与 `DomainControl` 要求 subject 和 `service_id`。subject 形状是核心结构检查（EmailBinding 需 `Email` 且 local/domain 非空，DomainControl 需非空 `Domain`）。domain 白名单不是核心检查，由当前 issuance policy 决定：内置 v1 的 EmailBinding 仅结构校验、完全不使用 `authorized_domains`；DomainControl 仍要求 subject domain 在 issuer 的 `authorized_domains` 中，否则 403 `DOMAIN_NOT_AUTHORIZED`。带 `service_id` 时，该 service 必须 active，且必须有
   scope 非空的 active issuer `ServiceRoleBinding`。EmailBinding anchor 按 canonical Email 全局归属：若另一条 live
   anchor 的 `service_id` 不同，创建/续期返回 409 `ADDRESS_ISSUER_CONFLICT`。同一 service 的多个 live anchor
   允许。revoked/expired anchor 不阻塞新 owner；另一 service 取得归属后，已过期 anchor 不能续期。
@@ -143,6 +142,20 @@ HostBinding 为
   的信任。消费者通过 AnchorVerifier claim registry 校验。
 - `GET /anchors` 是 subject projection 而非枚举。Anchor 地址为 `0x` + 64 位小写 hex，来自
   `next_anchor_seq`；participant id 单调递增且不复用。
+
+### 4.1.1 版本化 issuance policies（root 治理）
+
+每个 `(policy_id, version)` 是不可变定义，定义带 anchor-type scope。`GET /issuance-policies`
+列出有效定义和每个 anchor type 的 active binding；旧 state snapshot 无该可选字段时使用内置
+v1 默认值（state hash 不变）。内置 v1：`email-binding-structural@1` 仅校验 Email subject
+形状，不检查 `authorized_domains`；`domain-control-authorized-domains@1` 保留
+`authorized_domains` 检查。`POST /issuance-policies`（root signed op
+`register_issuance_policy`）添加定义，`POST /issuance-policies/activate`
+（`activate_issuance_policy`）激活已有定义，`POST /issuance-policies/disable`
+（`disable_issuance_policy`）禁用当前绑定并 fail closed。未知 active policy/version、
+scope 不匹配或禁用绑定都会拒绝 issuance。定义可带 `max_valid_until`（绝对上限，有效
+valid_until 取 cap）；可选 `required_issuer_roles` / `required_issuer_business_types` /
+`required_attributes` 是 issuer/attribute policy 扩展点。完整字段与错误码见英文契约 §4.1.1。
 
 ### 4.2 Participants 与 types
 

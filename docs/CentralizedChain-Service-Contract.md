@@ -117,7 +117,7 @@ stated; only `/snapshot`, `/restore` and `/platform/service-role-bindings` requi
 Signed operation names: anchors `create_anchor`, `revoke_anchor`, `renew_anchor`,
 `register_host_identity_anchor`; participants `register_participant`, `deactivate_participant`,
 `update_authorized_domains`, `update_controller_did`, `update_operator`,
-`force_update_controller_did`; types `register_anchor_type`, `register_business_type`;
+`force_update_controller_did`; types `register_anchor_type`, `register_business_type`, `register_issuance_policy`, `activate_issuance_policy`, `disable_issuance_policy`;
 delegation `submit_delegated_anchor`; DIDs `create_did`, `update_did`, `delete_did`; service
 registry `approve_platform_authority`, `register_service`, `register_service_role_binding`,
 `revoke_service_role_binding`, `revoke_service`; Service HostBindings
@@ -155,13 +155,28 @@ handling:
   `issuer_host` (HostRef), `issuer_host_proof`, `subject_host`, `idempotency_key`. The anchor
   type must be registered. `HostIdentityAnchor` is reserved to its dedicated endpoint. `IssuedVc`
   is an opt-in extension.
-- `EmailBinding` and `DomainControl` require a subject and `service_id`; the subject domain must
-  match the signer's `authorized_domains` (else 403 `DOMAIN_NOT_AUTHORIZED`). With `service_id`,
-  the service must be active and have an active issuer `ServiceRoleBinding` with non-empty scope.
-  EmailBinding anchors are globally owned per canonical Email: creation/renewal returns 409
-  `ADDRESS_ISSUER_CONFLICT` if another live anchor has a different `service_id`. Multiple live
-  anchors for the same service are allowed. Revoked/expired anchors do not block a new owner; an
-  expired anchor cannot be renewed after another service takes ownership.
+- `EmailBinding` and `DomainControl` require a subject and `service_id`. Their subject shape is a
+  core structural check: EmailBinding needs an `Email` subject with non-empty local part and
+  domain; DomainControl needs a non-empty `Domain` subject. With `service_id`, the service must be
+  active and have an active issuer `ServiceRoleBinding` with non-empty scope. The domain
+  allowlist is **not** a core check: the active issuance policy decides it (built-in v1:
+  EmailBinding is structural only and never uses `authorized_domains`; DomainControl still
+  requires the subject domain to be in the issuer's `authorized_domains` and returns 403
+  `DOMAIN_NOT_AUTHORIZED`). EmailBinding anchors are globally owned per canonical Email:
+  creation/renewal returns 409 `ADDRESS_ISSUER_CONFLICT` if another live anchor has a different
+  `service_id`. Multiple live anchors for the same service are allowed. Revoked/expired anchors
+  do not block a new owner; an expired anchor cannot be renewed after another service takes
+  ownership.
+- Every `create_anchor` evaluates the active versioned issuance policy for its anchor type after
+  structural/proof checks and before inserting the anchor. The context is `anchor_type`, issuer
+  participant (role, business types, authorized domains), `subject`, `service_id`, requested
+  `valid_until`, optional `profile`, `subject_host` and `public_payload`. A policy decision may
+  allow, deny, or set an absolute `max_valid_until`; the effective anchor validity is capped to
+  that value (`valid_until=0` permanent becomes the cap, a later requested end is clamped).
+  Unknown active `(policy_id, version)`, a scope mismatch, a missing policy for the built-in
+  governed types, or a disabled binding fails closed (`ISSUANCE_POLICY_UNAVAILABLE` /
+  `ISSUANCE_POLICY_DISABLED`). Other anchor types without an active binding retain their
+  structural-only behavior.
 - Anchor creation idempotency is scoped to `(participant_id, idempotency_key)` and fingerprints
   the issuer, type, payload hash, validity, subject, public payload, service, profile and Host
   fields. Same key+fingerprint returns 200 with the original id; a different fingerprint is 409
@@ -178,6 +193,38 @@ handling:
   the AnchorVerifier claim registry.
 - `GET /anchors` is a subject projection, not enumeration. Anchor addresses are `0x` + 64 lowercase
   hex from `next_anchor_seq`; participant ids are monotonic and not reused.
+
+### 4.1.1 Versioned issuance policies (root governance)
+
+Definitions are immutable and keyed by `(policy_id, version)`; each definition has one
+anchor-type scope. `GET /issuance-policies` lists effective definitions and per-anchor-type
+active bindings. A state without the optional persisted policy field uses built-in v1 defaults,
+so pre-policy snapshots deserialize unchanged.
+
+- Built-ins v1: `email-binding-structural@1` (`rule={"kind":"email_binding_structural"}`,
+  anchor type `EmailBinding`, subject shape only, no `authorized_domains`);
+  `domain-control-authorized-domains@1` (`rule={"kind":"domain_authorized_domains"}`,
+  anchor type `DomainControl`).
+- `POST /issuance-policies` (root signed op `register_issuance_policy`) adds a definition:
+  `{policy_id, version, anchor_type, description?, rule, required_issuer_roles?,
+  required_issuer_business_types?, required_attributes?, max_valid_until?}`. Rules:
+  `email_binding_structural`, `domain_authorized_domains`, `allow_all`, `deny_all`. Re-adding
+  the same `(policy_id, version)` is 409 `ISSUANCE_POLICY_ALREADY_EXISTS`; versions of one
+  policy_id must retain the same anchor-type scope. `required_attributes` match the string
+  attribute view (`anchor_type`, `issuer_did`, `issuer_participant_id`, `issuer_operator`,
+  `issuer_chain_role`, `issuer_business_types`, `subject_kind`, `subject_value`,
+  `subject_domain`, `service_id`, `profile`, `subject_host`, `valid_until` and
+  `public_payload.<key>` for string payload fields).
+- `POST /issuance-policies/activate` (op `activate_issuance_policy`) body
+  `{anchor_type, policy_id, version}` selects an existing definition scoped to that anchor type.
+  `POST /issuance-policies/disable` (op `disable_issuance_policy`) body `{anchor_type}` sets
+  the active binding `enabled=false` while retaining the reference; issuance for that type then
+  fails with 403 `ISSUANCE_POLICY_DISABLED` until a new activation. `GET /issuance-policies`
+  returns `{definitions:[...], active:{"EmailBinding":{policy_id,version,enabled}, ...}}`.
+  Policy add/activate/disable require the root ChainOwner. Missing definitions on activation
+  return 404 `ISSUANCE_POLICY_NOT_FOUND`.
+- `public_payload`/claim attributes are exposed read-only to the evaluation context; policies
+  and proof/structural validation stay separate (no proof bytes are consumed by a policy).
 
 ### 4.2 Participants and types
 

@@ -13,6 +13,7 @@
 mod anchors;
 mod dids;
 mod host_bindings;
+mod issuance_policies;
 mod participants;
 mod person_providers;
 mod replay;
@@ -25,6 +26,7 @@ mod tests;
 pub use anchors::*;
 pub use dids::*;
 pub use host_bindings::*;
+pub use issuance_policies::*;
 pub use participants::*;
 pub use person_providers::*;
 pub use replay::*;

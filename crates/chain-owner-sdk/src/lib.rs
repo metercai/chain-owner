@@ -25,6 +25,7 @@ pub mod authority;
 mod backend;
 pub mod canonical;
 pub mod config;
+pub mod credential_kind;
 pub mod did_web;
 pub mod embedded;
 pub mod error;
@@ -43,6 +44,7 @@ pub use backend::{
     build_mock_chain_owner_sdk_with_state_and_controller_resolver,
 };
 pub use config::{ChainOwnerConfig, IssuerPolicy};
+pub use credential_kind::{CredentialKind, VcKind};
 pub use embedded::{
     AuthorizedEmbedded, GovernanceActor, GovernanceActorProvider, GovernanceRules, GovernanceState,
 };

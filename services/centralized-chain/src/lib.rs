@@ -23,6 +23,7 @@ mod events;
 mod host_authority;
 #[allow(dead_code)]
 mod host_identity;
+pub mod issuance_policy;
 #[allow(dead_code)]
 mod state;
 #[allow(dead_code)]

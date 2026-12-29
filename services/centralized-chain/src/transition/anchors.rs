@@ -8,8 +8,8 @@ use chain_sdk::did_sdk::host::{
     HostRef, PrincipalHostBinding,
 };
 use chain_sdk::{
-    AnchorProfileClass, AnchorRecord, AnchorSubject, AnchorType, ChainRole, ParticipantRecord,
-    ServiceIdentityState, ServiceKind, ServiceRole,
+    AnchorProfileClass, AnchorRecord, AnchorSubject, AnchorType, ChainRole, ServiceIdentityState,
+    ServiceKind, ServiceRole,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -38,24 +38,7 @@ pub fn ensure_anchor_type_issuable(anchor_type: &AnchorType) -> Result<(), Trans
     Ok(())
 }
 
-fn subject_email_domain(subject: &AnchorSubject) -> Option<&str> {
-    match subject {
-        AnchorSubject::Email(email) => email.rsplit_once('@').map(|(_, domain)| domain),
-        AnchorSubject::Domain(_) => None,
-        AnchorSubject::Host(_) => None,
-    }
-}
-
-fn subject_domain(subject: &AnchorSubject) -> Option<&str> {
-    match subject {
-        AnchorSubject::Email(email) => email.rsplit_once('@').map(|(_, domain)| domain),
-        AnchorSubject::Domain(domain) => Some(domain),
-        AnchorSubject::Host(_) => None,
-    }
-}
-
 fn validate_subject(
-    participant: &ParticipantRecord,
     anchor_type: &AnchorType,
     subject: Option<&AnchorSubject>,
 ) -> Result<(), TransitionError> {
@@ -80,27 +63,38 @@ fn validate_subject(
             )));
         }
     }
-    let Some(domain) = subject_domain(subject) else {
-        return Err(TransitionError::invalid("subject has no domain"));
-    };
-    if domain.is_empty()
-        || subject_email_domain(subject).is_some_and(str::is_empty)
-        || participant
-            .authorized_domains
-            .iter()
-            .all(|authorized| !authorized.eq_ignore_ascii_case(domain))
-    {
-        return Err(TransitionError::new(
-            403,
-            "DOMAIN_NOT_AUTHORIZED",
-            format!("domain {domain} is not authorized for issuer"),
-        )
-        .with_details(json!({
-            "domain": domain,
-            "authorized_domains": participant.authorized_domains,
-        })));
+    // Core structural checks only. Domain authorization belongs to the
+    // versioned issuance policy (EmailBinding v1 is structural-only; DomainControl
+    // keeps authorized_domains in its v1 policy).
+    match subject {
+        AnchorSubject::Email(email) => {
+            let Some((local, domain)) = email.rsplit_once('@') else {
+                return Err(TransitionError::invalid("subject has no domain"));
+            };
+            if local.is_empty() || domain.is_empty() {
+                return Err(TransitionError::invalid(
+                    "Email subject must have a non-empty local part and domain",
+                ));
+            }
+        }
+        AnchorSubject::Domain(domain) => {
+            if domain.is_empty() {
+                return Err(TransitionError::invalid("Domain subject must not be empty"));
+            }
+        }
+        AnchorSubject::Host(_) => {}
     }
     Ok(())
+}
+
+fn policy_denial_to_transition(
+    denial: crate::issuance_policy::IssuancePolicyDenial,
+) -> TransitionError {
+    let error = TransitionError::new(denial.status, denial.code, denial.message);
+    match denial.details {
+        Some(details) => error.with_details(details),
+        None => error,
+    }
 }
 
 /// Reject a second active EmailBinding for the same canonical email owned by another service.
@@ -210,7 +204,7 @@ fn anchor_create_fingerprint(command: &CreateAnchorCommand) -> Result<String, Tr
 pub fn apply_create_anchor(
     state: &mut State,
     context: &TransitionContext,
-    command: CreateAnchorCommand,
+    mut command: CreateAnchorCommand,
 ) -> Result<TransitionOutcome<String>, TransitionError> {
     ensure_issuer(&command.actor)?;
     let actor_id = command.actor.id();
@@ -255,7 +249,7 @@ pub fn apply_create_anchor(
             "idempotency_key was already used for a different anchor request",
         ));
     }
-    validate_subject(&live_actor, &command.anchor_type, command.subject.as_ref())?;
+    validate_subject(&command.anchor_type, command.subject.as_ref())?;
     if let Some(service_id) = command.service_id.as_deref() {
         let identity = state.service_identities.get(service_id).ok_or_else(|| {
             TransitionError::forbidden(format!("service {service_id} is not registered"))
@@ -283,6 +277,35 @@ pub fn apply_create_anchor(
         .with_details(json!({"anchor_type": &command.anchor_type})));
     }
     let now = context.block_time;
+    let policy_context = crate::issuance_policy::IssuancePolicyContext {
+        anchor_type: &command.anchor_type,
+        issuer: &live_actor,
+        subject: command.subject.as_ref(),
+        service_id: command.service_id.as_deref(),
+        valid_until: command.valid_until,
+        profile: command.profile.as_deref(),
+        subject_host: command.subject_host.as_deref(),
+        public_payload: command.public_payload.as_ref(),
+    };
+    let decision = crate::issuance_policy::evaluate_issuance_policy(
+        &state.issuance_policy_state(),
+        &policy_context,
+    )
+    .map_err(policy_denial_to_transition)?;
+    if let Some(max_valid_until) = decision.max_valid_until {
+        if max_valid_until <= now {
+            return Err(TransitionError::new(
+                403,
+                "ISSUANCE_POLICY_DENIED",
+                "active issuance policy allows no live validity window",
+            )
+            .with_details(json!({"max_valid_until": max_valid_until, "block_time": now})));
+        }
+        // 0 means permanent; a capped policy turns it into the allowed end.
+        if command.valid_until == 0 || command.valid_until > max_valid_until {
+            command.valid_until = max_valid_until;
+        }
+    }
     ensure_unique_address_owner(
         &state.anchors,
         &command.anchor_type,

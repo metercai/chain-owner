@@ -88,6 +88,12 @@ pub struct State {
     /// Person Provider Registry records (v0.9 Provider metadata only, never Person data).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub person_providers: BTreeMap<String, PersonProviderRecord>,
+    /// Optional versioned issuance-policy registry plus per-anchor-type active
+    /// bindings. `None` comes from pre-policy state and means the built-in v1
+    /// defaults. The field is deliberately omitted from the canonical state
+    /// projection while `None`, so old snapshots keep their existing state hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuance_policies: Option<crate::issuance_policy::IssuancePolicyState>,
     /// Consumed request nonces: signer -> nonce -> expiry (Unix seconds).
     ///
     /// The ledger is part of the canonical state so the state hash and snapshots
@@ -197,6 +203,22 @@ impl State {
         self.account_participant.get(operator).copied()
     }
 
+    /// Effective issuance-policy registry: persisted state when present,
+    /// otherwise the built-in v1 defaults (compatible with pre-policy snapshots).
+    #[must_use]
+    pub fn issuance_policy_state(&self) -> crate::issuance_policy::IssuancePolicyState {
+        self.issuance_policies.clone().unwrap_or_default()
+    }
+
+    /// Mutable effective policy registry, materializing the built-in defaults
+    /// on the first governance write.
+    pub fn issuance_policy_state_mut(
+        &mut self,
+    ) -> &mut crate::issuance_policy::IssuancePolicyState {
+        self.issuance_policies
+            .get_or_insert_with(crate::issuance_policy::IssuancePolicyState::default)
+    }
+
     /// Canonical, order-stable projection used for state hashes.
     pub fn canonical_value(&self) -> serde_json::Value {
         let participants: Vec<&ParticipantRecord> = self.participants.values().collect();
@@ -239,6 +261,10 @@ impl State {
             value["person_providers"] =
                 serde_json::to_value(&self.person_providers).unwrap_or(serde_json::Value::Null);
         }
+        if let Some(issuance_policies) = &self.issuance_policies {
+            value["issuance_policies"] =
+                serde_json::to_value(issuance_policies).unwrap_or(serde_json::Value::Null);
+        }
         value
     }
 
@@ -275,6 +301,10 @@ impl State {
     /// Validate persisted-state indexes, id links and sequence invariants.
     pub fn validate_invariants(&self, root_controller: &str) -> Result<(), String> {
         self.validate_root(root_controller)?;
+        if let Some(policies) = &self.issuance_policies {
+            crate::issuance_policy::validate_issuance_policy_state(policies)
+                .map_err(|error| format!("issuance policies: {error}"))?;
+        }
         for (id, participant) in &self.participants {
             if participant.participant_id != *id {
                 return Err(format!(

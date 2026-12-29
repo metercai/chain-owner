@@ -1,6 +1,6 @@
 //! HTTP handlers for anchors, participants, governance and administration.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -57,6 +57,7 @@ use crate::host_authority::HostAuthority;
 use crate::host_identity::{
     ChainOwnerHostBindingAuthority, HostAuthorityIssuers, current_host_anchor, currentness_status,
 };
+use crate::issuance_policy::{IssuancePolicyDefinition, IssuancePolicyRule};
 use crate::state::State as ServiceState;
 use crate::transition::{
     self, IssuerPolicy, TransitionActor, TransitionContext, active_participant_host_binding_claims,
@@ -158,6 +159,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/anchor-types", post(register_anchor_type))
         .route("/business-types", post(register_business_type))
+        .route(
+            "/issuance-policies",
+            get(list_issuance_policies).post(register_issuance_policy),
+        )
+        .route(
+            "/issuance-policies/activate",
+            post(activate_issuance_policy),
+        )
+        .route("/issuance-policies/disable", post(disable_issuance_policy))
         .route("/delegated-anchors", post(submit_delegated_anchor))
         .route("/service-authorities", post(approve_platform_authority))
         .route(
@@ -3813,4 +3823,218 @@ async fn set_default_person_provider(
         transition::apply_set_default_person_provider,
     )
     .await
+}
+
+// ===== versioned issuance policies (root governance) =====
+
+#[derive(Debug, Deserialize)]
+struct RegisterIssuancePolicyBody {
+    policy_id: String,
+    version: u64,
+    anchor_type: AnchorType,
+    #[serde(default)]
+    description: String,
+    rule: IssuancePolicyRule,
+    #[serde(default)]
+    required_issuer_roles: Vec<ChainRole>,
+    #[serde(default)]
+    required_issuer_business_types: Vec<BusinessType>,
+    #[serde(default)]
+    required_attributes: BTreeMap<String, String>,
+    #[serde(default)]
+    max_valid_until: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ActivateIssuancePolicyBody {
+    anchor_type: AnchorType,
+    policy_id: String,
+    version: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DisableIssuancePolicyBody {
+    anchor_type: AnchorType,
+}
+
+/// Public read of the effective (persisted or built-in v1) policy registry.
+async fn list_issuance_policies(State(state): ApiState) -> Json<Value> {
+    let snapshot = state.snapshot().await;
+    let policies = snapshot.issuance_policy_state();
+    let mut definitions: Vec<IssuancePolicyDefinition> =
+        policies.definitions.values().cloned().collect();
+    definitions.sort_by(|left, right| {
+        left.policy_id
+            .cmp(&right.policy_id)
+            .then(left.version.cmp(&right.version))
+    });
+    Json(json!({
+        "definitions": definitions,
+        "active": policies.active,
+    }))
+}
+
+/// Root governance: add an immutable policy definition.
+async fn register_issuance_policy(
+    State(state): ApiState,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "register_issuance_policy",
+        &body,
+    )
+    .await?;
+    ensure_root(&state, &actor)?;
+    let request: RegisterIssuancePolicyBody = parse_body(&body)?;
+    let definition = IssuancePolicyDefinition {
+        policy_id: request.policy_id.clone(),
+        version: request.version,
+        anchor_type: request.anchor_type.clone(),
+        description: request.description,
+        rule: request.rule,
+        required_issuer_roles: request.required_issuer_roles,
+        required_issuer_business_types: request.required_issuer_business_types,
+        required_attributes: request.required_attributes,
+        max_valid_until: request.max_valid_until,
+        created_at: 0,
+    };
+    let response_definition = definition.clone();
+    let context = transition_context(&state, now_unix());
+    let command = transition::RegisterIssuancePolicyCommand {
+        actor: transition_actor(&actor),
+        definition,
+    };
+    let created_at = context.block_time;
+    commit(
+        &state,
+        &actor,
+        created_at,
+        "register_issuance_policy",
+        json!({
+            "policy_id": request.policy_id,
+            "version": request.version,
+            "anchor_type": request.anchor_type,
+        }),
+        move |state| {
+            transition::apply_register_issuance_policy(state, &context, command)
+                .map_err(ApiError::from)?;
+            Ok(())
+        },
+    )
+    .await?;
+    // The definition transition stamps created_at. Read it back through the
+    // effective registry for a deterministic response.
+    let snapshot = state.snapshot().await;
+    let mut response = snapshot
+        .issuance_policy_state()
+        .definition(&response_definition.policy_id, response_definition.version)
+        .cloned()
+        .unwrap_or(response_definition);
+    response.created_at = created_at;
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+/// Root governance: select an existing immutable definition for its anchor type.
+async fn activate_issuance_policy(
+    State(state): ApiState,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "activate_issuance_policy",
+        &body,
+    )
+    .await?;
+    ensure_root(&state, &actor)?;
+    let request: ActivateIssuancePolicyBody = parse_body(&body)?;
+    let anchor_type = request.anchor_type.clone();
+    let policy_id = request.policy_id.clone();
+    let version = request.version;
+    let context = transition_context(&state, now_unix());
+    let command = transition::ActivateIssuancePolicyCommand {
+        actor: transition_actor(&actor),
+        anchor_type: request.anchor_type,
+        policy_id: request.policy_id,
+        version: request.version,
+    };
+    commit(
+        &state,
+        &actor,
+        context.block_time,
+        "activate_issuance_policy",
+        json!({
+            "anchor_type": anchor_type,
+            "policy_id": policy_id,
+            "version": version,
+        }),
+        move |state| {
+            transition::apply_activate_issuance_policy(state, &context, command)
+                .map_err(ApiError::from)?;
+            Ok(())
+        },
+    )
+    .await?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "anchor_type": anchor_type,
+            "policy_id": policy_id,
+            "version": version,
+            "enabled": true,
+        })),
+    ))
+}
+
+/// Root governance: disable the active policy for one anchor type (fail closed).
+async fn disable_issuance_policy(
+    State(state): ApiState,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = authenticate(
+        &state,
+        &headers,
+        "POST",
+        request_target(&uri),
+        "disable_issuance_policy",
+        &body,
+    )
+    .await?;
+    ensure_root(&state, &actor)?;
+    let request: DisableIssuancePolicyBody = parse_body(&body)?;
+    let anchor_type = request.anchor_type.clone();
+    let context = transition_context(&state, now_unix());
+    let command = transition::DisableIssuancePolicyCommand {
+        actor: transition_actor(&actor),
+        anchor_type: request.anchor_type,
+    };
+    commit(
+        &state,
+        &actor,
+        context.block_time,
+        "disable_issuance_policy",
+        json!({"anchor_type": anchor_type}),
+        move |state| {
+            transition::apply_disable_issuance_policy(state, &context, command)
+                .map_err(ApiError::from)?;
+            Ok(())
+        },
+    )
+    .await?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({"anchor_type": anchor_type, "enabled": false})),
+    ))
 }
