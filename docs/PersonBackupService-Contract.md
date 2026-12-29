@@ -10,7 +10,7 @@ It never requests, derives, receives or logs a recovery passphrase or key.
 The did-sdk contract (`DidSdk-Identity-Backup-Host-Migration-Contract` §5–6)
 defines the encrypted envelope; this document defines the P3 storage API. P3
 accepts the exact did-sdk `PersonBackupEnvelope` wire type (did-sdk commit
-`c8d8e0b` on branch `aimail-phase1`) and calls did-sdk's
+`c1a0736` on branch `aimail-phase1`) and calls did-sdk's
 own `validate_structure`, `verify_digest`, `owner_signing_input` and
 `verify_owner_signature_with` functions. It uses **no service-specific digest
 or signature domain**.
@@ -45,7 +45,7 @@ kdf, aead
 ciphertext?   (identity only: one base64url ciphertext)
 chunks?       (full only: ordered {index, ciphertext} AEAD chunks)
 digest        ("blake2b:<64 lowercase hex>")
-owner_authority? / owner_signature? / recovery_authority?
+owner_authority? / owner_signature? / recovery_authority? / backup_access_authority?
 ```
 
 `kdf`, `aead`, ciphertext/chunk encodings, chunk ordering and all other envelope
@@ -53,8 +53,16 @@ fields are validated by did-sdk `PersonBackupEnvelope::validate_structure` and
 `verify_digest`. This service does not derive a KDF key, decrypt, parse
 plaintext or reinterpret ciphertext. Did-sdk marks `owner_authority` and
 `owner_signature` optional; **P3 always requires both**. `recovery_authority`
-is optional (omitted or `null`) and is pinned on first upload. When present it
-must be a distinct Ed25519 did:key (did-sdk enforces the distinct rule).
+and `backup_access_authority` are optional (omitted or `null`) and are pinned
+on first upload. When present each must be a distinct Ed25519 did:key
+(did-sdk enforces the distinct rule).
+
+`backup_access_authority` is the did-sdk passphrase-derived read credential for
+this backup_id (did-sdk derives it from the recovery passphrase and backup_id
+during sealing). P3 never derives it, never sees the passphrase, and treats it
+only as an opaque public did:key. It is a **read-only** authority: it may sign
+GET/list requests but must never authorize PUT, DELETE, retire, or an
+`owner_signature`. It is bound by the owner signature.
 
 `owner_authority` is the Person authority DID and stays that DID on every later
 revision, including revisions whose `owner_signature` is produced by the
@@ -98,6 +106,7 @@ PersonBackupEnvelope-v1-owner\n
 <digest>\n
 <owner_authority>\n
 <recovery_authority or "-">\n
+<backup_access_authority or "-">\n
 ```
 
 The bytes are the same for an owner-signed or recovery-authority-signed
@@ -105,19 +114,30 @@ revision. For a recovery-signed revision, keep `owner_authority` equal to the
 pinned Person authority, keep `recovery_authority` equal to the pinned
 recovery DID, set `owner_signature` to the recovery key's signature of the
 above bytes, and verify it with `verify_owner_signature_with(recovery_authority)`.
-Do not replace `owner_authority` with the recovery DID. Authority rules:
+Do not replace `owner_authority` with the recovery DID. The final
+`backup_access_authority` line is also owner-signed (or `-` when absent); it
+binds the read-only access credential, but that credential never signs
+`owner_signature` itself. Authority rules:
 
 - **First upload** (`backup_id` unseen): revision must be 1; `owner_authority`
   and `owner_signature` must be present; the request signer must equal
   `owner_authority`; and the signature must verify for that owner authority.
-  The owner is pinned, and optional `recovery_authority` is pinned.
-- **Later uploads**: `owner_authority` and `recovery_authority` must exactly
-  match the pinned values; `owner_signature` must verify under the pinned owner
-  OR the pinned recovery authority (same canonical input above); the request
-  signer must be one of those two pinned authorities. Owner/recovery cannot be
-  changed. Recovery-signed revisions retain the pinned `owner_authority` field.
-- **Read/list/delete/retire**: request signer must be the pinned owner or the
-  pinned recovery authority. Random knowledge of `backup_id` is not auth.
+  The owner, optional `recovery_authority`, and optional
+  `backup_access_authority` are all pinned.
+- **Later uploads**: `owner_authority`, `recovery_authority`, and
+  `backup_access_authority` must exactly match the pinned values (null/absent
+  counts as a value); `owner_signature` must verify under the pinned owner OR
+  the pinned recovery authority (same canonical input above); the request
+  signer must be one of those two write authorities. Owner, recovery, and
+  access authority cannot be changed. Recovery-signed revisions retain the
+  pinned `owner_authority` field. An access authority can never authorize a
+  PUT.
+- **GET/list**: request signer must be the pinned `owner_authority`, the pinned
+  `recovery_authority`, or the pinned `backup_access_authority` (if present).
+  A signed access-authority request can read the envelope and revision list.
+- **DELETE/retire**: request signer must be the pinned owner or pinned recovery
+  authority. The read-only `backup_access_authority` is rejected (403) for
+  DELETE and retire. Random knowledge of `backup_id` is not auth.
 - `revision` must be 1 on first upload, then exactly `latest_revision + 1`.
   Same/lower revision is 409 `revision_conflict`; gaps 409
   `revision_sequence_mismatch`. Revisions are immutable. `scope` cannot change
@@ -165,34 +185,40 @@ All JSON responses use `Content-Type: application/json`. Errors are
 `{"error":"<snake_case>","message":"..."}`.
 
 ### PUT `/person-backups/{backup_id}` → 201
-Body = did-sdk envelope above. Success response is flat metadata:
+Body = did-sdk envelope above. Only the pinned owner or recovery authority may
+PUT. Success response is flat metadata:
 ```json
 {"backup_id":"...","revision":1,"latest_revision":1,"scope":"identity",
  "digest":"blake2b:...","ciphertext_len":123,"envelope_bytes":456,
  "created_at":"2026-12-29T00:00:00Z","received_at":1790000000,
- "owner_authority":"did:key:...","recovery_authority":"did:key:..."}
+ "owner_authority":"did:key:...","recovery_authority":"did:key:...",
+ "backup_access_authority":"did:key:..."}
 ```
 `ciphertext_len` = total encoded-string length of the identity `ciphertext` or
 of all full `chunks[].ciphertext` values (chunk metadata excluded).
 `envelope_bytes` = raw PUT body bytes (the quota value).
-`recovery_authority` is `null` if none.
+`recovery_authority` and `backup_access_authority` are `null` if absent.
 
 ### GET `/person-backups/{backup_id}[?revision=N]` → 200 (authenticated)
-Default returns latest. Response has `envelope` plus metadata:
+Default returns latest. Owner, recovery, or pinned backup access authority may
+read. Response has `envelope` plus metadata:
 ```json
 {"backup_id":"...","revision":1,"latest_revision":1,"scope":"identity",
  "digest":"blake2b:...","ciphertext_len":123,"envelope_bytes":456,
  "created_at":"...","received_at":1790000000,
  "owner_authority":"did:key:...","recovery_authority":null,
+ "backup_access_authority":"did:key:...",
  "envelope":{ "...exact stored envelope..." }}
 ```
 Retired backup → 410 `backup_retired`; missing → 404 `backup_not_found`;
 missing/pruned revision → 404 `revision_not_found`.
 
 ### GET `/person-backups/{backup_id}/revisions` → 200 (authenticated)
-Metadata only (no `envelope`), oldest first:
+Owner, recovery, or pinned backup access authority may list. Metadata only (no
+`envelope`), oldest first:
 ```json
 {"backup_id":"...","owner_authority":"...","recovery_authority":null,
+ "backup_access_authority":"did:key:...",
  "latest_revision":2,"created_at":1790000000,"updated_at":1790000002,
  "revisions":[
   {"backup_id":"...","revision":1,"scope":"identity","digest":"blake2b:...",
@@ -201,11 +227,13 @@ Metadata only (no `envelope`), oldest first:
 ```
 
 ### DELETE `/person-backups/{backup_id}` or POST `/person-backups/{backup_id}/retire`
-Authenticated; empty body. Soft-retires the backup (keeps rows/history for
-operator retention; no new writes) and returns:
+Authenticated; empty body; only the pinned owner or recovery authority may
+retire (access authority → 403). Soft-retires the backup (keeps rows/history
+for operator retention; no new writes) and returns:
 ```json
 {"backup_id":"...","retired_at":1790000042,"latest_revision":2,
- "owner_authority":"...","recovery_authority":null}
+ "owner_authority":"...","recovery_authority":null,
+ "backup_access_authority":"did:key:..."}
 ```
 Idempotent when already retired. After retirement GET/list → 410
 `backup_retired`, PUT → 409 `backup_retired`.
@@ -219,7 +247,7 @@ Unauthenticated liveness only: `{"status":"ok","service":"person-backup-service"
 - 401: `missing_request_auth`, `invalid_request_signature`, `invalid_request_timestamp`,
   `invalid_request_signer`, `request_expired`, `envelope_signature_invalid`.
 - 403: `not_authorized_for_backup`, `owner_authority_mismatch`,
-  `recovery_authority_mismatch`.
+  `recovery_authority_mismatch`, `backup_access_authority_mismatch`.
 - 404: `backup_not_found`, `revision_not_found`.
 - 409: `revision_conflict`, `revision_sequence_mismatch`, `scope_mismatch`,
   `backup_retired`, `request_replay`, `max_revisions_reached`.
@@ -234,3 +262,10 @@ No anonymous download is possible. The service has no Person ledger, no
 plaintext index, no anchor lookup and no chain-owner state. It stores only the
 opaque envelope plus the metadata above in its own `backups`,
 `backup_revisions` and `used_request_nonces` SQLite tables.
+
+`backups.backup_access_authority` is an additive nullable column. Opening an
+existing P3 database runs `ALTER TABLE backups ADD COLUMN backup_access_authority
+TEXT` if the column is missing; no rows or revisions are deleted. Legacy backup
+rows have NULL access authority and therefore remain owner/recovery-only. The
+first owner-signed upload for a backup pins the optional access authority for
+all its later revisions.

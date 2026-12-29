@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS backups (
     backup_id TEXT PRIMARY KEY,
     owner_authority TEXT NOT NULL,
     recovery_authority TEXT,
+    backup_access_authority TEXT,
     scope TEXT NOT NULL,
     latest_revision INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
@@ -79,6 +80,7 @@ struct BackupRecord {
     backup_id: String,
     owner_authority: String,
     recovery_authority: Option<String>,
+    backup_access_authority: Option<String>,
     scope: String,
     latest_revision: u64,
     created_at: u64,
@@ -146,10 +148,31 @@ fn build_state(config: PersonBackupConfig) -> Result<Arc<BackupState>, BackupErr
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(db_error)?;
     conn.execute_batch(SCHEMA).map_err(db_error)?;
+    migrate_schema(&conn).map_err(db_error)?;
     Ok(Arc::new(BackupState {
         config,
         db: Mutex::new(conn),
     }))
+}
+
+/// Additive schema migration for databases created by the pre-access-authority service.
+fn migrate_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let has_backup_access_authority = {
+        let mut statement = conn.prepare("PRAGMA table_info(backups)")?;
+        let mut rows = statement.query([])?;
+        let mut found = false;
+        while let Some(row) = rows.next()? {
+            let column_name: String = row.get(1)?;
+            if column_name == "backup_access_authority" {
+                found = true;
+            }
+        }
+        found
+    };
+    if !has_backup_access_authority {
+        conn.execute_batch("ALTER TABLE backups ADD COLUMN backup_access_authority TEXT")?;
+    }
+    Ok(())
 }
 
 /// Build the HTTP router backed by config's service-owned SQLite store.
@@ -215,19 +238,21 @@ async fn health() -> Json<Value> {
 
 fn load_backup(conn: &Connection, backup_id: &str) -> Result<Option<BackupRecord>, BackupError> {
     conn.query_row(
-        "SELECT backup_id, owner_authority, recovery_authority, scope, latest_revision, \
-         created_at, updated_at, retired_at FROM backups WHERE backup_id = ?1",
+        "SELECT backup_id, owner_authority, recovery_authority, backup_access_authority, \
+         scope, latest_revision, created_at, updated_at, retired_at FROM backups \
+         WHERE backup_id = ?1",
         params![backup_id],
         |row| {
             Ok(BackupRecord {
                 backup_id: row.get(0)?,
                 owner_authority: row.get(1)?,
                 recovery_authority: row.get(2)?,
-                scope: row.get(3)?,
-                latest_revision: row.get::<_, i64>(4)? as u64,
-                created_at: row.get::<_, i64>(5)? as u64,
-                updated_at: row.get::<_, i64>(6)? as u64,
-                retired_at: row.get::<_, Option<i64>>(7)?.map(|value| value as u64),
+                backup_access_authority: row.get(3)?,
+                scope: row.get(4)?,
+                latest_revision: row.get::<_, i64>(5)? as u64,
+                created_at: row.get::<_, i64>(6)? as u64,
+                updated_at: row.get::<_, i64>(7)? as u64,
+                retired_at: row.get::<_, Option<i64>>(8)?.map(|value| value as u64),
             })
         },
     )
@@ -305,7 +330,7 @@ fn revision_metadata(revision: &RevisionRecord) -> Value {
     })
 }
 
-fn check_authority(signer: &str, backup: &BackupRecord) -> Result<(), BackupError> {
+fn check_write_authority(signer: &str, backup: &BackupRecord) -> Result<(), BackupError> {
     if signer == backup.owner_authority || backup.recovery_authority.as_deref() == Some(signer) {
         Ok(())
     } else {
@@ -313,6 +338,21 @@ fn check_authority(signer: &str, backup: &BackupRecord) -> Result<(), BackupErro
             StatusCode::FORBIDDEN,
             "not_authorized_for_backup",
             "request signer is not this backup's owner or recovery authority",
+        ))
+    }
+}
+
+fn check_read_authority(signer: &str, backup: &BackupRecord) -> Result<(), BackupError> {
+    if signer == backup.owner_authority
+        || backup.recovery_authority.as_deref() == Some(signer)
+        || backup.backup_access_authority.as_deref() == Some(signer)
+    {
+        Ok(())
+    } else {
+        Err(BackupError::new(
+            StatusCode::FORBIDDEN,
+            "not_authorized_for_backup",
+            "request signer is not this backup's owner, recovery, or backup access authority",
         ))
     }
 }
@@ -441,6 +481,13 @@ async fn put_backup(
                 "recovery_authority cannot change after the first upload",
             ));
         }
+        if backup.backup_access_authority != envelope.backup_access_authority {
+            return Err(BackupError::new(
+                StatusCode::FORBIDDEN,
+                "backup_access_authority_mismatch",
+                "backup_access_authority cannot change after the first upload",
+            ));
+        }
         if backup.scope != envelope.scope.as_str() {
             return Err(BackupError::new(
                 StatusCode::CONFLICT,
@@ -459,7 +506,7 @@ async fn put_backup(
                 "owner_signature is not valid for the pinned owner or recovery authority",
             ));
         }
-        check_authority(&auth.signer, backup)?;
+        check_write_authority(&auth.signer, backup)?;
         if envelope.revision <= backup.latest_revision {
             return Err(BackupError::new(
                 StatusCode::CONFLICT,
@@ -523,13 +570,14 @@ async fn put_backup(
         }
         consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
         tx.execute(
-            "INSERT INTO backups (backup_id, owner_authority, recovery_authority, scope, \
-             latest_revision, created_at, updated_at, retired_at) \
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5, NULL)",
+            "INSERT INTO backups (backup_id, owner_authority, recovery_authority, \
+             backup_access_authority, scope, latest_revision, created_at, updated_at, retired_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6, NULL)",
             params![
                 &backup_id,
                 &envelope.owner_authority,
                 envelope.recovery_authority.as_deref(),
+                envelope.backup_access_authority.as_deref(),
                 envelope.scope.as_str(),
                 now as i64
             ],
@@ -569,6 +617,7 @@ async fn put_backup(
             "received_at": now,
             "owner_authority": envelope.owner_authority,
             "recovery_authority": envelope.recovery_authority,
+            "backup_access_authority": envelope.backup_access_authority,
         })),
     ))
 }
@@ -631,6 +680,7 @@ fn get_response(backup: &BackupRecord, revision: &RevisionRecord) -> Result<Valu
         "received_at": revision.received_at,
         "owner_authority": backup.owner_authority,
         "recovery_authority": backup.recovery_authority,
+        "backup_access_authority": backup.backup_access_authority,
         "envelope": envelope,
     }))
 }
@@ -666,7 +716,7 @@ async fn get_backup(
             "no backup has this backup_id",
         )
     })?;
-    check_authority(&auth.signer, &backup)?;
+    check_read_authority(&auth.signer, &backup)?;
     if backup.retired_at.is_some() {
         return Err(BackupError::new(
             StatusCode::GONE,
@@ -718,7 +768,7 @@ async fn list_revisions(
             "no backup has this backup_id",
         )
     })?;
-    check_authority(&auth.signer, &backup)?;
+    check_read_authority(&auth.signer, &backup)?;
     if backup.retired_at.is_some() {
         return Err(BackupError::new(
             StatusCode::GONE,
@@ -736,6 +786,7 @@ async fn list_revisions(
         "backup_id": backup.backup_id,
         "owner_authority": backup.owner_authority,
         "recovery_authority": backup.recovery_authority,
+        "backup_access_authority": backup.backup_access_authority,
         "latest_revision": backup.latest_revision,
         "created_at": backup.created_at,
         "updated_at": backup.updated_at,
@@ -774,7 +825,7 @@ async fn retire_backup_inner(
             "no backup has this backup_id",
         )
     })?;
-    check_authority(&auth.signer, &backup)?;
+    check_write_authority(&auth.signer, &backup)?;
     consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
     let retired_at = match backup.retired_at {
         Some(retired_at) => retired_at,
@@ -794,6 +845,7 @@ async fn retire_backup_inner(
         "latest_revision": backup.latest_revision,
         "owner_authority": backup.owner_authority,
         "recovery_authority": backup.recovery_authority,
+        "backup_access_authority": backup.backup_access_authority,
     })))
 }
 
@@ -829,7 +881,7 @@ mod tests {
     };
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use did_sdk::{BackupScope, PersonBackupEnvelope, RecoveryPassphrase};
+    use did_sdk::{BackupAccessAuthority, BackupScope, PersonBackupEnvelope, RecoveryPassphrase};
     use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicU64, Ordering};
     use tempfile::{TempDir, tempdir};
@@ -854,6 +906,31 @@ mod tests {
 
         fn sign(&self, input: &[u8]) -> Vec<u8> {
             did_sdk::crypto::ed25519::sign_with_seed(&self.seed, input)
+        }
+    }
+
+    trait RequestSigner {
+        fn signer_did(&self) -> &str;
+        fn signer_signature(&self, message: &[u8]) -> Vec<u8>;
+    }
+
+    impl RequestSigner for TestSigner {
+        fn signer_did(&self) -> &str {
+            &self.did
+        }
+
+        fn signer_signature(&self, message: &[u8]) -> Vec<u8> {
+            self.sign(message)
+        }
+    }
+
+    impl RequestSigner for BackupAccessAuthority {
+        fn signer_did(&self) -> &str {
+            self.did()
+        }
+
+        fn signer_signature(&self, message: &[u8]) -> Vec<u8> {
+            self.sign(message).to_vec()
         }
     }
 
@@ -898,27 +975,28 @@ mod tests {
         hex::encode(&digest[..16])
     }
 
-    fn signed_request(
+    fn signed_request<S: RequestSigner + ?Sized>(
         method: &str,
         target: &str,
-        signer: &TestSigner,
+        signer: &S,
         body: Vec<u8>,
         timestamp: u64,
         nonce: &str,
     ) -> Request<Body> {
+        let signer_did = signer.signer_did();
         let text = request_signing_text(
             method,
             target,
-            &signer.did,
+            signer_did,
             timestamp,
             nonce,
             &body_sha256_hex(&body),
         );
-        let signature = hex::encode(signer.sign(text.as_bytes()));
+        let signature = hex::encode(signer.signer_signature(text.as_bytes()));
         Request::builder()
             .method(method)
             .uri(target)
-            .header(SIGNER_HEADER, &signer.did)
+            .header(SIGNER_HEADER, signer_did)
             .header(TIMESTAMP_HEADER, timestamp.to_string())
             .header(NONCE_HEADER, nonce)
             .header(SIGNATURE_HEADER, signature)
@@ -951,7 +1029,7 @@ mod tests {
             "full" => BackupScope::Full,
             other => panic!("unknown test scope: {other}"),
         };
-        let passphrase = RecoveryPassphrase::new("person-backup-service-test-passphrase").unwrap();
+        let passphrase = test_passphrase();
         let mut envelope = PersonBackupEnvelope::seal(
             scope,
             backup_id,
@@ -962,6 +1040,36 @@ mod tests {
         )
         .unwrap();
         envelope.recovery_authority = recovery_did.map(str::to_string);
+        sign_owner_envelope(envelope, owner_did, signer)
+    }
+
+    fn put_request<S: RequestSigner + ?Sized>(
+        backup_id: &str,
+        envelope: &Value,
+        signer: &S,
+        timestamp: u64,
+        nonce: &str,
+    ) -> Request<Body> {
+        let target = format!("/person-backups/{backup_id}");
+        let body = serde_json::to_vec(envelope).unwrap();
+        signed_request("PUT", &target, signer, body, timestamp, nonce)
+    }
+
+    const TEST_PASSPHRASE: &str = "person-backup-service-test-passphrase";
+
+    fn test_passphrase() -> RecoveryPassphrase {
+        RecoveryPassphrase::new(TEST_PASSPHRASE).unwrap()
+    }
+
+    fn access_authority_for(backup_id: &str) -> BackupAccessAuthority {
+        BackupAccessAuthority::derive(&test_passphrase(), backup_id).unwrap()
+    }
+
+    fn sign_owner_envelope(
+        mut envelope: PersonBackupEnvelope,
+        owner_did: &str,
+        signer: &TestSigner,
+    ) -> Value {
         let input = envelope.owner_signing_input(owner_did).unwrap();
         envelope
             .set_owner_signature(owner_did, &signer.sign(&input))
@@ -969,16 +1077,15 @@ mod tests {
         serde_json::to_value(envelope).unwrap()
     }
 
-    fn put_request(
-        backup_id: &str,
-        envelope: &Value,
+    fn with_access_authority(
+        value: Value,
+        access_did: Option<&str>,
+        owner_did: &str,
         signer: &TestSigner,
-        timestamp: u64,
-        nonce: &str,
-    ) -> Request<Body> {
-        let target = format!("/person-backups/{backup_id}");
-        let body = serde_json::to_vec(envelope).unwrap();
-        signed_request("PUT", &target, signer, body, timestamp, nonce)
+    ) -> Value {
+        let mut envelope: PersonBackupEnvelope = serde_json::from_value(value).unwrap();
+        envelope.backup_access_authority = access_did.map(str::to_string);
+        sign_owner_envelope(envelope, owner_did, signer)
     }
 
     fn owner_and_recovery() -> (TestSigner, TestSigner) {
@@ -1732,6 +1839,328 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
         assert_eq!(value["error"], "revision_not_found");
+    }
+
+    #[tokio::test]
+    async fn backup_access_authority_can_read_and_list_but_not_write() {
+        let app = default_app();
+        let (owner, recovery) = owner_and_recovery();
+        let backup_id = "backup-access-read-only";
+        let access = access_authority_for(backup_id);
+        let envelope = make_envelope(
+            backup_id,
+            1,
+            "identity",
+            &owner.did,
+            Some(&recovery.did),
+            &owner,
+            "access-read-only-1",
+        );
+        assert_eq!(envelope["backup_access_authority"], access.did());
+        let (status, value) = send(
+            &app.router,
+            put_request(backup_id, &envelope, &owner, now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        assert_eq!(value["backup_access_authority"], access.did());
+
+        let target = format!("/person-backups/{backup_id}");
+        let (status, value) = send(
+            &app.router,
+            signed_request("GET", &target, &access, Vec::new(), now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["revision"], 1);
+
+        let list_target = format!("/person-backups/{backup_id}/revisions");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &list_target,
+                &access,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["latest_revision"], 1);
+        assert_eq!(value["backup_access_authority"], access.did());
+
+        let revision2 = make_envelope(
+            backup_id,
+            2,
+            "identity",
+            &owner.did,
+            Some(&recovery.did),
+            &owner,
+            "access-read-only-2",
+        );
+        let (status, value) = send(
+            &app.router,
+            put_request(backup_id, &revision2, &access, now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["error"], "not_authorized_for_backup");
+
+        let (status, value) = send(
+            &app.router,
+            signed_request("DELETE", &target, &access, Vec::new(), now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["error"], "not_authorized_for_backup");
+
+        let retire_target = format!("/person-backups/{backup_id}/retire");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "POST",
+                &retire_target,
+                &access,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["error"], "not_authorized_for_backup");
+
+        // Denied writes leave the backup readable and unretired at revision 1.
+        let (status, value) = send(
+            &app.router,
+            signed_request("GET", &target, &owner, Vec::new(), now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["latest_revision"], 1);
+    }
+
+    #[tokio::test]
+    async fn backup_access_authority_is_pinned_and_owner_signature_covers_it() {
+        let app = default_app();
+        let (owner, recovery) = owner_and_recovery();
+        let other = TestSigner::new("other");
+        let backup_id = "backup-access-pin";
+        let first = make_envelope(
+            backup_id,
+            1,
+            "identity",
+            &owner.did,
+            Some(&recovery.did),
+            &owner,
+            "access-pin-1",
+        );
+        let (status, value) = send(
+            &app.router,
+            put_request(backup_id, &first, &owner, now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let changed_access = make_envelope(
+            backup_id,
+            2,
+            "identity",
+            &owner.did,
+            Some(&recovery.did),
+            &owner,
+            "access-pin-2",
+        );
+        let changed_access =
+            with_access_authority(changed_access, Some(&other.did), &owner.did, &owner);
+        let (status, value) = send(
+            &app.router,
+            put_request(backup_id, &changed_access, &owner, now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["error"], "backup_access_authority_mismatch");
+
+        let removed_access = make_envelope(
+            backup_id,
+            2,
+            "identity",
+            &owner.did,
+            Some(&recovery.did),
+            &owner,
+            "access-pin-2-removed",
+        );
+        let removed_access = with_access_authority(removed_access, None, &owner.did, &owner);
+        let (status, value) = send(
+            &app.router,
+            put_request(backup_id, &removed_access, &owner, now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["error"], "backup_access_authority_mismatch");
+
+        let valid_second = make_envelope(
+            backup_id,
+            2,
+            "identity",
+            &owner.did,
+            Some(&recovery.did),
+            &owner,
+            "access-pin-2-valid",
+        );
+        let (status, value) = send(
+            &app.router,
+            put_request(backup_id, &valid_second, &owner, now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let tamper_id = "backup-access-tamper";
+        let valid = make_envelope(
+            tamper_id,
+            1,
+            "identity",
+            &owner.did,
+            None,
+            &owner,
+            "access-tamper-1",
+        );
+        let mut tampered = valid.clone();
+        tampered["backup_access_authority"] = json!(other.did);
+        let (status, value) = send(
+            &app.router,
+            put_request(tamper_id, &tampered, &owner, now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
+        assert_eq!(value["error"], "envelope_signature_invalid");
+        let (status, value) = send(
+            &app.router,
+            put_request(tamper_id, &valid, &owner, now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+    }
+
+    #[tokio::test]
+    async fn optional_backup_access_authority_stays_absent_and_does_not_authorize_reads() {
+        let app = default_app();
+        let (owner, _) = owner_and_recovery();
+        let backup_id = "backup-access-absent";
+        let sealed = make_envelope(
+            backup_id,
+            1,
+            "identity",
+            &owner.did,
+            None,
+            &owner,
+            "access-absent-1",
+        );
+        let without_access = with_access_authority(sealed, None, &owner.did, &owner);
+        assert!(without_access.get("backup_access_authority").is_none());
+        let (status, value) = send(
+            &app.router,
+            put_request(backup_id, &without_access, &owner, now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        assert!(value["backup_access_authority"].is_null());
+
+        let access = access_authority_for(backup_id);
+        let target = format!("/person-backups/{backup_id}");
+        let (status, value) = send(
+            &app.router,
+            signed_request("GET", &target, &access, Vec::new(), now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["error"], "not_authorized_for_backup");
+
+        let adding_access = make_envelope(
+            backup_id,
+            2,
+            "identity",
+            &owner.did,
+            None,
+            &owner,
+            "access-absent-2",
+        );
+        let (status, value) = send(
+            &app.router,
+            put_request(backup_id, &adding_access, &owner, now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["error"], "backup_access_authority_mismatch");
+    }
+
+    #[test]
+    fn legacy_backup_schema_is_migrated_additively() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE backups (
+                 backup_id TEXT PRIMARY KEY,
+                 owner_authority TEXT NOT NULL,
+                 recovery_authority TEXT,
+                 scope TEXT NOT NULL,
+                 latest_revision INTEGER NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 retired_at INTEGER
+                 );
+                 INSERT INTO backups VALUES ('legacy', 'did:key:legacy-record', NULL, 'identity', 1, 1, 1, NULL);
+",
+            )
+            .unwrap();
+        }
+        let config = PersonBackupConfig {
+            service: ServiceSection {
+                enabled: true,
+                ..ServiceSection::default()
+            },
+            storage: StorageSection {
+                path: path.to_string_lossy().to_string(),
+            },
+            limits: LimitsSection {
+                max_identity_bytes: 100_000,
+                max_full_bytes: 100_000,
+                ..LimitsSection::default()
+            },
+        };
+        let router = build_router_from_config(config).unwrap();
+        drop(router);
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let columns: Vec<String> = {
+            let mut statement = conn.prepare("PRAGMA table_info(backups)").unwrap();
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap();
+            rows.map(|row| row.unwrap()).collect()
+        };
+        assert!(
+            columns
+                .iter()
+                .any(|column| column == "backup_access_authority")
+        );
+        let (owner, access): (String, Option<String>) = conn
+            .query_row(
+                "SELECT owner_authority, backup_access_authority FROM backups WHERE backup_id = 'legacy'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(owner, "did:key:legacy-record");
+        assert!(access.is_none());
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM backups", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

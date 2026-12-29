@@ -19,7 +19,7 @@ centralized-chain-service
 **v0.8.0**（final tag）；除独立 P3 `person-backup-service` 外，`did-sdk`（含
 `keyvault-core` 模块）只通过 `chain-sdk` 的 re-export 消费。P3 服务为使用未随
 `chain-sdk` re-export 的 `PersonBackupEnvelope` 类型直接 pin `did-sdk` 的
-`aimail-phase1` 分支（`c8d8e0b`）；它不读取任何 chain-owner 状态。
+`aimail-phase1` 分支（`c1a0736`）；它不读取任何 chain-owner 状态。
 
 > **0.9.0:** 新增 Person Provider Registry（`/person-providers` 与 `PersonProviderRegistryAdmin`）：
 > root/ChainOwner 治理注册、更新、暂停/激活、撤销与默认设置；公开/attested 读取；记录 Provider
@@ -128,4 +128,4 @@ Apache-2.0，见 [`LICENSE`](LICENSE)。
 
 ## P3 independent Person Backup Service
 
-`services/person-backup-service` is a separate binary/config/SQLite service for opaque encrypted Person backups. It accepts the exact did-sdk `PersonBackupEnvelope` (did-sdk Blake2b digest and `PersonBackupEnvelope-v1-owner` owner/recovery signature input; no service-specific envelope digest), and has no chain-owner state, anchor or state-hash dependency. See [docs/PersonBackupService-Contract.md](docs/PersonBackupService-Contract.md) for the request-auth domain, API, limits and config defaults (`configs/person-backup-service.toml.example`; disabled by default).
+`services/person-backup-service` is a separate binary/config/SQLite service for opaque encrypted Person backups. It accepts the exact did-sdk `PersonBackupEnvelope` (did-sdk Blake2b digest and `PersonBackupEnvelope-v1-owner` owner/recovery signature input; no service-specific envelope digest), pins the optional read-only passphrase-derived `backup_access_authority` (GET/list only; never PUT/retire), and has no chain-owner state, anchor or state-hash dependency. See [docs/PersonBackupService-Contract.md](docs/PersonBackupService-Contract.md) for the request-auth domain, API, limits and config defaults (`configs/person-backup-service.toml.example`; disabled by default).

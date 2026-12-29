@@ -39,6 +39,9 @@ pub struct ValidatedEnvelope {
     pub owner_authority: String,
     /// Optional recovery authority did:key; pinned by the first upload.
     pub recovery_authority: Option<String>,
+    /// Optional passphrase-derived read-only backup access authority did:key;
+    /// pinned by the first upload.
+    pub backup_access_authority: Option<String>,
 }
 
 fn invalid_envelope(message: impl Into<String>) -> BackupError {
@@ -150,6 +153,7 @@ pub fn validate_envelope(
         envelope_bytes: body.len() as u64,
         created_at: envelope.created_at.clone(),
         recovery_authority: envelope.recovery_authority.clone(),
+        backup_access_authority: envelope.backup_access_authority.clone(),
         envelope,
         owner_authority,
     })

@@ -524,7 +524,7 @@ checksum = "092966b41edc516079bdf31ec78a2e0588d1d0c08f78b91d8307215928642b2b"
 [[package]]
 name = "did-sdk"
 version = "0.8.0"
-source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#c8d8e0b68f9d4c23f52d4a75b95402447b8010b5"
+source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#c1a0736cb713975ab93dc792b3372892caaadc9d"
 dependencies = [
  "argon2",
  "async-lock",
@@ -590,7 +590,7 @@ dependencies = [
 [[package]]
 name = "did-sdk-host-platform"
 version = "0.1.0"
-source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#c8d8e0b68f9d4c23f52d4a75b95402447b8010b5"
+source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#c1a0736cb713975ab93dc792b3372892caaadc9d"
 dependencies = [
  "windows-sys 0.61.2",
 ]
