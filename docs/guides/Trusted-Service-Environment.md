@@ -303,8 +303,9 @@ Host roots 经 `AnchorVerifier` 验证 → Gateway 签发并内联交付 EmailBi
 - **Credential 分类。** `CredentialKind` 恰好为 Anchor 或 Vc；Vc 为 `W3cVc` 或 `ProviderVc`。Anchor 与 VC 保持区分；
   proof 与引用（`HostExecutionProof`、`HostRef`、AnchorProof、anchor id、VC hash）不是凭证，不是第三种 kind。
 - **身份备份与 Host 迁移。** 第六份契约定义 Person 级加密备份和新 Host 迁移：`identity` scope 覆盖 Person 根与完整
-  did-sdk store（可导出 KeyVault 项、全部旧 Host 的 VC 与 anchor 证据及 recovery authority 种子）；不可导出硬件 key
-  只存元数据。可选 `full` 再加上 Person 的“其他私有数据”并使用分块 AEAD；`identity` 是单次 AEAD。恢复口令不落盘、不到达
+  did-sdk store（可导出 KeyVault 项、全部旧 Host 的 VC 与 anchor 证据及可备份 recovery authority 种子）；不可导出硬件 key
+  只存元数据。recovery authority 公钥通过 Provider 签发的 `PersonIdentityCredential.recovery_authority` 可选 claim
+  绑定，用于旧机丢失迁移。可选 `full` 再加上 Person 的“其他私有数据”并使用分块 AEAD；`identity` 是单次 AEAD。恢复口令不落盘、不到达
   独立的 Person Backup Service。新 Host 有新 HostKey/HostID 与新 Person authority key；旧 Host 仍有效的凭证与 anchor 是迁移证据，不是新 Host
   的当前凭证。Provider/Gateway/Service 通过各自版本化 issuer policy，在撤销旧 anchor 后自动重签符合条件对象。
 
