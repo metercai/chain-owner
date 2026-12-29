@@ -17,7 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum.workspace = true
-chain-sdk.workspace = true
+did-sdk.workspace = true
 hex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

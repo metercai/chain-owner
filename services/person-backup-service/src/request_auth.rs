@@ -6,7 +6,7 @@
 //! timestamp, nonce, and SHA-256 of the raw request body.
 
 use axum::http::{HeaderMap, StatusCode};
-use chain_sdk::did_sdk::crypto::ed25519;
+use did_sdk::crypto::ed25519;
 use sha2::{Digest, Sha256};
 
 use crate::error::BackupError;
@@ -122,7 +122,7 @@ pub fn authenticate_request(
             "x-person-backup-signature must be 128 lowercase hex characters",
         ));
     }
-    let public = chain_sdk::did_sdk::crypto::decode_did_key_pubkey(&signer).map_err(|_| {
+    let public = did_sdk::crypto::decode_did_key_pubkey(&signer).map_err(|_| {
         BackupError::new(
             StatusCode::UNAUTHORIZED,
             "invalid_request_signer",

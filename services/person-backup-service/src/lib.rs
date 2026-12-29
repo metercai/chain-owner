@@ -2,9 +2,13 @@
 //!
 //! This is an opaque-ciphertext storage service. It deliberately does not
 //! depend on `chain-owner-sdk`, the centralized chain service, chain-owner
-//! [`State`], anchors, snapshots, or any state hash. It has its own binary,
+//! `State`, anchors, snapshots, or any state hash. It has its own binary,
 //! TOML configuration and SQLite data store. It never decrypts an envelope and
 //! never asks for or stores a recovery passphrase.
+//!
+//! Envelope validation is the did-sdk `PersonBackupEnvelope` contract: its
+//! Blake2b digest and `PersonBackupEnvelope-v1-owner` owner/recovery signature
+//! input. P3 defines only its separate HTTP request-auth domain.
 
 mod config;
 mod envelope;
@@ -351,18 +355,13 @@ fn consume_nonce(
     Ok(())
 }
 
-fn envelope_signed_authority<'a>(
+fn envelope_signature_is_authorized(
     envelope: &ValidatedEnvelope,
-    owner_authority: &'a str,
-    recovery_authority: Option<&'a str>,
-) -> Option<&'a str> {
-    if envelope.signature_valid_for(owner_authority) {
-        Some(owner_authority)
-    } else if recovery_authority.is_some_and(|authority| envelope.signature_valid_for(authority)) {
-        recovery_authority
-    } else {
-        None
-    }
+    owner_authority: &str,
+    recovery_authority: Option<&str>,
+) -> bool {
+    envelope.signature_valid_for(owner_authority)
+        || recovery_authority.is_some_and(|authority| envelope.signature_valid_for(authority))
 }
 
 fn revision_size_limit(config: &PersonBackupConfig, scope: BackupScope) -> u64 {
@@ -449,25 +448,18 @@ async fn put_backup(
                 "a backup revision cannot change the identity/full scope",
             ));
         }
-        let signed_by = envelope_signed_authority(
+        if !envelope_signature_is_authorized(
             &envelope,
             &backup.owner_authority,
             backup.recovery_authority.as_deref(),
-        )
-        .ok_or_else(|| {
-            BackupError::new(
+        ) {
+            return Err(BackupError::new(
                 StatusCode::UNAUTHORIZED,
                 "envelope_signature_invalid",
                 "owner_signature is not valid for the pinned owner or recovery authority",
-            )
-        })?;
-        if auth.signer != signed_by {
-            return Err(BackupError::new(
-                StatusCode::FORBIDDEN,
-                "not_authorized_for_backup",
-                "request signer must be the authority that signed the envelope",
             ));
         }
+        check_authority(&auth.signer, backup)?;
         if envelope.revision <= backup.latest_revision {
             return Err(BackupError::new(
                 StatusCode::CONFLICT,
@@ -831,13 +823,13 @@ mod tests {
 
     use super::*;
     use crate::config::{LimitsSection, ServiceSection, StorageSection};
-    use crate::envelope::{envelope_digest, envelope_signing_input};
     use crate::request_auth::{
         NONCE_HEADER, SIGNATURE_HEADER, SIGNER_HEADER, TIMESTAMP_HEADER, body_sha256_hex,
         request_signing_text,
     };
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use did_sdk::{BackupScope, PersonBackupEnvelope, RecoveryPassphrase};
     use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicU64, Ordering};
     use tempfile::{TempDir, tempdir};
@@ -855,13 +847,13 @@ mod tests {
         fn new(label: &str) -> Self {
             let seed: [u8; 32] =
                 Sha256::digest(format!("person-backup-test-{label}").as_bytes()).into();
-            let public = chain_sdk::did_sdk::crypto::ed25519::public_key_from_seed(&seed);
-            let did = chain_sdk::did_sdk::crypto::encode_did_key(&public);
+            let public = did_sdk::crypto::ed25519::public_key_from_seed(&seed);
+            let did = did_sdk::crypto::encode_did_key(&public);
             Self { seed, did }
         }
 
         fn sign(&self, input: &[u8]) -> Vec<u8> {
-            chain_sdk::did_sdk::crypto::ed25519::sign_with_seed(&self.seed, input)
+            did_sdk::crypto::ed25519::sign_with_seed(&self.seed, input)
         }
     }
 
@@ -952,26 +944,29 @@ mod tests {
         owner_did: &str,
         recovery_did: Option<&str>,
         signer: &TestSigner,
-        ciphertext: &str,
+        plaintext: &str,
     ) -> Value {
-        let mut envelope = json!({
-            "profile": ENVELOPE_PROFILE,
-            "backup_id": backup_id,
-            "revision": revision,
-            "created_at": "2026-12-29T00:00:00Z",
-            "scope": scope,
-            "kdf": {"alg": "argon2id", "salt": "c2FsdA", "m_cost": 65536, "t_cost": 3, "p_cost": 1},
-            "aead": {"alg": "xchacha20poly1305", "mode": "single", "nonce": "bm9uY2U"},
-            "ciphertext": ciphertext,
-            "owner_authority": owner_did,
-        });
-        if let Some(recovery_did) = recovery_did {
-            envelope["recovery_authority"] = json!(recovery_did);
-        }
-        envelope["digest"] = json!(envelope_digest(&envelope).unwrap());
-        let input = envelope_signing_input(&envelope).unwrap();
-        envelope["owner_signature"] = json!(hex::encode(signer.sign(&input)));
+        let scope = match scope {
+            "identity" => BackupScope::Identity,
+            "full" => BackupScope::Full,
+            other => panic!("unknown test scope: {other}"),
+        };
+        let passphrase = RecoveryPassphrase::new("person-backup-service-test-passphrase").unwrap();
+        let mut envelope = PersonBackupEnvelope::seal(
+            scope,
+            backup_id,
+            revision,
+            "2026-12-29T00:00:00Z",
+            plaintext.as_bytes(),
+            &passphrase,
+        )
+        .unwrap();
+        envelope.recovery_authority = recovery_did.map(str::to_string);
+        let input = envelope.owner_signing_input(owner_did).unwrap();
         envelope
+            .set_owner_signature(owner_did, &signer.sign(&input))
+            .unwrap();
+        serde_json::to_value(envelope).unwrap()
     }
 
     fn put_request(
@@ -1049,14 +1044,14 @@ mod tests {
             &other,
             "opaque-ciphertext",
         );
-        // `other` signed the envelope but cannot be the owner_authority supplied.
+        // `other` produced the envelope signature while owner_authority names the owner.
         let (status, value) = send(
             &app.router,
-            put_request(backup_id, &bad, &other, now_unix(), &nonce()),
+            put_request(backup_id, &bad, &owner, now_unix(), &nonce()),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
-        assert_eq!(value["error"], "not_authorized_for_backup");
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
+        assert_eq!(value["error"], "envelope_signature_invalid");
 
         // Replace only the signature with another valid-shape but wrong signature.
         bad["owner_signature"] = json!("00".repeat(64));
@@ -1139,6 +1134,23 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let changed_recovery = make_envelope(
+            backup_id,
+            4,
+            "identity",
+            &owner.did,
+            Some(&other.did),
+            &owner,
+            "rev-4-recovery-change",
+        );
+        let (status, value) = send(
+            &app.router,
+            put_request(backup_id, &changed_recovery, &owner, now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["error"], "recovery_authority_mismatch");
 
         let unauthorized_revision = make_envelope(
             backup_id,
@@ -1292,6 +1304,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_chunked_envelope_is_stored_opaque_and_returned_unchanged() {
+        let app = default_app();
+        let (owner, _) = owner_and_recovery();
+        let backup_id = "backup-full";
+        let envelope = make_envelope(
+            backup_id,
+            1,
+            "full",
+            &owner.did,
+            None,
+            &owner,
+            "full-scope-opaque-payload",
+        );
+        assert!(envelope.get("ciphertext").is_none());
+        assert!(!envelope["chunks"].as_array().unwrap().is_empty());
+        let (status, value) = send(
+            &app.router,
+            put_request(backup_id, &envelope, &owner, now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        assert_eq!(value["scope"], "full");
+        let target = format!("/person-backups/{backup_id}");
+        let (status, value) = send(
+            &app.router,
+            signed_request("GET", &target, &owner, Vec::new(), now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["envelope"], envelope);
+    }
+
+    #[tokio::test]
     async fn tampered_digest_ciphertext_and_signature_are_rejected() {
         let app = default_app();
         let (owner, _) = owner_and_recovery();
@@ -1305,7 +1350,14 @@ mod tests {
             &owner,
             "original-ciphertext",
         );
-        envelope["ciphertext"] = json!("tampered-ciphertext");
+        let original_ciphertext = envelope["ciphertext"].as_str().unwrap().to_string();
+        let mut mutated_ciphertext = original_ciphertext.into_bytes();
+        mutated_ciphertext[0] = if mutated_ciphertext[0] == b'A' {
+            b'B'
+        } else {
+            b'A'
+        };
+        envelope["ciphertext"] = json!(String::from_utf8(mutated_ciphertext).unwrap());
         let (status, value) = send(
             &app.router,
             put_request(backup_id, &envelope, &owner, now_unix(), &nonce()),
@@ -1334,6 +1386,34 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
         assert_eq!(value["error"], "envelope_signature_invalid");
+    }
+
+    #[tokio::test]
+    async fn owner_signature_is_required_even_though_did_sdk_marks_it_optional() {
+        let app = default_app();
+        let (owner, _) = owner_and_recovery();
+        let backup_id = "backup-missing-signature";
+        let mut envelope = make_envelope(
+            backup_id,
+            1,
+            "identity",
+            &owner.did,
+            None,
+            &owner,
+            "missing-signature",
+        );
+        envelope
+            .as_object_mut()
+            .unwrap()
+            .remove("owner_signature")
+            .unwrap();
+        let (status, value) = send(
+            &app.router,
+            put_request(backup_id, &envelope, &owner, now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+        assert_eq!(value["error"], "owner_signature_required");
     }
 
     #[tokio::test]
