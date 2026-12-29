@@ -376,7 +376,7 @@ or new AnchorSubject. It closes the identity and credential loop as follows:
   are not credentials and are not a third kind.
 - **Identity backup and Host migration.** The sixth contract defines Person-scoped encrypted backup and migration to
   a new Host: `identity` scope covers the Person root plus the complete did-sdk store (KeyVault, all old-Host VCs
-  and anchor evidence); optional `full` adds all other local app data. A recovery passphrase is never persisted and
+  and anchor evidence); optional `full` adds Person's “other private data”. A recovery passphrase is never persisted and
   never reaches chain-owner. A new Host has a new HostKey/HostID and Person authority key; old-Host still-valid
   credentials and anchors are migration evidence, not new current Host credentials. Provider/Gateway/Service use
   their versioned issuer policies to automatically reissue eligible objects after old anchors are revoked.
