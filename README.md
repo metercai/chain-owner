@@ -122,3 +122,8 @@ Apache-2.0，见 [`LICENSE`](LICENSE)。
   `transition/issuance_policies.rs`). EmailBinding v1 is structural-only and does not use
   `authorized_domains`; DomainControl v1 keeps the domain allowlist. See the central-service
   contract §4.1.1 and `docs/CredentialKind-Taxonomy.md`.
+
+
+## P3 independent Person Backup Service
+
+`services/person-backup-service` is a separate binary/config/SQLite service for opaque encrypted Person backups. It has no chain-owner state, anchor or state-hash dependency. See [docs/PersonBackupService-Contract.md](docs/PersonBackupService-Contract.md) for the signed-request domains, API, limits and config defaults (`configs/person-backup-service.toml.example`; disabled by default).

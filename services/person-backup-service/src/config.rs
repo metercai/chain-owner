@@ -1,0 +1,166 @@
+//! Configuration for the independent Person Backup Service.
+//!
+//! The service is disabled by default. Enabling it is an operator decision via
+//! `[service] enabled = true`; limits are service configuration, not a trust
+//! root and never change the encryption scheme.
+
+use serde::Deserialize;
+
+/// Complete configuration for the Person Backup Service.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PersonBackupConfig {
+    /// Process and feature-flag settings.
+    pub service: ServiceSection,
+    /// Dedicated service-owned SQLite data store.
+    pub storage: StorageSection,
+    /// Quota and retention limits.
+    pub limits: LimitsSection,
+}
+
+/// Service process settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ServiceSection {
+    /// Feature flag: the service refuses to start unless this is true.
+    pub enabled: bool,
+    /// Loopback listen address.
+    pub listen: String,
+    /// Maximum accepted clock skew for signed requests, in seconds.
+    pub request_skew_secs: u64,
+}
+
+impl Default for ServiceSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: "127.0.0.1:18092".to_string(),
+            request_skew_secs: 300,
+        }
+    }
+}
+
+/// Dedicated data store settings (never the chain-owner database).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct StorageSection {
+    /// SQLite database path owned by this service.
+    pub path: String,
+}
+
+impl Default for StorageSection {
+    fn default() -> Self {
+        Self {
+            path: "person-backups.sqlite".to_string(),
+        }
+    }
+}
+
+/// Upload, revision and retention limits.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LimitsSection {
+    /// Maximum serialized envelope JSON body bytes for `scope = "identity"`.
+    pub max_identity_bytes: u64,
+    /// Maximum serialized envelope JSON body bytes for `scope = "full"`.
+    pub max_full_bytes: u64,
+    /// Highest revision number accepted for one backup_id.
+    pub max_revisions_per_backup: u64,
+    /// Number of most-recent revisions whose envelopes are kept.
+    pub revision_retention: u64,
+}
+
+impl Default for LimitsSection {
+    fn default() -> Self {
+        Self {
+            max_identity_bytes: 1_048_576,
+            max_full_bytes: 67_108_864,
+            max_revisions_per_backup: 16,
+            revision_retention: 8,
+        }
+    }
+}
+
+impl PersonBackupConfig {
+    /// Parse a TOML configuration. Missing fields take documented defaults.
+    pub fn from_toml(text: &str) -> Result<Self, String> {
+        toml::from_str(text)
+            .map_err(|error| format!("invalid Person Backup Service config: {error}"))
+    }
+
+    /// Validate configuration invariants before binding a listener.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.service.listen.trim().is_empty() {
+            return Err("service.listen must not be empty".into());
+        }
+        if self.service.request_skew_secs == 0 || self.service.request_skew_secs > 3_600 {
+            return Err("service.request_skew_secs must be 1..=3600".into());
+        }
+        if self.storage.path.trim().is_empty() {
+            return Err("storage.path must not be empty".into());
+        }
+        if self.limits.max_identity_bytes == 0 || self.limits.max_full_bytes == 0 {
+            return Err("max_identity_bytes and max_full_bytes must be > 0".into());
+        }
+        if self.limits.max_full_bytes < self.limits.max_identity_bytes {
+            return Err("max_full_bytes must be >= max_identity_bytes".into());
+        }
+        if self.limits.max_revisions_per_backup == 0 || self.limits.revision_retention == 0 {
+            return Err("max_revisions_per_backup and revision_retention must be > 0".into());
+        }
+        if self.limits.revision_retention > self.limits.max_revisions_per_backup {
+            return Err("revision_retention must be <= max_revisions_per_backup".into());
+        }
+        Ok(())
+    }
+
+    /// Maximum raw HTTP envelope body the router will admit.
+    #[must_use]
+    pub fn body_limit(&self) -> u64 {
+        self.limits
+            .max_identity_bytes
+            .max(self.limits.max_full_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn defaults_are_disabled_and_have_documented_limits() {
+        let config = PersonBackupConfig::default();
+        assert!(!config.service.enabled);
+        assert_eq!(config.service.listen, "127.0.0.1:18092");
+        assert_eq!(config.service.request_skew_secs, 300);
+        assert_eq!(config.limits.max_identity_bytes, 1_048_576);
+        assert_eq!(config.limits.max_full_bytes, 67_108_864);
+        assert_eq!(config.limits.max_revisions_per_backup, 16);
+        assert_eq!(config.limits.revision_retention, 8);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn checked_in_example_config_is_disabled_by_default_and_valid() {
+        let text = include_str!("../../../configs/person-backup-service.toml.example");
+        let config = PersonBackupConfig::from_toml(text).unwrap();
+        assert!(!config.service.enabled);
+        assert_eq!(config.limits.max_identity_bytes, 1_048_576);
+        assert_eq!(config.limits.max_full_bytes, 67_108_864);
+        assert_eq!(config.limits.max_revisions_per_backup, 16);
+        assert_eq!(config.limits.revision_retention, 8);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn partial_toml_uses_defaults_and_rejects_impossible_limits() {
+        let config = PersonBackupConfig::from_toml(
+            "[service]\nenabled = true\nlisten = \"127.0.0.1:18092\"\n[limits]\nmax_identity_bytes = 10\nmax_full_bytes = 5\n",
+        )
+        .unwrap();
+        assert_eq!(config.limits.max_revisions_per_backup, 16);
+        assert!(config.validate().is_err());
+    }
+}

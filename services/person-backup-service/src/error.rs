@@ -1,0 +1,60 @@
+//! HTTP error mapping for the Person Backup Service.
+
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde_json::json;
+
+/// A stable error code, HTTP status and message. No envelope content or key
+/// material is ever included in an error response.
+#[derive(Debug, Clone)]
+pub struct BackupError {
+    /// HTTP status code.
+    pub status: StatusCode,
+    /// Stable snake_case error code.
+    pub code: &'static str,
+    /// Human-readable message.
+    pub message: String,
+}
+
+impl BackupError {
+    /// Construct an error from explicit parts.
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// Internal storage/configuration failure.
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", message)
+    }
+
+    /// Invalid caller input.
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_request", message)
+    }
+}
+
+impl std::fmt::Display for BackupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for BackupError {}
+
+impl IntoResponse for BackupError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({
+                "error": self.code,
+                "message": self.message,
+            })),
+        )
+            .into_response()
+    }
+}

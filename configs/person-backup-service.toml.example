@@ -1,0 +1,19 @@
+# Independent Person Backup Service configuration.
+# The service is disabled by default; this flag is the operator enable switch.
+[service]
+enabled = false
+listen = "127.0.0.1:18092"
+request_skew_secs = 300
+
+# Separate SQLite file owned by this service only. Never point this at the
+# chain-owner database. Data is not part of chain-owner state or state hash.
+[storage]
+path = "data/person-backups.sqlite"
+
+# Service quotas, not a trust root. Limits are measured as serialized envelope
+# JSON bytes for the stated scope; max_full_bytes must be >= max_identity_bytes.
+[limits]
+max_identity_bytes = 1048576
+max_full_bytes = 67108864
+max_revisions_per_backup = 16
+revision_retention = 8
