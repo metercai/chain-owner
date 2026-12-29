@@ -210,7 +210,7 @@ v2 credential 对象。`DelegatedAnchorRequest` 使用 `DelegationAuthorization:
 participant/service attestation。它没有 Chain 后端；HostBinding 只由 Centralized 后端实现，Mock 返回
 `Unsupported`。Host 身份及其 did:key 规则属于 did-sdk。Service-registry 与治理 state 是 host 的职责。
 
-## 7. 五份核心契约
+## 7. 六份核心契约
 
 - [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) — lead 模型。
 - [Centralized Chain Service Contract](CentralizedChain-Service-Contract.zh-CN.md) —
@@ -221,3 +221,5 @@ participant/service attestation。它没有 Chain 后端；HostBinding 只由 Ce
 - [did-sdk Interface
   Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md) —
   Host runtime、trust roots、AnchorVerifier、本地钱包。
+- [身份备份与 Host 迁移契约](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md) —
+  Person 加密备份与新 Host 迁移（规范性草案，尚未实现）。

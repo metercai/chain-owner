@@ -2,14 +2,14 @@
 
 > 语言 / Language: 中文 | [English](Trusted-Service-Environment.en.md)
 
-> 五份核心契约的 lead 文档：本文件定义跨契约的 Principal、Key、Role、Credential、Anchor、VC、Proof 与信任根语义；四份支撑契约定义各自接口的字段、线格式、权限和错误。计划、审计与历史文档不参与规范裁决。
+> 六份核心契约的 lead 文档：本文件定义跨契约的 Principal、Key、Role、Credential、Anchor、VC、Proof 与信任根语义；五份支撑契约定义各自接口的字段、线格式、权限和错误。计划、审计与历史文档不参与规范裁决。
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.9.0 · 2026-12-28 v8 baseline |
+| 版本 | v0.9.0 · 2026-12-29 · Phase 1 闭环（v8 baseline） |
 | 性质 | 规范（Normative） |
 | 权威 | 跨契约模型与判定规则以本文件为准；接口细节以对应支撑契约为准 |
-| 支撑契约 | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md)、[Centralized Chain Service](../CentralizedChain-Service-Contract.md)、[chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.zh-CN.md)、[did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md) |
+| 支撑契约 | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md)、[Centralized Chain Service](../CentralizedChain-Service-Contract.md)、[chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.zh-CN.md)、[did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md)、[did-sdk 身份备份与 Host 迁移](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md) |
 | 读者 | 服务架构师、Gateway/AIMail 集成者、链主治理与安全审计人员 |
 
 ## 1. 目标与信任边界
@@ -39,6 +39,7 @@
 | Host | `HostID` = HostKey 的 Ed25519 did:key | 固定 HostKey；`HostRef = {host_id, host_key_binding_hash}` | HostState v2 + HostKeyBinding v2、HostExecutionProof v2、HostIdentityAnchor、Service/Participant HostBinding、HostLicense v2 |
 | Service | `ServiceID`（稳定、裸 `did:web`） | 该 ServiceID DID document 的 verification method（如 `#service`、`#issuer-mail`） | chain-owner ServiceIdentity + ServiceRoleBinding + 活动 Service HostBinding；live did:web 文档 |
 | Participant | `participant_id` | `controller_did`（锚/断言 issuer）与 `operator` SS58（链写） | chain-owner ParticipantRecord、注册/轮换 proof |
+| Person | `person_id` = 随机 `person:<32 位小写十六进制>` | 独立的 Person authority Ed25519 did:key（必须不同于 HostID） | Provider 签发的 W3C `PersonIdentityCredential`、`IssuedVc` anchor、Provider policy 与 `PersonHostBinding` |
 
 - **Host 与 Service 分离。** Host 是执行与密钥保管实例；Service 是逻辑服务主体。ServiceID 的方法和 role/scope 由
   `ServiceRoleBinding` 授权，实际执行 method 的 Host 还必须持有覆盖其精确 HostRef 的活动 `Service HostBinding`。Service
@@ -54,13 +55,11 @@
 - **Role 判定看当期证据。** participant active、chain role、domain、Service 状态、role binding 的
   state/validity/authority/epoch、当前 HostRef 的 Service HostBinding 都要分别检查；历史签发记录不等于当前授权。manager/owner
   session 等是控制面 Role，不是新的 Principal。
+- **Person 不是链上账本记录。** chain-owner 不保存 Person profile、PersonID 目录或 PersonHostBinding。`person_id` 跨 Host、Address 与 Provider 不变；Provider discovery 只是 §5.1 的元数据登记。Provider 接受与 assurance 门槛是 Service 独立策略。
 
 ## 3. Credential、Anchor、VC 与 Proof
 
-**Credential 的两类核心形态是 Anchor 与 VC。** Anchor 是公开、最小披露的公开记录；VC
-由持有者保存，可包含隐私内容和选择性披露。`ServiceIdentityBinding` v2、`PrincipalHostBinding`、`HostKeyBinding`
-v2、`HostExecutionProof` v2、`AuthorityDelegation` v2 与 `HostLicense` v2 是 Provider Credential，按
-provider 规则验证，不进入 W3C VC 钱包。Proof 是密码学证据，不是另一种 Credential。
+**CredentialKind 顶层恰好两类：Anchor 与 Vc。** Anchor 是公开、最小披露的公开记录；Vc 由持有者保存，可包含隐私内容和选择性披露。Vc 有两种格式：W3C VC（`W3cVc`）与非 W3C/native provider-profile VC（`ProviderVc`）。`ServiceIdentityBinding` v2、`PrincipalHostBinding`、`HostKeyBinding` v2、`AuthorityDelegation` v2、`HostLicense` v2 与 `PersonHostBinding` 是 `ProviderVc`（非 W3C/native）凭证，按 provider 规则验证，不进入 W3C VC 钱包。`PersonIdentityCredential`、`PersonServiceRelationshipVC` 与 EmailBindingVC 是 W3C VC。`HostExecutionProof` v2、`AnchorProof`、HostRef、anchor id 与 VC hash 是 proof 或引用，不是 Credential；不存在第三种 `CredentialKind`。
 
 - **Anchor** 由 chain-owner 或相应权威注册表保存，记录 `anchor_id`、类型/profile、issuer、subject、payload
   hash、`service_id`、生命周期以及可选的 Host 证据（`issuer_host` HostRef、`issuer_host_proof`、`subject_host`）。当前
@@ -70,7 +69,7 @@ provider 规则验证，不进入 W3C VC 钱包。Proof 是密码学证据，不
 - **VC** 保存于持有者；EmailBindingVC 没有顶层 `anchor_id`，用 `credentialStatus.anchorId` 指向 EmailBinding 事实锚。带
   `IssuedVc` 锚的 VC 才以顶层 `anchor_id` 指向凭证锚。`did-sdk` 的 `verify_vc` 只验证格式、issuer proof 与有效期，不查 issuer
   授权或 `credentialStatus`。
-- **`HostLicense` v2 是 Advanced ServiceID 签给 HostID 的 Provider Credential**，不是 DID
+- **`HostLicense` v2 是 Advanced ServiceID 签给 HostID 的 ProviderVc（非 W3C/native Provider VC）**，不是 DID
   document、Anchor、Service HostBinding 或 HostID 注册表。详见 §6.2。
 - **Anchor≠Proof，Anchor≠VC。** chain-owner 的 `AnchorProof` 只证明其 AnchorProof 签名 key 签过某条记录的精确 JSON。
 - **授权另查。** chain-owner 在锚创建时检查 active participant 的 Issuer/ChainOwner 角色、subject/domain、active
@@ -208,7 +207,7 @@ HostIdentityAnchor 和 `host_key_binding_hash`。
 ### 6.2 HostLicense v2
 
 `HostLicense` 是 Advanced 平台以自身 **ServiceID 的 did:web verification method**（role `issuer`、scope
-`mail`）签发的 Provider Credential，格式为 `credential.host-license/v2`，平台侧 grant 为
+`mail`）签发的 ProviderVc（非 W3C/native Provider VC），格式为 `credential.host-license/v2`，平台侧 grant 为
 `credential.host-license-grant/v2`。issuer 是 `issuer_service_id` + `issuer_verification_method`，不是独立的
 did:key issuer authority，也不使用 AuthorityDelegation 或许可证 issuer binding。签发前 Advanced 的 `ServiceSigner`
 用 Host roots 校验 chain-owner attested ServiceIdentity、live did:web、role/scope、authority、epoch 与平台
@@ -232,7 +231,7 @@ HostKeyAgreement 是 HostKey seed 经 HKDF 直接派生的 X25519 子钥（不�
 grant 加密给 recipient HostID/HKB/agreement key。信封字段包含 recipient 信息、ephemeral public key、nonce 与
 ciphertext，AAD/加密绑定 recipient 与交付内容；X25519 ECDH、HKDF 与 ChaCha20-Poly1305 的组合由 did-sdk 定义。API/email
 只交付加密信封，standalone 在 Host main 内用 `HostContext::open_host_license_delivery` 解密。HostLicense 是
-Provider Credential，加密不改变其类型。只有 v2 格式可用，HostLicense v1 及独立 did:key issuer binding 不属于当前信任模型。
+ProviderVc，加密不改变其类型。只有 v2 格式可用，HostLicense v1 及独立 did:key issuer binding 不属于当前信任模型。
 
 ## 7. 治理权限、证明签名与运行边界
 
@@ -274,9 +273,45 @@ Provider Credential，加密不改变其类型。只有 v2 格式可用，HostLi
 Host roots 经 `AnchorVerifier` 验证 → Gateway 签发并内联交付 EmailBindingVC → AIMail 用本地 VC 与 status resolver
 确认 `Valid` → 邮件内容签名只在此时允许。VC 的 issuer 必须等于 anchor 的 issuer。
 
-## 9. 五份契约
+## 9. 第一阶段 Person 身份与凭证闭环（v0.9）
 
-五份文档组成唯一规范闭环，其他计划、审计、历史或备份文档仅供追溯，不参与信任语义裁决：
+第一阶段增加 Person 归属、凭证与 Host 迁移，同时不引入 Person 账本、新 AnchorType 或新 AnchorSubject。闭环如下：
+
+- **Person principal。** `person_id` 是随机 `person:<32 位小写十六进制>`（16 字节 CSPRNG），跨 Host、Address、Provider
+  不变。`Person { person_id, person_authority }` 的 Person authority 是独立的 Ed25519 did:key，必须不同于 HostID。
+  did-sdk 与 chain-owner 都不保存 Person 注册表；Provider Registry 记录只是 Provider 元数据（§5.1）。Service 信任仍由
+  `accepted_provider_ids` 与 `minimum_assurance` 决定，不由 registry 成员关系或 default 决定。
+- **PersonIdentityCredential。** Provider 签发 W3C VC `credential.person-identity/v1`，subject 含 `person_id`、
+  `person_authority`、`host_id`、`assurance`（可选 `display_name`，允许额外 Provider 属性）。它用顶层 `anchor_id`
+  指向已有的 `IssuedVc` anchor，使用已有的 `anchor_payload_hash`，不引入新 AnchorType。同一 Person 可有多张独立验证的
+  Credential；App 永不自行签发它。
+- **PersonHostBinding。** 这是复用 `host.principal-binding/v2` 线结构、`subject_kind = "person"` 的 `ProviderVc`；
+  绑定 Person authority、`person_id`、当前 HostID 与 HostKeyBinding。它只在 did-sdk/App 范围内，永不写入 chain-owner 的
+  `host_bindings` 或 HostIdentityAnchor。调用方提供完整候选集时，同一 Person、同一 Host 各至多一个 active binding；inactive
+  binding 不冲突。
+- **PersonServiceRelationshipVC。** 当前 ServiceID 签发 W3C VC `credential.person-service-relationship/v1`；subject claims
+  包含 `service_id`、`person_id`、`relationship`、`scope`（`person` 或 `address`）、`request_id`、`confirmation_hash`、
+  `host_id`、`confirmed_at`、`valid_until`，`address` 只在 address scope 出现。它用顶层 `anchor_id` 指向已有
+  `IssuedVc` anchor，不引入关系专用 AnchorType。Service 负责 request 一次性与 `request_id` 幂等。
+- **闭环验证链。** `verify_vc` 仍只做格式、签名、有效期，不查 anchor。`verify_person_identity_chain` 检查 typed credential
+  与 proof/日期、`IssuedVc` claim 与 anchor/VC 绑定、anchor currentness、Provider policy/identity/assurance，并与完整的
+  PersonHostBinding 链等值校验。Host key currentness、Provider Registry currentness 与全局唯一性仍由调用方显式检查；
+  缺失或不可验证的证据 fail closed。
+- **两层签发治理。** chain-owner 的不可变 `policy_id@version` 定义按 anchor type 治理 anchor 签发；issuer 侧 did-sdk
+  `IssuancePolicyRegistry` 与 `IssuancePolicyContext` 在 Provider/Service/Gateway 的 VC 签名前治理 VC 签发。每个决策记录
+  policy id/version，并可收紧 `valid_until`；未知、已退役或不可用的 policy fail closed。
+- **Credential 分类。** `CredentialKind` 恰好为 Anchor 或 Vc；Vc 为 `W3cVc` 或 `ProviderVc`。Anchor 与 VC 保持区分；
+  proof 与引用（`HostExecutionProof`、`HostRef`、AnchorProof、anchor id、VC hash）不是凭证，不是第三种 kind。
+- **身份备份与 Host 迁移。** 第六份契约定义 Person 级加密备份和新 Host 迁移：`identity` scope 覆盖 Person 根与完整
+  did-sdk store（KeyVault、全部旧 Host 的 VC 与 anchor 证据）；可选 `full` 再加上其余本地应用数据。恢复口令不落盘、不到达
+  chain-owner。新 Host 有新 HostKey/HostID 与新 Person authority key；旧 Host 仍有效的凭证与 anchor 是迁移证据，不是新 Host
+  的当前凭证。Provider/Gateway/Service 通过各自版本化 issuer policy，在撤销旧 anchor 后自动重签符合条件对象。
+
+第一阶段的实现和验收证据在 AIMail app 仓库（第一阶段验收报告）。本节是跨契约总结；字段级定义仍以五份支撑契约为准。
+
+## 10. 六份契约
+
+六份文档组成唯一规范闭环，其他计划、审计与历史文档仅供追溯，不参与信任语义裁决：
 
 - [Centralized Chain Service Contract](../CentralizedChain-Service-Contract.md) — 链主权威状态、HTTP/WS
   线协议、权限、记录证明与快照。
@@ -288,3 +323,5 @@ Host roots 经 `AnchorVerifier` 验证 → Gateway 签发并内联交付 EmailBi
 - [did-sdk Interface
   Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md) —
   HostRuntime/HostContext、Host 信任根、AnchorVerifier、DID/VC/钱包。
+- [身份备份与 Host 迁移契约](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md) —
+  Person 加密备份、新 Host 迁移授权以及旧 Host 仍有效 VC/anchor 证据的自动重签。

@@ -2,14 +2,14 @@
 
 > Language / 语言: English | [中文](Trusted-Service-Environment.md)
 
-> Lead document of the five core contracts: this document defines the cross-contract semantics of Principal, Key, Role, Credential, Anchor, VC, Proof and trust roots; the four supporting contracts define the fields, wire formats, permissions and errors of their interfaces. Plans, audits and historical documents do not participate in normative decisions.
+> Lead document of the six core contracts: this document defines the cross-contract semantics of Principal, Key, Role, Credential, Anchor, VC, Proof and trust roots; the five supporting contracts define the fields, wire formats, permissions and errors of their interfaces. Plans, audits and historical documents do not participate in normative decisions.
 
 | Item | Value |
 |---|---|
-| Version | v0.9.0 · 2026-12-28 v8 baseline |
+| Version | v0.9.0 · 2026-12-29 · Phase 1 closure (v8 baseline) |
 | Nature | Normative |
 | Authority | This document is authoritative for the cross-contract model and decision rules; interface details follow the corresponding supporting contract |
-| Supporting contracts | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md), [Centralized Chain Service](../CentralizedChain-Service-Contract.md), [chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md), [did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) |
+| Supporting contracts | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md), [Centralized Chain Service](../CentralizedChain-Service-Contract.md), [chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md), [did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md), [did-sdk Identity Backup and Host Migration](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.md) |
 | Audience | Service architects, Gateway/AIMail integrators, chain-owner governance and security auditors |
 
 ## 1. Goals and trust boundaries
@@ -44,6 +44,7 @@ rotatable keys. The v8 Host is the only exception: `HostID` is the Host's Ed2551
 | Host | `HostID` = the Ed25519 did:key of the HostKey | fixed HostKey; `HostRef = {host_id, host_key_binding_hash}` | HostState v2 + HostKeyBinding v2, HostExecutionProof v2, HostIdentityAnchor, Service/Participant HostBinding, HostLicense v2 |
 | Service | `ServiceID` (stable, bare `did:web`) | verification methods in that ServiceID's DID document (for example `#service`, `#issuer-mail`) | chain-owner ServiceIdentity + ServiceRoleBinding + active Service HostBinding; live did:web document |
 | Participant | `participant_id` | `controller_did` (anchor/assertion issuer) and `operator` SS58 (chain writes) | chain-owner ParticipantRecord, registration/rotation proofs |
+| Person | `person_id` = random `person:<32 lowercase hex>` | separate Person authority Ed25519 did:key (must differ from HostID) | Provider-issued W3C `PersonIdentityCredential`, `IssuedVc` anchor, Provider policy and `PersonHostBinding` |
 
 - **Host and Service are separate.** A Host is the execution and key-custody instance; a Service is the logical service
   Principal. A ServiceID method and its role/scope are authorized by `ServiceRoleBinding`; the Host that actually
@@ -65,14 +66,17 @@ rotatable keys. The v8 Host is the only exception: `HostID` is the Host's Ed2551
   state/validity/authority/epoch and the Service HostBinding for the current HostRef must each be checked. Historical
   issuance records do not equal current authority. manager/owner session and similar control-plane roles are not new
   Principals.
+- **Person is not a chain ledger entry.** No chain-owner record contains a Person profile, PersonID catalogue or PersonHostBinding. A Person's `person_id` is stable across Hosts, Addresses and Providers; Provider discovery is only the metadata registry in §5.1. Provider acceptance and assurance thresholds are independent Service policy.
 
 ## 3. Credentials, Anchors, VCs and Proofs
 
-**The two core Credential forms are Anchor and VC.** An Anchor is a public record with minimal disclosure; a VC is held
-by its holder and may contain private content and selective disclosures. `ServiceIdentityBinding` v2,
-`PrincipalHostBinding`, `HostKeyBinding` v2, `HostExecutionProof` v2, `AuthorityDelegation` v2 and `HostLicense` v2 are
-Provider Credentials, verified by provider rules and kept out of the W3C VC wallet. A Proof is cryptographic evidence,
-not another Credential.
+**CredentialKind has exactly two values: Anchor and Vc.** An Anchor is a public record with minimal disclosure; a Vc is
+held by its holder and may contain private content and selective disclosures. A Vc has two formats: W3C VC
+(`W3cVc`) and non-W3C/native provider-profile VC (`ProviderVc`). `ServiceIdentityBinding` v2, `PrincipalHostBinding`,
+`HostKeyBinding` v2, `AuthorityDelegation` v2, `HostLicense` v2 and `PersonHostBinding` are `ProviderVc` (non-W3C/native)
+VCs, verified by provider rules and kept out of the W3C VC wallet. `PersonIdentityCredential`,
+`PersonServiceRelationshipVC` and EmailBindingVC are W3C VCs. `HostExecutionProof` v2, `AnchorProof`, HostRef, an
+anchor id and a VC hash are proofs or references, not Credentials; there is no third `CredentialKind`.
 
 - **Anchor** records are kept by chain-owner or the corresponding authoritative registry. They record `anchor_id`,
   type/profile, issuer, subject, payload hash, `service_id`, lifecycle and optional Host evidence (`issuer_host`
@@ -83,7 +87,7 @@ not another Credential.
   anchor through `credentialStatus.anchorId`. Only a VC with an `IssuedVc` anchor references a credential anchor in a
   top-level `anchor_id`. `did-sdk`'s `verify_vc` checks only format, issuer proof and expiry; it does not check issuer
   authority or `credentialStatus`.
-- **`HostLicense` v2 is a Provider Credential issued by an Advanced ServiceID to a HostID**; it is not a DID document,
+- **`HostLicense` v2 is a `ProviderVc` (non-W3C/native Provider VC) issued by an Advanced ServiceID to a HostID**; it is not a DID document,
   Anchor, Service HostBinding or HostID registry. See §6.2.
 - **Anchor≠Proof, Anchor≠VC.** chain-owner's `AnchorProof` only proves that its AnchorProof signing key signed the exact
   JSON of a record.
@@ -249,7 +253,7 @@ current active HostIdentityAnchor and `host_key_binding_hash`.
 
 ### 6.2 HostLicense v2
 
-`HostLicense` is a Provider Credential issued by the Advanced platform through its own **ServiceID's did:web
+`HostLicense` is a `ProviderVc` (non-W3C/native Provider VC) issued by the Advanced platform through its own **ServiceID's did:web
 verification method** (role `issuer`, scope `mail`), in the format `credential.host-license/v2`; the platform-side grant
 is `credential.host-license-grant/v2`. The issuer is `issuer_service_id` + `issuer_verification_method`, not an
 independent did:key issuer authority, and it uses neither AuthorityDelegation nor a license issuer binding. Before
@@ -275,7 +279,7 @@ to the recipient HostID/HKB/agreement key in a `host.license-delivery/v1` envelo
 recipient information, an ephemeral public key, nonce and ciphertext; the AAD/encryption binds the recipient and
 delivered content. The combination of X25519 ECDH, HKDF and ChaCha20-Poly1305 is defined by did-sdk. API/email delivers
 only the encrypted envelope; standalone decrypts it inside the Host main with `HostContext::open_host_license_delivery`.
-HostLicense is a Provider Credential, and encryption does not change its type. Only the v2 format is usable; HostLicense
+HostLicense is a `ProviderVc`, and encryption does not change its type. Only the v2 format is usable; HostLicense
 v1 and a separate did:key issuer binding are not part of the current trust model.
 
 ## 7. Governance authority, proof signing and runtime boundaries
@@ -333,9 +337,56 @@ returns an `AnchorProof` → the verifier verifies it with Host roots via `Ancho
 an EmailBindingVC inline → AIMail confirms `Valid` with the local VC and status resolver → email-content signing is
 allowed only then. The VC issuer must equal the anchor issuer.
 
-## 9. The five contracts
+## 9. Phase 1 Person identity and credential closure (v0.9)
 
-The five documents form the single normative loop; other plans, audits, historical or backup documents are for
+Phase 1 adds Person attribution, credentials and Host migration without introducing a Person ledger, new AnchorType
+or new AnchorSubject. It closes the identity and credential loop as follows:
+
+- **Person principal.** `person_id` is random `person:<32 lowercase hex>` (16 CSPRNG bytes) and is stable across
+  Hosts, Addresses and Providers. `Person { person_id, person_authority }` carries a separate Ed25519 did:key
+  Person authority that must differ from the HostID. did-sdk and chain-owner keep no Person registry; a Provider
+  Registry record is Provider metadata only (§5.1). Service trust remains `accepted_provider_ids` plus
+  `minimum_assurance`, not registry membership or default.
+- **PersonIdentityCredential.** The Provider issues the W3C VC `credential.person-identity/v1`. Its subject has
+  `person_id`, `person_authority`, `host_id` and `assurance` (optional `display_name`; extra provider attributes
+  allowed). It has top-level `anchor_id` on the existing `IssuedVc` anchor and uses the existing
+  `anchor_payload_hash`; it introduces no new AnchorType. A Person can hold multiple independently verified
+  credentials; the App never self-issues this credential.
+- **PersonHostBinding.** This is a `ProviderVc` using the existing `host.principal-binding/v2` wire shape with
+  `subject_kind = "person"`; it binds the Person authority, `person_id`, current HostID and HostKeyBinding. It is
+  did-sdk/App-scoped and is never written to chain-owner `host_bindings` or HostIdentityAnchor. The complete
+  caller-supplied candidate set must have at most one active binding per Person and per Host; inactive bindings do
+  not conflict.
+- **PersonServiceRelationshipVC.** The current ServiceID issues the W3C VC profile
+  `credential.person-service-relationship/v1`; subject claims include `service_id`, `person_id`, `relationship`,
+  `scope` (`person` or `address`), `request_id`, `confirmation_hash`, `host_id`, `confirmed_at` and `valid_until`,
+  with `address` only for address scope. It uses top-level `anchor_id` on the existing `IssuedVc` anchor and no
+  relationship-specific AnchorType. Service request once-ness and `request_id` idempotency are Service duties.
+- **Closed verification chain.** `verify_vc` alone remains format/signature/expiry only and never checks anchors.
+  `verify_person_identity_chain` checks the typed credential and proof/dates, the `IssuedVc` claim and
+  anchor/VC binding, anchor currentness, the Provider policy/identity/assurance, and equality with the complete
+  PersonHostBinding chain. Host key currentness, Provider Registry currentness and global uniqueness remain
+  explicit caller checks; missing or unverifiable evidence fails closed.
+- **Two-layer issuance governance.** chain-owner's immutable `policy_id@version` definitions govern anchor
+  issuance by anchor type. Issuer-side did-sdk `IssuancePolicyRegistry` and `IssuancePolicyContext` govern Provider,
+  Service and Gateway VC issuance before signing. Each decision records the policy id/version and can cap
+  `valid_until`; unknown, retired or unavailable policy fails closed.
+- **Credential taxonomy.** `CredentialKind` is exactly Anchor or Vc; Vc is `W3cVc` or `ProviderVc`. Anchor and VC
+  remain distinct; proof and reference artifacts (`HostExecutionProof`, `HostRef`, AnchorProof, anchor id, VC hash)
+  are not credentials and are not a third kind.
+- **Identity backup and Host migration.** The sixth contract defines Person-scoped encrypted backup and migration to
+  a new Host: `identity` scope covers the Person root plus the complete did-sdk store (KeyVault, all old-Host VCs
+  and anchor evidence); optional `full` adds all other local app data. A recovery passphrase is never persisted and
+  never reaches chain-owner. A new Host has a new HostKey/HostID and Person authority key; old-Host still-valid
+  credentials and anchors are migration evidence, not new current Host credentials. Provider/Gateway/Service use
+  their versioned issuer policies to automatically reissue eligible objects after old anchors are revoked.
+
+The implementation and acceptance evidence for this phase are in the AIMail app repository (Phase 1 acceptance
+report). This section is the cross-contract summary; field-level definitions remain in the five supporting contracts.
+
+## 10. The six contracts
+
+The six documents form the single normative loop; other plans, audits and historical documents are for
 traceability only and do not decide trust semantics:
 
 - [Centralized Chain Service Contract](../CentralizedChain-Service-Contract.md) — chain-owner authoritative state, HTTP/WS
@@ -346,3 +397,5 @@ traceability only and do not decide trust semantics:
   service-side chain capability, ServiceSigner, attested reads and VC/SD orchestration.
 - [did-sdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) —
   HostRuntime/HostContext, Host trust roots, AnchorVerifier, DID/VC/wallet.
+- [Identity Backup and Host Migration Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.md) —
+  encrypted Person backup, new-Host migration grant, and automatic reissue of still-valid old-Host VCs/anchor evidence.

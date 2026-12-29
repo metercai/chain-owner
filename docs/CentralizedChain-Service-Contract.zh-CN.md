@@ -296,7 +296,7 @@ audit 时执行 audit-chain 检查，并拒绝低于 snapshot head 的 floor（4
 authority state。HostBinding 属于 state hash 与 snapshots 中的 `host_bindings`。需要 Service HostBinding
 证据的客户端必须使用 attested 端点并用 Host root 校验；其他路由不是替代信任来源。
 
-## 6. 五份核心契约
+## 6. 六份核心契约
 
 - [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.md) — lead 模型。
 - [ChainOwnerSdk Interface Contract](ChainOwnerSdk-Interface-Contract.zh-CN.md) — governance proof 与
@@ -307,3 +307,5 @@ authority state。HostBinding 属于 state hash 与 snapshots 中的 `host_bindi
 - [did-sdk Interface
   Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md) —
   Host runtime、trust roots、AnchorVerifier 与本地钱包。
+- [身份备份与 Host 迁移契约](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md) —
+  Person 加密备份与新 Host 迁移（规范性草案，尚未实现）。

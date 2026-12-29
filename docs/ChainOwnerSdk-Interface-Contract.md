@@ -304,10 +304,11 @@ participant/service attestations. It has no Chain backend; HostBindings are impl
 Centralized backend only; Mock returns `Unsupported`. Host identity and its did:key rules
 belong to did-sdk. Service-registry and governance state are host responsibilities.
 
-## 7. Five-document core
+## 7. Six-document core
 
 - [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.en.md) — lead model.
 - [Centralized Chain Service Contract](CentralizedChain-Service-Contract.md) — routes, authority,
   wire signatures, record proofs and snapshots.
 - [chain-sdk Interface Contract](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md) — ChainSdk trait, ServiceSigner, attested reads, VC/SD.
 - [did-sdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) — Host runtime, trust roots, AnchorVerifier, local wallet.
+- [Identity Backup and Host Migration Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.md) — Person encrypted backup and new-Host migration (normative draft, not implemented).

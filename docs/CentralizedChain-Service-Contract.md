@@ -449,10 +449,11 @@ authority state. HostBindings are part of `host_bindings` in the state hash and 
 Clients that need evidence of a Service HostBinding must use the attested endpoint and verify it
 against Host roots; other routes are not alternate sources of trust.
 
-## 6. Five-document core
+## 6. Six-document core
 
 - [Trusted-Service-Environment.md](guides/Trusted-Service-Environment.en.md) — lead model.
 - [ChainOwnerSdk Interface Contract](ChainOwnerSdk-Interface-Contract.md) — governance proof and
   Service Registry/HostBinding administration.
 - [chain-sdk Interface Contract](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md) — service-side reads, ServiceSigner and VC/SD orchestration.
 - [did-sdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) — Host runtime, trust roots, AnchorVerifier and local wallet.
+- [Identity Backup and Host Migration Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.md) — Person encrypted backup and new-Host migration (normative draft, not implemented).
