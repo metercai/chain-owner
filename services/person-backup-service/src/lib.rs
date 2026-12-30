@@ -10,6 +10,7 @@
 mod backup_v2;
 mod config;
 mod error;
+mod rate_limit;
 mod request_auth;
 
 pub use config::{LimitsSection, PersonBackupConfig, ServiceSection, StorageSection};
@@ -28,6 +29,7 @@ use did_sdk::backup_v2::{PERSON_BACKUP_CATALOG_PROFILE, PERSON_BACKUP_OBJECT_PRO
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
+use rate_limit::V2RateLimiter;
 use request_auth::RequestAuth;
 
 // Legacy v1 payload schema, retained so already-stored rows (and the shared request-nonce
@@ -70,6 +72,7 @@ CREATE TABLE IF NOT EXISTS used_request_nonces (
 struct BackupState {
     config: PersonBackupConfig,
     db: Mutex<Connection>,
+    v2_rate_limiter: V2RateLimiter,
 }
 
 fn now_unix() -> u64 {
@@ -132,9 +135,11 @@ fn build_state(config: PersonBackupConfig) -> Result<Arc<BackupState>, BackupErr
     conn.execute_batch(SCHEMA).map_err(db_error)?;
     migrate_schema(&conn).map_err(db_error)?;
     backup_v2::initialize_schema(&conn)?;
+    let v2_rate_limiter = V2RateLimiter::new(config.service.rate_limit_v2_max_signers);
     Ok(Arc::new(BackupState {
         config,
         db: Mutex::new(conn),
+        v2_rate_limiter,
     }))
 }
 
@@ -325,12 +330,19 @@ mod tests {
     }
 
     fn test_app(limits: LimitsSection) -> TestApp {
-        let dir = tempdir().unwrap();
-        let config = PersonBackupConfig {
-            service: ServiceSection {
+        test_app_with_service(
+            limits,
+            ServiceSection {
                 enabled: true,
                 ..ServiceSection::default()
             },
+        )
+    }
+
+    fn test_app_with_service(limits: LimitsSection, service: ServiceSection) -> TestApp {
+        let dir = tempdir().unwrap();
+        let config = PersonBackupConfig {
+            service,
             storage: StorageSection {
                 path: dir
                     .path()
@@ -391,13 +403,22 @@ mod tests {
     }
 
     async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
+        let (status, _, value) = send_with_headers(app, request).await;
+        (status, value)
+    }
+
+    async fn send_with_headers(
+        app: &Router,
+        request: Request<Body>,
+    ) -> (StatusCode, axum::http::HeaderMap, Value) {
         let response = app.clone().oneshot(request).await.unwrap();
         let status = response.status();
+        let headers = response.headers().clone();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        (status, value)
+        (status, headers, value)
     }
 
     const TEST_PASSPHRASE: &str = "person-backup-service-test-passphrase";
@@ -868,6 +889,62 @@ mod tests {
         );
         let mut altered = snapshot.clone();
         altered.digest = format!("blake2b:{}", "00".repeat(32));
+        altered.validate_structure().unwrap();
+        let snapshot_target = format!("/person-backups/{backup_set_id}/identity/{host_id}/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                serde_json::to_vec(&altered).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog2, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "catalog_reference_mismatch");
+    }
+
+    #[tokio::test]
+    async fn backup_v2_catalog_reference_size_metadata_is_consistent() {
+        let app = default_app();
+        let owner = TestSigner::new("v2-size-owner");
+        let passphrase = test_passphrase();
+        let backup_set_id = "backup-set-v2-size-binding";
+        let host_id = TestSigner::new("v2-size-host").did;
+        let catalog1 = new_v2_catalog(backup_set_id, &owner, None);
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog1, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let snapshot = catalog1
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_id,
+                1,
+                None,
+                "2026-12-30T00:01:00Z",
+                empty_store_snapshot(),
+            )
+            .unwrap();
+        let catalog2 = sign_v2_catalog(
+            catalog1.append_identity_snapshot(&snapshot).unwrap(),
+            &owner,
+        );
+        let mut altered = snapshot.clone();
+        altered.size += 1;
         altered.validate_structure().unwrap();
         let snapshot_target = format!("/person-backups/{backup_set_id}/identity/{host_id}/1");
         let (status, value) = send(
@@ -1609,6 +1686,396 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{value}");
         assert_eq!(value["error"], "object_conflict");
+    }
+
+    #[tokio::test]
+    async fn backup_v2_per_object_byte_caps_boundary_and_reject() {
+        let owner = TestSigner::new("v2-cap-owner");
+        let passphrase = test_passphrase();
+        let backup_set_id = "backup-set-v2-object-caps";
+        let host_id = TestSigner::new("v2-cap-host").did;
+        let catalog1 = new_v2_catalog(backup_set_id, &owner, None);
+        let snapshot = catalog1
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_id,
+                1,
+                None,
+                "2026-12-30T00:01:00Z",
+                empty_store_snapshot(),
+            )
+            .unwrap();
+        let snapshot_body = serde_json::to_vec(&snapshot).unwrap();
+        let catalog2 = sign_v2_catalog(
+            catalog1.append_identity_snapshot(&snapshot).unwrap(),
+            &owner,
+        );
+        let block = catalog2
+            .seal_private_block(
+                &passphrase,
+                "2026-12-30",
+                "Asia/Shanghai",
+                1,
+                "2026-12-30T00:02:00Z",
+                json!({"mail": "cap-boundary-block"}),
+            )
+            .unwrap();
+        let block_body = serde_json::to_vec(&block).unwrap();
+        let catalog3 = sign_v2_catalog(catalog2.append_private_block(&block).unwrap(), &owner);
+
+        let app = test_app(LimitsSection {
+            max_v2_identity_object_bytes: snapshot_body.len() as u64,
+            max_v2_private_block_bytes: block_body.len() as u64,
+            ..LimitsSection::default()
+        });
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog1, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let snapshot_target = format!("/person-backups/{backup_set_id}/identity/{host_id}/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                snapshot_body.clone(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let mut padded_snapshot = vec![b' '];
+        padded_snapshot.extend_from_slice(&snapshot_body);
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                padded_snapshot,
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{value}");
+        assert_eq!(value["error"], "identity_snapshot_too_large");
+
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog2, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let block_target = format!("/person-backups/{backup_set_id}/private/2026-12-30/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &block_target,
+                &owner,
+                block_body.clone(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let mut padded_block = vec![b' '];
+        padded_block.extend_from_slice(&block_body);
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &block_target,
+                &owner,
+                padded_block,
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{value}");
+        assert_eq!(value["error"], "private_block_too_large");
+
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog3, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &block_target,
+                &owner,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value, serde_json::to_value(&block).unwrap());
+    }
+
+    #[tokio::test]
+    async fn backup_v2_collection_total_byte_quota_boundary_and_no_partial_state() {
+        let owner = TestSigner::new("v2-total-bytes-owner");
+        let passphrase = test_passphrase();
+        let backup_set_id = "backup-set-v2-total-bytes";
+        let host_id = TestSigner::new("v2-total-bytes-host").did;
+        let catalog1 = new_v2_catalog(backup_set_id, &owner, None);
+        let snapshot = catalog1
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_id,
+                1,
+                None,
+                "2026-12-30T00:01:00Z",
+                empty_store_snapshot(),
+            )
+            .unwrap();
+        let catalog2 = sign_v2_catalog(
+            catalog1.append_identity_snapshot(&snapshot).unwrap(),
+            &owner,
+        );
+        let block = catalog1
+            .seal_private_block(
+                &passphrase,
+                "2026-12-30",
+                "Asia/Shanghai",
+                1,
+                "2026-12-30T00:02:00Z",
+                json!({"mail": "total-quota-block"}),
+            )
+            .unwrap();
+        let catalog_block = sign_v2_catalog(catalog1.append_private_block(&block).unwrap(), &owner);
+        let catalog1_bytes = serde_json::to_vec(&catalog1).unwrap().len() as u64;
+        let snapshot_bytes = serde_json::to_vec(&snapshot).unwrap().len() as u64;
+        let app = test_app(LimitsSection {
+            max_v2_collection_total_bytes: catalog1_bytes + snapshot_bytes,
+            ..LimitsSection::default()
+        });
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog1, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        // Exact stored total boundary: catalog1 + snapshot == quota is accepted.
+        let snapshot_target = format!("/person-backups/{backup_set_id}/identity/{host_id}/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                serde_json::to_vec(&snapshot).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        // A second object would exceed the per-collection byte quota.
+        let block_target = format!("/person-backups/{backup_set_id}/private/2026-12-30/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &block_target,
+                &owner,
+                serde_json::to_vec(&block).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "collection_storage_quota_exceeded");
+
+        // The rejected block left no row behind, so a catalog referencing it fails as missing.
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog_block, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "catalog_object_missing");
+
+        // Publishing the snapshot would add catalog bytes on top of the exact boundary.
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog2, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "collection_storage_quota_exceeded");
+
+        // The failed object/catalog writes left the collection at revision 1.
+        let catalog_target = format!("/person-backups/{backup_set_id}/catalog");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &catalog_target,
+                &owner,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["catalog_revision"], 1);
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &snapshot_target[..snapshot_target.rfind('/').unwrap()],
+                &owner,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+        assert_eq!(value["error"], "identity_snapshot_not_found");
+    }
+
+    #[tokio::test]
+    async fn backup_v2_authenticated_rate_limit_is_per_signer_with_retry_after() {
+        let app = test_app_with_service(
+            LimitsSection::default(),
+            ServiceSection {
+                enabled: true,
+                rate_limit_v2_requests_per_window: 2,
+                rate_limit_v2_window_secs: 60,
+                rate_limit_v2_max_signers: 2,
+                ..ServiceSection::default()
+            },
+        );
+        let owner = TestSigner::new("v2-rate-owner");
+        let backup_set_id = "backup-set-v2-rate";
+        let catalog = new_v2_catalog(backup_set_id, &owner, None);
+        let catalog_target = format!("/person-backups/{backup_set_id}/catalog");
+
+        // A bad signature is rejected before rate accounting and cannot consume quota.
+        let now = now_unix();
+        let mut invalid = signed_request("GET", &catalog_target, &owner, Vec::new(), now, &nonce());
+        invalid
+            .headers_mut()
+            .insert(SIGNATURE_HEADER, "00".repeat(64).parse().unwrap());
+        let (status, _) = send(&app.router, invalid).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // The two-request per-signer budget allows exactly two valid requests.
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let (status, _) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &catalog_target,
+                &owner,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, headers, value) = send_with_headers(
+            &app.router,
+            signed_request(
+                "GET",
+                &catalog_target,
+                &owner,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{value}");
+        assert_eq!(value["error"], "rate_limited");
+        let retry_after: u64 = headers
+            .get("retry-after")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=60).contains(&retry_after), "Retry-After={retry_after}");
+
+        // Health is unauthenticated and unaffected; old v1 paths remain unmounted 404.
+        let (status, value) = send(
+            &app.router,
+            Request::builder()
+                .method("GET")
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["api_version"], "v2");
+        let v1_target = format!("/person-backups/{backup_set_id}");
+        let (status, _) = send(
+            &app.router,
+            signed_request("GET", &v1_target, &owner, Vec::new(), now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Another authenticated signer has an independent bucket.
+        let access = access_authority_for(backup_set_id);
+        let (status, _) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &catalog_target,
+                &access,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The owner's exhausted bucket remains limited.
+        let (status, _, value) = send_with_headers(
+            &app.router,
+            signed_request(
+                "GET",
+                &catalog_target,
+                &owner,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{value}");
     }
 
     #[tokio::test]

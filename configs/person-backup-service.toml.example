@@ -4,6 +4,10 @@
 enabled = false
 listen = "127.0.0.1:18092"
 request_skew_secs = 300
+# Authenticated v2 requests: fixed-window per-signer budget and bounded bucket memory.
+rate_limit_v2_requests_per_window = 120
+rate_limit_v2_window_secs = 60
+rate_limit_v2_max_signers = 4096
 
 # Separate SQLite file owned by this service only. Never point this at the
 # chain-owner database. Data is not part of chain-owner state or state hash.
@@ -22,3 +26,8 @@ revision_retention = 8
 max_v2_catalog_revisions = 4096
 max_v2_identity_snapshots = 1024
 max_v2_private_blocks = 16384
+# Per-object raw HTTP body caps; the service-wide HTTP body limit above also bounds them.
+max_v2_identity_object_bytes = 1048576
+max_v2_private_block_bytes = 16777216
+# Total stored v2 bytes (catalog + object JSON) per backup_set_id.
+max_v2_collection_total_bytes = 268435456

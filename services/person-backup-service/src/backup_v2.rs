@@ -19,7 +19,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::request_auth::authenticate_request;
+use crate::request_auth::{RequestAuth, authenticate_request};
 use crate::{
     BackupError, BackupState, consume_nonce, db_error, now_unix, request_target, validate_backup_id,
 };
@@ -150,6 +150,35 @@ fn conflict(code: &'static str, message: impl Into<String>) -> BackupError {
     v2_error(StatusCode::CONFLICT, code, message)
 }
 
+/// Verify the P3 request signature, then charge one request to the authenticated
+/// signer's fixed-window rate-limit bucket. Failed signature verification never
+/// reaches the limiter; health has no authentication and is never limited.
+fn authenticate_v2(
+    state: &BackupState,
+    headers: &HeaderMap,
+    method: &str,
+    target: &str,
+    body: &[u8],
+    now: u64,
+    skew_secs: u64,
+) -> Result<RequestAuth, BackupError> {
+    let auth = authenticate_request(headers, method, target, body, now, skew_secs)?;
+    if let Err(retry_after_secs) = state.v2_rate_limiter.check(
+        &auth.signer,
+        now,
+        state.config.service.rate_limit_v2_requests_per_window,
+        state.config.service.rate_limit_v2_window_secs,
+    ) {
+        return Err(v2_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "authenticated request rate limit exceeded for this signer",
+        )
+        .with_retry_after(retry_after_secs));
+    }
+    Ok(auth)
+}
+
 fn invalid_catalog(error: BackupV2Error) -> BackupError {
     let message = error.to_string();
     match error {
@@ -271,6 +300,33 @@ fn load_private_block(
                 .map_err(|error| BackupError::internal(format!("stored private block: {error}")))
         })
         .transpose()
+}
+
+/// Sum of stored catalog-history JSON bytes and identity/private object JSON bytes
+/// for one backup_set_id. The duplicate latest catalog cache on the collection row is
+/// excluded. These are service-computed UTF-8 byte lengths, never client `size` metadata.
+fn collection_stored_bytes(tx: &Transaction<'_>, backup_set_id: &str) -> Result<u64, BackupError> {
+    let total: i64 = tx
+        .query_row(
+            "SELECT COALESCE(SUM(bytes), 0) FROM ( \
+             SELECT LENGTH(CAST(catalog_json AS BLOB)) AS bytes \
+             FROM backup_v2_catalogs WHERE backup_set_id = ?1 \
+             UNION ALL \
+             SELECT LENGTH(CAST(object_json AS BLOB)) AS bytes \
+             FROM backup_v2_identity_snapshots WHERE backup_set_id = ?1 \
+             UNION ALL \
+             SELECT LENGTH(CAST(object_json AS BLOB)) AS bytes \
+             FROM backup_v2_private_blocks WHERE backup_set_id = ?1 \
+             )",
+            params![backup_set_id],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    Ok(total.max(0) as u64)
+}
+
+fn quota_conflict(code: &'static str, message: impl Into<String>) -> BackupError {
+    conflict(code, message)
 }
 
 fn authorize_write(collection: &CollectionRecord, signer: &str) -> Result<(), BackupError> {
@@ -555,7 +611,8 @@ fn put_catalog_inner(
     body: &[u8],
 ) -> Result<(StatusCode, Json<Value>), BackupError> {
     let now = now_unix();
-    let auth = authenticate_request(
+    let auth = authenticate_v2(
+        state,
         headers,
         method,
         target,
@@ -690,6 +747,14 @@ fn put_catalog_inner(
             }
             let previous = latest_catalog(&collection)?;
             verify_catalog_append(&tx, &previous, &catalog)?;
+            let projected_total_bytes = collection_stored_bytes(&tx, &backup_set_id)?
+                .saturating_add(catalog_json.len() as u64);
+            if projected_total_bytes > state.config.limits.max_v2_collection_total_bytes {
+                return Err(quota_conflict(
+                    "collection_storage_quota_exceeded",
+                    "stored v2 bytes would exceed max_v2_collection_total_bytes for this collection",
+                ));
+            }
             consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
             tx.execute(
                 "INSERT INTO backup_v2_catalogs (backup_set_id, catalog_revision, \
@@ -743,6 +808,12 @@ fn put_catalog_inner(
                 "the first catalog must carry a valid owner signature",
             )
         })?;
+        if catalog_json.len() as u64 > state.config.limits.max_v2_collection_total_bytes {
+            return Err(quota_conflict(
+                "collection_storage_quota_exceeded",
+                "stored v2 bytes would exceed max_v2_collection_total_bytes for this collection",
+            ));
+        }
         consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
         tx.execute(
             "INSERT INTO backup_v2_collections (backup_set_id, person_id, owner_authority, \
@@ -837,7 +908,8 @@ fn get_catalog_inner(
     body: &[u8],
 ) -> Result<Json<Value>, BackupError> {
     let now = now_unix();
-    let auth = authenticate_request(
+    let auth = authenticate_v2(
+        state,
         headers,
         "GET",
         target,
@@ -921,7 +993,8 @@ fn get_identity_inner(
     body: &[u8],
 ) -> Result<Json<Value>, BackupError> {
     let now = now_unix();
-    let auth = authenticate_request(
+    let auth = authenticate_v2(
+        state,
         headers,
         "GET",
         target,
@@ -1031,7 +1104,8 @@ async fn put_identity_snapshot(
 ) -> Result<(StatusCode, Json<Value>), BackupError> {
     let now = now_unix();
     let target = request_target(&uri);
-    let auth = authenticate_request(
+    let auth = authenticate_v2(
+        &state,
         &headers,
         "PUT",
         &target,
@@ -1040,6 +1114,13 @@ async fn put_identity_snapshot(
         state.config.service.request_skew_secs,
     )?;
     validate_backup_id(&backup_set_id)?;
+    if body.len() as u64 > state.config.limits.max_v2_identity_object_bytes {
+        return Err(v2_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "identity_snapshot_too_large",
+            "identity snapshot raw body exceeds max_v2_identity_object_bytes",
+        ));
+    }
     let snapshot = parse_identity(&body)?;
     if snapshot.backup_set_id != backup_set_id {
         return Err(conflict(
@@ -1141,9 +1222,29 @@ async fn put_identity_snapshot(
             "parent_version must name the host's current latest (or be absent for version 1)",
         ));
     }
-    consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
     let snapshot_json = serde_json::to_string(&snapshot)
         .map_err(|error| BackupError::internal(error.to_string()))?;
+    let old_object_bytes = if replace_orphan {
+        tx.query_row(
+            "SELECT LENGTH(CAST(object_json AS BLOB)) FROM backup_v2_identity_snapshots \
+             WHERE backup_set_id = ?1 AND host_id = ?2 AND identity_version = ?3",
+            params![&backup_set_id, &host_id, snapshot.identity_version as i64],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(db_error)? as u64
+    } else {
+        0
+    };
+    let projected_total_bytes = collection_stored_bytes(&tx, &backup_set_id)?
+        .saturating_sub(old_object_bytes)
+        .saturating_add(snapshot_json.len() as u64);
+    if projected_total_bytes > state.config.limits.max_v2_collection_total_bytes {
+        return Err(quota_conflict(
+            "collection_storage_quota_exceeded",
+            "stored v2 bytes would exceed max_v2_collection_total_bytes for this collection",
+        ));
+    }
+    consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
     let parent_i64 = snapshot
         .parent_version
         .map(i64::try_from)
@@ -1216,7 +1317,8 @@ fn get_private_inner(
     body: &[u8],
 ) -> Result<Json<Value>, BackupError> {
     let now = now_unix();
-    let auth = authenticate_request(
+    let auth = authenticate_v2(
+        state,
         headers,
         "GET",
         target,
@@ -1325,7 +1427,8 @@ async fn put_private_block(
 ) -> Result<(StatusCode, Json<Value>), BackupError> {
     let now = now_unix();
     let target = request_target(&uri);
-    let auth = authenticate_request(
+    let auth = authenticate_v2(
+        &state,
         &headers,
         "PUT",
         &target,
@@ -1334,6 +1437,13 @@ async fn put_private_block(
         state.config.service.request_skew_secs,
     )?;
     validate_backup_id(&backup_set_id)?;
+    if body.len() as u64 > state.config.limits.max_v2_private_block_bytes {
+        return Err(v2_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "private_block_too_large",
+            "private block raw body exceeds max_v2_private_block_bytes",
+        ));
+    }
     let block = parse_private(&body)?;
     if block.backup_set_id != backup_set_id {
         return Err(conflict(
@@ -1442,9 +1552,29 @@ async fn put_private_block(
             ),
         ));
     }
-    consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
     let block_json =
         serde_json::to_string(&block).map_err(|error| BackupError::internal(error.to_string()))?;
+    let old_object_bytes = if replace_orphan {
+        tx.query_row(
+            "SELECT LENGTH(CAST(object_json AS BLOB)) FROM backup_v2_private_blocks \
+             WHERE backup_set_id = ?1 AND date = ?2 AND sequence = ?3",
+            params![&backup_set_id, &date, block.sequence as i64],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(db_error)? as u64
+    } else {
+        0
+    };
+    let projected_total_bytes = collection_stored_bytes(&tx, &backup_set_id)?
+        .saturating_sub(old_object_bytes)
+        .saturating_add(block_json.len() as u64);
+    if projected_total_bytes > state.config.limits.max_v2_collection_total_bytes {
+        return Err(quota_conflict(
+            "collection_storage_quota_exceeded",
+            "stored v2 bytes would exceed max_v2_collection_total_bytes for this collection",
+        ));
+    }
+    consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
     let sequence_i64 = i64::try_from(block.sequence)
         .map_err(|_| invalid_private("sequence exceeds storage range"))?;
     let revision_i64 = i64::try_from(block.catalog_revision)

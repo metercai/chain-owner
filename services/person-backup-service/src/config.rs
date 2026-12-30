@@ -28,6 +28,12 @@ pub struct ServiceSection {
     pub listen: String,
     /// Maximum accepted clock skew for signed requests, in seconds.
     pub request_skew_secs: u64,
+    /// Maximum authenticated v2 requests per signer per fixed window.
+    pub rate_limit_v2_requests_per_window: u64,
+    /// Fixed window length for v2 per-signer rate limiting, in seconds.
+    pub rate_limit_v2_window_secs: u64,
+    /// Maximum number of per-signer rate-limit buckets retained in memory.
+    pub rate_limit_v2_max_signers: usize,
 }
 
 impl Default for ServiceSection {
@@ -36,6 +42,9 @@ impl Default for ServiceSection {
             enabled: false,
             listen: "127.0.0.1:18092".to_string(),
             request_skew_secs: 300,
+            rate_limit_v2_requests_per_window: 120,
+            rate_limit_v2_window_secs: 60,
+            rate_limit_v2_max_signers: 4096,
         }
     }
 }
@@ -76,6 +85,12 @@ pub struct LimitsSection {
     pub max_v2_identity_snapshots: u64,
     /// Maximum retained private blocks per backup_set_id in backup v2.
     pub max_v2_private_blocks: u64,
+    /// Maximum raw HTTP body bytes for one v2 identity snapshot PUT.
+    pub max_v2_identity_object_bytes: u64,
+    /// Maximum raw HTTP body bytes for one v2 private block PUT.
+    pub max_v2_private_block_bytes: u64,
+    /// Maximum total stored v2 bytes (catalog and object JSON) per backup_set_id.
+    pub max_v2_collection_total_bytes: u64,
 }
 
 impl Default for LimitsSection {
@@ -88,6 +103,9 @@ impl Default for LimitsSection {
             max_v2_catalog_revisions: 4096,
             max_v2_identity_snapshots: 1024,
             max_v2_private_blocks: 16_384,
+            max_v2_identity_object_bytes: 1_048_576,
+            max_v2_private_block_bytes: 16_777_216,
+            max_v2_collection_total_bytes: 268_435_456,
         }
     }
 }
@@ -125,8 +143,17 @@ impl PersonBackupConfig {
         if self.limits.max_v2_catalog_revisions == 0
             || self.limits.max_v2_identity_snapshots == 0
             || self.limits.max_v2_private_blocks == 0
+            || self.limits.max_v2_identity_object_bytes == 0
+            || self.limits.max_v2_private_block_bytes == 0
+            || self.limits.max_v2_collection_total_bytes == 0
         {
             return Err("max_v2_* quotas must be > 0".into());
+        }
+        if self.service.rate_limit_v2_requests_per_window == 0
+            || self.service.rate_limit_v2_window_secs == 0
+            || self.service.rate_limit_v2_max_signers == 0
+        {
+            return Err("rate_limit_v2_* settings must be > 0".into());
         }
         Ok(())
     }
@@ -159,6 +186,12 @@ mod tests {
         assert_eq!(config.limits.max_v2_catalog_revisions, 4096);
         assert_eq!(config.limits.max_v2_identity_snapshots, 1024);
         assert_eq!(config.limits.max_v2_private_blocks, 16_384);
+        assert_eq!(config.limits.max_v2_identity_object_bytes, 1_048_576);
+        assert_eq!(config.limits.max_v2_private_block_bytes, 16_777_216);
+        assert_eq!(config.limits.max_v2_collection_total_bytes, 268_435_456);
+        assert_eq!(config.service.rate_limit_v2_requests_per_window, 120);
+        assert_eq!(config.service.rate_limit_v2_window_secs, 60);
+        assert_eq!(config.service.rate_limit_v2_max_signers, 4096);
         config.validate().unwrap();
     }
 
@@ -174,6 +207,12 @@ mod tests {
         assert_eq!(config.limits.max_v2_catalog_revisions, 4096);
         assert_eq!(config.limits.max_v2_identity_snapshots, 1024);
         assert_eq!(config.limits.max_v2_private_blocks, 16_384);
+        assert_eq!(config.limits.max_v2_identity_object_bytes, 1_048_576);
+        assert_eq!(config.limits.max_v2_private_block_bytes, 16_777_216);
+        assert_eq!(config.limits.max_v2_collection_total_bytes, 268_435_456);
+        assert_eq!(config.service.rate_limit_v2_requests_per_window, 120);
+        assert_eq!(config.service.rate_limit_v2_window_secs, 60);
+        assert_eq!(config.service.rate_limit_v2_max_signers, 4096);
         config.validate().unwrap();
     }
 

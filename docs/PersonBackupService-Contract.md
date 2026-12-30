@@ -44,15 +44,37 @@ is `true`. Defaults/settings:
 - Legacy v1 fields `limits.max_revisions_per_backup=16` and
   `limits.revision_retention=8` remain for config compatibility and are not
   used by v2;
-- v2 collection quotas (per backup_set_id):
+- `service.rate_limit_v2_requests_per_window=120`,
+  `service.rate_limit_v2_window_secs=60`, and
+  `service.rate_limit_v2_max_signers=4096` configure the post-authentication
+  per-signer fixed-window limiter and bounded bucket table (see below);
+- v2 collection counts (per backup_set_id):
   `limits.max_v2_catalog_revisions=4096`,
   `limits.max_v2_identity_snapshots=1024`, and
   `limits.max_v2_private_blocks=16384`. Exceeding a quota returns 409
   (`catalog_revision_quota_exceeded`, `identity_snapshot_quota_exceeded`, or
   `private_block_quota_exceeded`). Quotas bound new catalog revisions and new
   object rows only; replacing an unreferenced orphan and all reads remain
-  available. There is no automatic v2 retention
-  pruning and no per-request rate limiter yet.
+  available;
+- v2 per-object raw HTTP body caps:
+  `limits.max_v2_identity_object_bytes=1048576` and
+  `limits.max_v2_private_block_bytes=16777216`. They are checked against the
+  actual raw PUT body byte length (`body.len()`), never the client-supplied
+  did-sdk `size` metadata. Exceeding returns 413
+  (`identity_snapshot_too_large` or `private_block_too_large`) before parsing
+  or any write; the effective cap is also bounded by the service-wide HTTP body
+  limit above;
+- v2 per-collection stored-byte quota:
+  `limits.max_v2_collection_total_bytes=268435456`. The service computes the
+  current amount with SQLite `LENGTH(CAST(... AS BLOB))` over stored
+  `backup_v2_catalogs.catalog_json` history plus
+  `backup_v2_identity_snapshots.object_json` and
+  `backup_v2_private_blocks.object_json` (the duplicate latest-catalog cache on
+  the collection row is excluded). Client `size` metadata is not used. An
+  upload that would exceed it returns 409
+  `collection_storage_quota_exceeded` before the first write/commit. Orphan
+  replacement projects `current - old_row_bytes + new_object_bytes` and does
+  not consume a new count slot. There is no automatic v2 retention pruning.
 
 Limits are operator configuration, not a trust root. `/health` is an
 unauthenticated liveness endpoint that exposes no backup data: `api_version` is
@@ -108,6 +130,22 @@ Signer roles are collection-wide:
 The authorities, `person_id`, `created_at`, and collection `kdf` are pinned
 from the first catalog. A later catalog changing any pinned field is rejected
 before any revision/append processing (403).
+
+### Authenticated request rate limiting
+
+After the Ed25519 request signature and timestamp have been verified, every v2
+request is charged to a fixed-window bucket keyed by the verified signer DID.
+The window defaults to 60 seconds with a budget of 120 authenticated requests
+per signer (config above). Requests beyond the budget return 429
+`rate_limited` with a `Retry-After` header in seconds until the signer's
+window ends. Requests with a missing or invalid signature/timestamp are 401
+and do not reach the limiter. There is no global bucket in this slice and the
+bucket is in-process memory only (reset on restart, not shared across HA
+replicas). At most `rate_limit_v2_max_signers` signer buckets are retained:
+expired buckets are pruned on each authenticated check and, if the table is
+full, a new signer receives 429 with Retry-After until a bucket expires.
+`/health` is unauthenticated and never rate-limited; unmounted v1 paths
+remain 404.
 
 ## Catalog endpoints
 
@@ -363,11 +401,20 @@ Errors are JSON `{"error":"<code>","message":"..."}`. Main v2 codes:
   `object_backup_set_mismatch`, `object_catalog_revision_conflict`,
   `identity_version_conflict`, `identity_parent_mismatch`,
   `private_sequence_conflict`, `private_timezone_mismatch`,
-  `identity_snapshot_quota_exceeded`, `private_block_quota_exceeded`.
-- **413:** configured HTTP body limit.
+  `identity_snapshot_quota_exceeded`, `private_block_quota_exceeded`,
+  `collection_storage_quota_exceeded`.
+- **413:** configured HTTP body limit, `identity_snapshot_too_large`,
+  `private_block_too_large`.
 - **422:** `invalid_catalog`, `invalid_identity_snapshot`,
   `invalid_private_block`, `invalid_initial_catalog`.
+- **429:** `rate_limited` (with `Retry-After` seconds).
 - **500:** `storage_error`, `invalid_configuration`.
+
+Remaining SEC-15 gaps in this slice: catalog metadata (backup_set_id,
+host_ids, dates, digests and refs) is still visible to the storage backend and
+the catalog is not encrypted; there is no v2 delete/retire endpoint or
+retention/tombstone storage; byte and rate quotas are per service process/node
+and do not provide HA or distributed coordination.
 
 No anonymous download is possible. The service has no Person ledger, no
 plaintext index, no anchor lookup, and no chain-owner state.
