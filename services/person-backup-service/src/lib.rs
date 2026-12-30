@@ -10,6 +10,7 @@
 //! Blake2b digest and `PersonBackupEnvelope-v1-owner` owner/recovery signature
 //! input. P3 defines only its separate HTTP request-auth domain.
 
+mod backup_v2;
 mod config;
 mod envelope;
 mod error;
@@ -149,6 +150,7 @@ fn build_state(config: PersonBackupConfig) -> Result<Arc<BackupState>, BackupErr
         .map_err(db_error)?;
     conn.execute_batch(SCHEMA).map_err(db_error)?;
     migrate_schema(&conn).map_err(db_error)?;
+    backup_v2::initialize_schema(&conn)?;
     Ok(Arc::new(BackupState {
         config,
         db: Mutex::new(conn),
@@ -194,6 +196,7 @@ pub fn build_router_from_config(config: PersonBackupConfig) -> Result<Router, Ba
             "/person-backups/{backup_id}/retire",
             post(retire_backup_post),
         )
+        .merge(backup_v2::router())
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state))
 }
@@ -881,6 +884,8 @@ mod tests {
     };
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use did_sdk::backup::{BackupStoreSnapshot, PERSON_BACKUP_STORE_SNAPSHOT_PROFILE};
+    use did_sdk::backup_v2::BackupCatalog;
     use did_sdk::{BackupAccessAuthority, BackupScope, PersonBackupEnvelope, RecoveryPassphrase};
     use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1090,6 +1095,704 @@ mod tests {
 
     fn owner_and_recovery() -> (TestSigner, TestSigner) {
         (TestSigner::new("owner"), TestSigner::new("recovery"))
+    }
+
+    const V2_CREATED_AT: &str = "2026-12-30T00:00:00Z";
+
+    fn v2_person_id() -> did_sdk::PersonId {
+        did_sdk::PersonId::parse("person:0123456789abcdef0123456789abcdef").unwrap()
+    }
+
+    fn empty_store_snapshot() -> BackupStoreSnapshot {
+        BackupStoreSnapshot {
+            profile: PERSON_BACKUP_STORE_SNAPSHOT_PROFILE.into(),
+            keyvault: Vec::new(),
+            credentials: Vec::new(),
+            documents: Vec::new(),
+            did_documents: Vec::new(),
+            local_dids: Vec::new(),
+            did_records: Vec::new(),
+            active_identity: None,
+        }
+    }
+
+    fn sign_v2_catalog(mut catalog: BackupCatalog, signer: &TestSigner) -> BackupCatalog {
+        let input = catalog.owner_signing_input().unwrap();
+        catalog.seal(&signer.did, &signer.sign(&input)).unwrap();
+        catalog
+    }
+
+    fn new_v2_catalog(
+        backup_set_id: &str,
+        owner: &TestSigner,
+        recovery: Option<&TestSigner>,
+    ) -> BackupCatalog {
+        let unsigned = BackupCatalog::build(
+            &test_passphrase(),
+            backup_set_id,
+            v2_person_id(),
+            owner.did.clone(),
+            recovery.map(|signer| signer.did.clone()),
+            V2_CREATED_AT,
+        )
+        .unwrap();
+        sign_v2_catalog(unsigned, owner)
+    }
+
+    fn put_v2_catalog_request(
+        backup_set_id: &str,
+        catalog: &BackupCatalog,
+        signer: &TestSigner,
+    ) -> Request<Body> {
+        let target = format!(
+            "/person-backups/{backup_set_id}/catalog/{}",
+            catalog.catalog_revision
+        );
+        let body = serde_json::to_vec(catalog).unwrap();
+        signed_request("PUT", &target, signer, body, now_unix(), &nonce())
+    }
+
+    #[tokio::test]
+    async fn backup_v2_catalog_create_and_fetch_latest_or_specific() {
+        let app = default_app();
+        let (owner, recovery) = owner_and_recovery();
+        let backup_set_id = "backup-set-v2-catalog";
+        let catalog = new_v2_catalog(backup_set_id, &owner, Some(&recovery));
+        let digest = catalog.catalog_digest().unwrap();
+
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        assert_eq!(value["catalog_revision"], 1);
+        assert_eq!(value["catalog_digest"], digest);
+        assert_eq!(value["owner_authority"], owner.did);
+
+        for target in [
+            format!("/person-backups/{backup_set_id}/catalog"),
+            format!("/person-backups/{backup_set_id}/catalog/1"),
+            format!("/person-backups/{backup_set_id}/catalog?revision=1"),
+        ] {
+            let (status, value) = send(
+                &app.router,
+                signed_request("GET", &target, &owner, Vec::new(), now_unix(), &nonce()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{target}: {value}");
+            assert_eq!(value, serde_json::to_value(&catalog).unwrap());
+            BackupCatalog::open(&serde_json::to_vec(&value).unwrap()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_v2_identity_and_private_objects_are_independently_downloadable() {
+        let app = default_app();
+        let owner = TestSigner::new("v2-object-owner");
+        let passphrase = test_passphrase();
+        let backup_set_id = "backup-set-v2-objects";
+        let host_id = TestSigner::new("v2-host-a").did;
+        let catalog1 = new_v2_catalog(backup_set_id, &owner, None);
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog1, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let snapshot = catalog1
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_id,
+                1,
+                None,
+                "2026-12-30T00:01:00Z",
+                empty_store_snapshot(),
+            )
+            .unwrap();
+        let catalog2 = sign_v2_catalog(
+            catalog1.append_identity_snapshot(&snapshot).unwrap(),
+            &owner,
+        );
+        let snapshot_target = format!("/person-backups/{backup_set_id}/identity/{host_id}/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                serde_json::to_vec(&snapshot).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        assert_eq!(value["object_ref"], snapshot.object_ref());
+
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog2, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let access = access_authority_for(backup_set_id);
+        let latest_identity_target = format!("/person-backups/{backup_set_id}/identity/{host_id}");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &latest_identity_target,
+                &access,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value, serde_json::to_value(&snapshot).unwrap());
+        let exact_identity_target = format!("/person-backups/{backup_set_id}/identity/{host_id}/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &exact_identity_target,
+                &access,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value, serde_json::to_value(&snapshot).unwrap());
+
+        let block = catalog2
+            .seal_private_block(
+                &passphrase,
+                "2026-12-30",
+                "Asia/Shanghai",
+                1,
+                "2026-12-30T00:02:00Z",
+                json!({"mail": "independent-private-block"}),
+            )
+            .unwrap();
+        let catalog3 = sign_v2_catalog(catalog2.append_private_block(&block).unwrap(), &owner);
+        let block_target = format!("/person-backups/{backup_set_id}/private/2026-12-30/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &block_target,
+                &owner,
+                serde_json::to_vec(&block).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog3, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        for target in [
+            format!("/person-backups/{backup_set_id}/private/2026-12-30?sequence=1"),
+            format!("/person-backups/{backup_set_id}/private/2026-12-30"),
+            format!("/person-backups/{backup_set_id}/private/2026-12-30/1"),
+        ] {
+            let (status, value) = send(
+                &app.router,
+                signed_request("GET", &target, &access, Vec::new(), now_unix(), &nonce()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{value}");
+            assert_eq!(value, serde_json::to_value(&block).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_v2_access_authority_can_read_but_cannot_write() {
+        let app = default_app();
+        let (owner, recovery) = owner_and_recovery();
+        let passphrase = test_passphrase();
+        let backup_set_id = "backup-set-v2-access";
+        let host_id = TestSigner::new("v2-access-host").did;
+        let catalog1 = new_v2_catalog(backup_set_id, &owner, Some(&recovery));
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog1, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let access = access_authority_for(backup_set_id);
+        let catalog_target = format!("/person-backups/{backup_set_id}/catalog");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &catalog_target,
+                &access,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["backup_access_authority"], access.did());
+
+        let snapshot = catalog1
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_id,
+                1,
+                None,
+                "2026-12-30T00:01:00Z",
+                empty_store_snapshot(),
+            )
+            .unwrap();
+        let catalog2 = sign_v2_catalog(
+            catalog1.append_identity_snapshot(&snapshot).unwrap(),
+            &owner,
+        );
+        let snapshot_target = format!("/person-backups/{backup_set_id}/identity/{host_id}/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &access,
+                serde_json::to_vec(&snapshot).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["error"], "not_authorized_for_backup_set");
+
+        let catalog2_target = format!("/person-backups/{backup_set_id}/catalog/2");
+        let catalog2_body = serde_json::to_vec(&catalog2).unwrap();
+        for (method, target) in [
+            ("PUT", catalog2_target.clone()),
+            (
+                "POST",
+                format!("/person-backups/{backup_set_id}/catalog/publish"),
+            ),
+        ] {
+            let (status, value) = send(
+                &app.router,
+                signed_request(
+                    method,
+                    &target,
+                    &access,
+                    catalog2_body.clone(),
+                    now_unix(),
+                    &nonce(),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+            assert_eq!(value["error"], "not_authorized_for_backup_set");
+        }
+
+        // The denied writes did not change the collection; owner can still publish.
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                serde_json::to_vec(&snapshot).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog2, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let block = catalog2
+            .seal_private_block(
+                &passphrase,
+                "2026-12-30",
+                "Asia/Shanghai",
+                1,
+                "2026-12-30T00:02:00Z",
+                json!({"mail": "access-denied-write"}),
+            )
+            .unwrap();
+        let catalog3 = sign_v2_catalog(catalog2.append_private_block(&block).unwrap(), &owner);
+        let block_target = format!("/person-backups/{backup_set_id}/private/2026-12-30/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &block_target,
+                &access,
+                serde_json::to_vec(&block).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &format!("/person-backups/{backup_set_id}/catalog/3"),
+                &access,
+                serde_json::to_vec(&catalog3).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+    }
+
+    #[tokio::test]
+    async fn backup_v2_rejects_tampered_catalog_and_anonymous_requests() {
+        let app = default_app();
+        let owner = TestSigner::new("v2-tamper-owner");
+        let backup_set_id = "backup-set-v2-tamper";
+        let catalog = new_v2_catalog(backup_set_id, &owner, None);
+        let mut tampered = serde_json::to_value(&catalog).unwrap();
+        tampered["owner_signature"] = json!("00".repeat(64));
+        let target = format!("/person-backups/{backup_set_id}/catalog/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &target,
+                &owner,
+                serde_json::to_vec(&tampered).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
+        assert_eq!(value["error"], "catalog_signature_invalid");
+
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        for (method, target) in [
+            ("GET", format!("/person-backups/{backup_set_id}/catalog")),
+            (
+                "GET",
+                format!("/person-backups/{backup_set_id}/identity/did:key:missing"),
+            ),
+            (
+                "GET",
+                format!("/person-backups/{backup_set_id}/private/2026-12-30"),
+            ),
+        ] {
+            let (status, _) = send(
+                &app.router,
+                Request::builder()
+                    .method(method)
+                    .uri(&target)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {target}");
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_v2_rejects_object_that_does_not_match_catalog_reference() {
+        let app = default_app();
+        let owner = TestSigner::new("v2-digest-owner");
+        let passphrase = test_passphrase();
+        let backup_set_id = "backup-set-v2-digest-binding";
+        let host_id = TestSigner::new("v2-digest-host").did;
+        let catalog1 = new_v2_catalog(backup_set_id, &owner, None);
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog1, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let snapshot = catalog1
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_id,
+                1,
+                None,
+                "2026-12-30T00:01:00Z",
+                empty_store_snapshot(),
+            )
+            .unwrap();
+        let catalog2 = sign_v2_catalog(
+            catalog1.append_identity_snapshot(&snapshot).unwrap(),
+            &owner,
+        );
+        let mut altered = snapshot.clone();
+        altered.digest = format!("blake2b:{}", "00".repeat(32));
+        altered.validate_structure().unwrap();
+        let snapshot_target = format!("/person-backups/{backup_set_id}/identity/{host_id}/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                serde_json::to_vec(&altered).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog2, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "catalog_reference_mismatch");
+    }
+
+    #[tokio::test]
+    async fn backup_v2_rejects_rollback_wrong_ids_and_pinned_authority_changes() {
+        let app = default_app();
+        let (owner, recovery) = owner_and_recovery();
+        let other = TestSigner::new("v2-other");
+        let passphrase = test_passphrase();
+        let backup_set_id = "backup-set-v2-rollback";
+        let host_a = TestSigner::new("v2-host-a-rollback").did;
+        let host_b = TestSigner::new("v2-host-b-rollback").did;
+        let catalog1 = new_v2_catalog(backup_set_id, &owner, Some(&recovery));
+
+        let wrong_set_target = "/person-backups/wrong-v2-set/catalog/1";
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                wrong_set_target,
+                &owner,
+                serde_json::to_vec(&catalog1).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "catalog_backup_set_mismatch");
+
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &format!("/person-backups/{backup_set_id}/catalog/2"),
+                &owner,
+                serde_json::to_vec(&catalog1).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "catalog_revision_mismatch");
+
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog1, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let snapshot_a = catalog1
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_a,
+                1,
+                None,
+                "2026-12-30T00:01:00Z",
+                empty_store_snapshot(),
+            )
+            .unwrap();
+        let wrong_host_target = format!("/person-backups/{backup_set_id}/identity/{host_b}/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &wrong_host_target,
+                &owner,
+                serde_json::to_vec(&snapshot_a).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "object_path_mismatch");
+
+        let mut wrong_revision_snapshot = snapshot_a.clone();
+        wrong_revision_snapshot.catalog_revision = 3;
+        let snapshot_target = format!("/person-backups/{backup_set_id}/identity/{host_a}/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                serde_json::to_vec(&wrong_revision_snapshot).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "object_catalog_revision_conflict");
+
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                serde_json::to_vec(&snapshot_a).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        // Identical object retry is idempotent; different content at same path conflicts.
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                serde_json::to_vec(&snapshot_a).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let mut altered = snapshot_a.clone();
+        altered.created_at = "2026-12-30T09:59:59Z".into();
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                serde_json::to_vec(&altered).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "object_conflict");
+
+        let catalog2 = sign_v2_catalog(
+            catalog1.append_identity_snapshot(&snapshot_a).unwrap(),
+            &owner,
+        );
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog2, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog1, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "catalog_rollback");
+
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog2, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+
+        let snapshot_b = catalog1
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_b,
+                1,
+                None,
+                "2026-12-30T00:03:00Z",
+                empty_store_snapshot(),
+            )
+            .unwrap();
+        let alt_catalog2 = sign_v2_catalog(
+            catalog1.append_identity_snapshot(&snapshot_b).unwrap(),
+            &owner,
+        );
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &alt_catalog2, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "catalog_revision_conflict");
+
+        let mut skipped = catalog2.clone();
+        skipped.catalog_revision = 4;
+        skipped.previous_catalog_digest = Some(catalog2.catalog_digest().unwrap());
+        let skipped = sign_v2_catalog(skipped, &owner);
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &skipped, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "catalog_revision_gap");
+
+        let attacker_catalog = new_v2_catalog(backup_set_id, &other, Some(&recovery));
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &attacker_catalog, &other),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["error"], "owner_authority_mismatch");
+
+        let mut changed_access = catalog1.clone();
+        changed_access.backup_access_authority = other.did.clone();
+        let changed_access = sign_v2_catalog(changed_access, &owner);
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &changed_access, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["error"], "backup_access_authority_mismatch");
     }
 
     #[tokio::test]

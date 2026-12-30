@@ -1,5 +1,8 @@
 # Person Backup Service (P3) contract
 
+
+> **Status:** this is the legacy single-envelope v1 contract. New backup flows use the Track A backup v2 collection API in [PersonBackupService-V2-Track.md](PersonBackupService-V2-Track.md); v2 does not read v1 data or provide a v1 compatibility path.
+
 This is an independent deployment: package `person-backup-service`, binary
 `person-backup-service`, its own TOML config and its own SQLite file. It does
 not link `chain-owner-sdk` or `centralized-chain-service`, does not read
