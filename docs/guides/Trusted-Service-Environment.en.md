@@ -2,14 +2,14 @@
 
 > Language / 语言: English | [中文](Trusted-Service-Environment.md)
 
-> Lead document of the six core contracts: this document defines the cross-contract semantics of Principal, Key, Role, Credential, Anchor, VC, Proof and trust roots; the five supporting contracts define the fields, wire formats, permissions and errors of their interfaces. Plans, audits and historical documents do not participate in normative decisions.
+> Lead document of the trusted-service contract set: this document defines the cross-contract semantics of Principal, Key, Role, Credential, Anchor, VC, Proof and trust roots; the supporting contracts define the fields, wire formats, permissions and errors of their own interfaces. Plans, audits and historical documents do not participate in normative decisions.
 
 | Item | Value |
 |---|---|
-| Version | v0.9.0 · 2026-12-29 · Phase 1 closure (v8 baseline) |
+| Version | v0.9.1 · 2026-12-30 · Phase 1 closure (v2 baseline) |
 | Nature | Normative |
 | Authority | This document is authoritative for the cross-contract model and decision rules; interface details follow the corresponding supporting contract |
-| Supporting contracts | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md), [Centralized Chain Service](../CentralizedChain-Service-Contract.md), [chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md), [did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md), [did-sdk Identity Backup and Host Migration](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.md) |
+| Supporting contracts | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md), [Centralized Chain Service](../CentralizedChain-Service-Contract.md), [chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md), [did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md), [did-sdk Identity Backup and Host Migration](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.md), [Person Backup Service (P3)](../PersonBackupService-Contract.md) |
 | Audience | Service architects, Gateway/AIMail integrators, chain-owner governance and security auditors |
 
 ## 1. Goals and trust boundaries
@@ -405,3 +405,8 @@ traceability only and do not decide trust semantics:
   HostRuntime/HostContext, Host trust roots, AnchorVerifier, DID/VC/wallet.
 - [Identity Backup and Host Migration Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.md) —
   encrypted Person backup, new-Host migration grant, and automatic reissue of still-valid old-Host VCs/anchor evidence.
+
+
+### 10.1 P3 service contract
+
+The [Person Backup Service Contract](../PersonBackupService-Contract.md) defines the fields, routes, permissions and errors of the chain-owner P3 backup service. It is governed by this lead and the did-sdk identity-backup contract. It is listed in the normative index as the service implementation contract but does not change the count of "the six contracts"; where the three conflict, the six contracts prevail and P3 must not relax their security requirements.

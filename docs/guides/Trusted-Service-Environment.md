@@ -2,14 +2,14 @@
 
 > 语言 / Language: 中文 | [English](Trusted-Service-Environment.en.md)
 
-> 六份核心契约的 lead 文档：本文件定义跨契约的 Principal、Key、Role、Credential、Anchor、VC、Proof 与信任根语义；五份支撑契约定义各自接口的字段、线格式、权限和错误。计划、审计与历史文档不参与规范裁决。
+> 可信服务契约集的 lead 文档：本文件定义跨契约的 Principal、Key、Role、Credential、Anchor、VC、Proof 与信任根语义；各支撑契约定义自身接口的字段、线格式、权限和错误。计划、审计与历史文档不参与规范裁决。
 
 | 项目 | 内容 |
 |---|---|
-| 版本 | v0.9.0 · 2026-12-29 · Phase 1 闭环（v8 baseline） |
+| 版本 | v0.9.1 · 2026-12-30 · Phase 1 闭环（v2 baseline） |
 | 性质 | 规范（Normative） |
 | 权威 | 跨契约模型与判定规则以本文件为准；接口细节以对应支撑契约为准 |
-| 支撑契约 | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md)、[Centralized Chain Service](../CentralizedChain-Service-Contract.md)、[chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.zh-CN.md)、[did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md)、[did-sdk 身份备份与 Host 迁移](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md) |
+| 支撑契约 | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md)、[Centralized Chain Service](../CentralizedChain-Service-Contract.md)、[chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.zh-CN.md)、[did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md)、[did-sdk 身份备份与 Host 迁移](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)、[Person Backup Service（P3）](../PersonBackupService-Contract.md) |
 | 读者 | 服务架构师、Gateway/AIMail 集成者、链主治理与安全审计人员 |
 
 ## 1. 目标与信任边界
@@ -314,7 +314,7 @@ Host roots 经 `AnchorVerifier` 验证 → Gateway 签发并内联交付 EmailBi
   它派生的只读 access authority 授权下载，owner/recovery authority 授权写入。recovery authority claim、
   旧 anchor 撤销、HIA 校验和 reissue policy 检查仍是强制项；每次成功的迁移签发都必须有 v2 receipt。
 
-第一阶段的实现和验收证据在 AIMail app 仓库（第一阶段验收报告）。本节是跨契约总结；字段级定义仍以五份支撑契约为准。
+第一阶段的 v1 实现与验收证据见 AIMail app 仓库的历史验收报告；v2 的实现结果和未关闭的安全审查项见 [2026-12-30 可信模型安全审查](https://github.com/metercai/aimail-app/blob/main/docs/aimail-trusted-model-security-review-2026-12-30.md)。v2 尚未完成真机和多设备验收，v1 验收不能视作 v2 验收。本节是跨契约总结；字段级定义以对应支撑契约和 P3 服务契约为准。
 
 ## 10. 六份契约
 
@@ -332,3 +332,8 @@ Host roots 经 `AnchorVerifier` 验证 → Gateway 签发并内联交付 EmailBi
   HostRuntime/HostContext、Host 信任根、AnchorVerifier、DID/VC/钱包。
 - [身份备份与 Host 迁移契约](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md) —
   Person 加密备份、新 Host 迁移授权以及旧 Host 仍有效 VC/anchor 证据的自动重签。
+
+
+### 10.1 P3 服务契约
+
+[Person Backup Service Contract](../PersonBackupService-Contract.md) 是链主 P3 备份服务的字段、路由、权限与错误定义，受本 lead 和 did-sdk 身份备份契约约束。它作为服务实现契约列入规范索引，但不改变上文“六份契约”的计数；三者冲突时以六份契约为准，P3 不得放宽其安全要求。
