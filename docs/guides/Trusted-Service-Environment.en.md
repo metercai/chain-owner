@@ -386,9 +386,14 @@ or new AnchorSubject. It closes the identity and credential loop as follows:
   the independent Person Backup Service; its derived read-only access authority authorizes download, while
   owner/recovery authority authorize writes. The recovery authority claim, old-anchor revocation, HIA validation
   and reissue policy checks remain mandatory; a v2 receipt is required for every successful migration issuance.
+  Migration does not append to or revoke the source collection: the new Host rotates the recovery
+  authority through Provider ClaimUpgrade and creates a fresh collection under the new Person
+  authority, the rotated recovery authority and a new passphrase; the source collection remains
+  abandoned and accessible to the old Host's keys/passphrase.
 
-The implementation and acceptance evidence for this phase are in the AIMail app repository (Phase 1 acceptance
-report). This section is the cross-contract summary; field-level definitions remain in the five supporting contracts.
+The v1 implementation and acceptance evidence for this phase are retained in the AIMail app repository as historical
+acceptance. The v2 implementation results and the unresolved security-review items are recorded in the
+[2026-12-30 trusted-model security review](https://github.com/metercai/aimail-app/blob/main/docs/aimail-trusted-model-security-review-2026-12-30.md). v2 has not completed device or multi-device acceptance; the v1 acceptance is not v2 acceptance. This section is the cross-contract summary; field-level definitions follow the corresponding supporting contracts and the P3 service contract.
 
 ## 10. The six contracts
 

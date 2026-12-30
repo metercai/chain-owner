@@ -313,6 +313,7 @@ Host roots 经 `AnchorVerifier` 验证 → Gateway 签发并内联交付 EmailBi
   Host 激活后再按需下载某日期的 private block。恢复口令不落盘、不到达独立的 Person Backup Service；
   它派生的只读 access authority 授权下载，owner/recovery authority 授权写入。recovery authority claim、
   旧 anchor 撤销、HIA 校验和 reissue policy 检查仍是强制项；每次成功的迁移签发都必须有 v2 receipt。
+  迁移不向源集合追加，也不撤销源集合：新 Host 通过 Provider ClaimUpgrade 轮换 recovery authority，并在新 Person authority、轮换后 recovery authority 和新口令下创建全新集合；源集合被放弃，旧 Host 的旧密钥/口令仍可访问它。
 
 第一阶段的 v1 实现与验收证据见 AIMail app 仓库的历史验收报告；v2 的实现结果和未关闭的安全审查项见 [2026-12-30 可信模型安全审查](https://github.com/metercai/aimail-app/blob/main/docs/aimail-trusted-model-security-review-2026-12-30.md)。v2 尚未完成真机和多设备验收，v1 验收不能视作 v2 验收。本节是跨契约总结；字段级定义以对应支撑契约和 P3 服务契约为准。
 
