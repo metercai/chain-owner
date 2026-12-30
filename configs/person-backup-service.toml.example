@@ -1,4 +1,4 @@
-# Independent Person Backup Service configuration.
+# Independent Person Backup Service (backup v2) configuration.
 # The service is disabled by default; this flag is the operator enable switch.
 [service]
 enabled = false
@@ -10,10 +10,15 @@ request_skew_secs = 300
 [storage]
 path = "data/person-backups.sqlite"
 
-# Service quotas, not a trust root. Limits are measured as serialized envelope
-# JSON bytes for the stated scope; max_full_bytes must be >= max_identity_bytes.
+# Service quotas, not a trust root. The HTTP body limit for all v2 routes is the
+# larger of max_identity_bytes/max_full_bytes (legacy names).
 [limits]
 max_identity_bytes = 1048576
 max_full_bytes = 67108864
+# Legacy v1 fields retained for config compatibility; not used by v2.
 max_revisions_per_backup = 16
 revision_retention = 8
+# v2 per-backup_set_id quotas.
+max_v2_catalog_revisions = 4096
+max_v2_identity_snapshots = 1024
+max_v2_private_blocks = 16384

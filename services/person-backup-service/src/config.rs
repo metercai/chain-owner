@@ -1,4 +1,4 @@
-//! Configuration for the independent Person Backup Service.
+//! Configuration for the independent backup v2 Person Backup Service.
 //!
 //! The service is disabled by default. Enabling it is an operator decision via
 //! `[service] enabled = true`; limits are service configuration, not a trust
@@ -56,18 +56,26 @@ impl Default for StorageSection {
     }
 }
 
-/// Upload, revision and retention limits.
+/// Request-body, v2 collection quota, and legacy configuration-compatibility limits.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct LimitsSection {
-    /// Maximum serialized envelope JSON body bytes for `scope = "identity"`.
+    /// Legacy-named upper bound for the service-wide HTTP body limit
+    /// (the router uses max(max_identity_bytes, max_full_bytes)).
     pub max_identity_bytes: u64,
-    /// Maximum serialized envelope JSON body bytes for `scope = "full"`.
+    /// Legacy-named upper bound for the service-wide HTTP body limit
+    /// (the router uses max(max_identity_bytes, max_full_bytes)).
     pub max_full_bytes: u64,
-    /// Highest revision number accepted for one backup_id.
+    /// Legacy v1 setting retained for config compatibility; v2 does not use it.
     pub max_revisions_per_backup: u64,
-    /// Number of most-recent revisions whose envelopes are kept.
+    /// Legacy v1 setting retained for config compatibility; v2 does not use it.
     pub revision_retention: u64,
+    /// Maximum accepted catalog_revision per backup_set_id in backup v2.
+    pub max_v2_catalog_revisions: u64,
+    /// Maximum retained identity snapshots per backup_set_id in backup v2.
+    pub max_v2_identity_snapshots: u64,
+    /// Maximum retained private blocks per backup_set_id in backup v2.
+    pub max_v2_private_blocks: u64,
 }
 
 impl Default for LimitsSection {
@@ -77,6 +85,9 @@ impl Default for LimitsSection {
             max_full_bytes: 67_108_864,
             max_revisions_per_backup: 16,
             revision_retention: 8,
+            max_v2_catalog_revisions: 4096,
+            max_v2_identity_snapshots: 1024,
+            max_v2_private_blocks: 16_384,
         }
     }
 }
@@ -111,6 +122,12 @@ impl PersonBackupConfig {
         if self.limits.revision_retention > self.limits.max_revisions_per_backup {
             return Err("revision_retention must be <= max_revisions_per_backup".into());
         }
+        if self.limits.max_v2_catalog_revisions == 0
+            || self.limits.max_v2_identity_snapshots == 0
+            || self.limits.max_v2_private_blocks == 0
+        {
+            return Err("max_v2_* quotas must be > 0".into());
+        }
         Ok(())
     }
 
@@ -139,6 +156,9 @@ mod tests {
         assert_eq!(config.limits.max_full_bytes, 67_108_864);
         assert_eq!(config.limits.max_revisions_per_backup, 16);
         assert_eq!(config.limits.revision_retention, 8);
+        assert_eq!(config.limits.max_v2_catalog_revisions, 4096);
+        assert_eq!(config.limits.max_v2_identity_snapshots, 1024);
+        assert_eq!(config.limits.max_v2_private_blocks, 16_384);
         config.validate().unwrap();
     }
 
@@ -151,6 +171,9 @@ mod tests {
         assert_eq!(config.limits.max_full_bytes, 67_108_864);
         assert_eq!(config.limits.max_revisions_per_backup, 16);
         assert_eq!(config.limits.revision_retention, 8);
+        assert_eq!(config.limits.max_v2_catalog_revisions, 4096);
+        assert_eq!(config.limits.max_v2_identity_snapshots, 1024);
+        assert_eq!(config.limits.max_v2_private_blocks, 16_384);
         config.validate().unwrap();
     }
 

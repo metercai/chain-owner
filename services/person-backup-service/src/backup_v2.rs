@@ -579,6 +579,12 @@ fn put_catalog_inner(
             "path catalog_revision must equal catalog.catalog_revision",
         ));
     }
+    if catalog.catalog_revision > state.config.limits.max_v2_catalog_revisions {
+        return Err(conflict(
+            "catalog_revision_quota_exceeded",
+            "catalog revision exceeds max_v2_catalog_revisions for this collection",
+        ));
+    }
     let catalog_digest = catalog
         .catalog_digest()
         .map_err(|error| BackupError::internal(error.to_string()))?;
@@ -1078,6 +1084,19 @@ async fn put_identity_snapshot(
             "identity snapshot is immutable; this host/version already has different content",
         ));
     }
+    let identity_count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM backup_v2_identity_snapshots WHERE backup_set_id = ?1",
+            params![&backup_set_id],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if identity_count as u64 >= state.config.limits.max_v2_identity_snapshots {
+        return Err(conflict(
+            "identity_snapshot_quota_exceeded",
+            "identity snapshot count exceeds max_v2_identity_snapshots for this collection",
+        ));
+    }
     let expected_revision = collection.latest_revision.checked_add(1).ok_or_else(|| {
         conflict(
             "object_catalog_revision_conflict",
@@ -1314,6 +1333,19 @@ async fn put_private_block(
         return Err(conflict(
             "object_conflict",
             "private block is immutable; this date/sequence already has different content",
+        ));
+    }
+    let private_count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM backup_v2_private_blocks WHERE backup_set_id = ?1",
+            params![&backup_set_id],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if private_count as u64 >= state.config.limits.max_v2_private_blocks {
+        return Err(conflict(
+            "private_block_quota_exceeded",
+            "private block count exceeds max_v2_private_blocks for this collection",
         ));
     }
     let expected_revision = collection.latest_revision.checked_add(1).ok_or_else(|| {

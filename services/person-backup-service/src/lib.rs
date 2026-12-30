@@ -1,23 +1,18 @@
-//! Independent Person Backup Service.
+//! Independent Person Backup Service — backup v2 only.
 //!
-//! This is an opaque-ciphertext storage service. It deliberately does not
-//! depend on `chain-owner-sdk`, the centralized chain service, chain-owner
-//! `State`, anchors, snapshots, or any state hash. It has its own binary,
-//! TOML configuration and SQLite data store. It never decrypts an envelope and
-//! never asks for or stores a recovery passphrase.
-//!
-//! Envelope validation is the did-sdk `PersonBackupEnvelope` contract: its
-//! Blake2b digest and `PersonBackupEnvelope-v1-owner` owner/recovery signature
-//! input. P3 defines only its separate HTTP request-auth domain.
+//! This opaque-ciphertext storage service exposes the did-sdk `backup_v2`
+//! collection/catalog/object API: signed catalogs, per-host identity
+//! snapshots, and dated private blocks. It has its own binary, TOML config
+//! and SQLite store; it never reads chain-owner State/anchors and never
+//! decrypts backup content. The legacy v1 single-envelope routes are not
+//! mounted; existing v1 tables are retained inert for operator disposition.
 
 mod backup_v2;
 mod config;
-mod envelope;
 mod error;
 mod request_auth;
 
 pub use config::{LimitsSection, PersonBackupConfig, ServiceSection, StorageSection};
-pub use envelope::{ENVELOPE_PROFILE, ENVELOPE_SIGNATURE_DOMAIN};
 pub use error::BackupError;
 pub use request_auth::REQUEST_SIGNATURE_DOMAIN;
 
@@ -25,18 +20,19 @@ use std::path::Path as FilePath;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, OriginalUri, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, Uri};
-use axum::routing::{get, post};
+use axum::extract::DefaultBodyLimit;
+use axum::http::{StatusCode, Uri};
+use axum::routing::get;
 use axum::{Json, Router};
+use did_sdk::backup_v2::{PERSON_BACKUP_CATALOG_PROFILE, PERSON_BACKUP_OBJECT_PROFILE};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
-use envelope::{BackupScope, ValidatedEnvelope, validate_backup_id, validate_envelope};
-use request_auth::{RequestAuth, authenticate_request};
+use request_auth::RequestAuth;
 
+// Legacy v1 payload schema, retained so already-stored rows (and the shared request-nonce
+// table) remain structurally intact. No v1 route is mounted and v2 never reads these
+// v1 payload tables; operators retain them inert per the service contract.
 const SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS backups (
@@ -76,38 +72,6 @@ struct BackupState {
     db: Mutex<Connection>,
 }
 
-#[derive(Debug, Clone)]
-struct BackupRecord {
-    backup_id: String,
-    owner_authority: String,
-    recovery_authority: Option<String>,
-    backup_access_authority: Option<String>,
-    scope: String,
-    latest_revision: u64,
-    created_at: u64,
-    updated_at: u64,
-    retired_at: Option<u64>,
-}
-
-#[derive(Debug, Clone)]
-struct RevisionRecord {
-    backup_id: String,
-    revision: u64,
-    scope: String,
-    digest: String,
-    ciphertext_len: u64,
-    envelope_bytes: u64,
-    created_at: String,
-    received_at: u64,
-    envelope_json: String,
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct RevisionQuery {
-    #[serde(default)]
-    revision: Option<u64>,
-}
-
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -123,6 +87,23 @@ fn request_target(uri: &Uri) -> String {
     uri.path_and_query()
         .map(|value| value.as_str().to_string())
         .unwrap_or_else(|| uri.path().to_string())
+}
+
+/// Validate an opaque v2 backup_set_id (one URL path segment; no control characters or slashes).
+fn validate_backup_id(backup_id: &str) -> Result<(), BackupError> {
+    if backup_id.is_empty()
+        || backup_id.len() > 512
+        || backup_id
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || matches!(byte, b'/' | b'\\'))
+    {
+        return Err(BackupError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_backup_id",
+            "backup_id must be a non-empty did-sdk backup identifier of at most 512 bytes, usable as one URL path segment (no control characters or slashes)",
+        ));
+    }
+    Ok(())
 }
 
 fn build_state(config: PersonBackupConfig) -> Result<Arc<BackupState>, BackupError> {
@@ -157,7 +138,8 @@ fn build_state(config: PersonBackupConfig) -> Result<Arc<BackupState>, BackupErr
     }))
 }
 
-/// Additive schema migration for databases created by the pre-access-authority service.
+/// Additive legacy-schema migration retained for structurally intact old v1 files.
+/// v1 payload data is never served or deleted by this service.
 fn migrate_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     let has_backup_access_authority = {
         let mut statement = conn.prepare("PRAGMA table_info(backups)")?;
@@ -187,15 +169,6 @@ pub fn build_router_from_config(config: PersonBackupConfig) -> Result<Router, Ba
     let body_limit = usize::try_from(state.config.body_limit()).unwrap_or(usize::MAX);
     Ok(Router::new()
         .route("/health", get(health))
-        .route(
-            "/person-backups/{backup_id}",
-            get(get_backup).put(put_backup).delete(delete_backup),
-        )
-        .route("/person-backups/{backup_id}/revisions", get(list_revisions))
-        .route(
-            "/person-backups/{backup_id}/retire",
-            post(retire_backup_post),
-        )
         .merge(backup_v2::router())
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state))
@@ -235,129 +208,10 @@ async fn health() -> Json<Value> {
     Json(json!({
         "status": "ok",
         "service": "person-backup-service",
-        "profile": ENVELOPE_PROFILE,
+        "api_version": "v2",
+        "profile": PERSON_BACKUP_CATALOG_PROFILE,
+        "object_profile": PERSON_BACKUP_OBJECT_PROFILE,
     }))
-}
-
-fn load_backup(conn: &Connection, backup_id: &str) -> Result<Option<BackupRecord>, BackupError> {
-    conn.query_row(
-        "SELECT backup_id, owner_authority, recovery_authority, backup_access_authority, \
-         scope, latest_revision, created_at, updated_at, retired_at FROM backups \
-         WHERE backup_id = ?1",
-        params![backup_id],
-        |row| {
-            Ok(BackupRecord {
-                backup_id: row.get(0)?,
-                owner_authority: row.get(1)?,
-                recovery_authority: row.get(2)?,
-                backup_access_authority: row.get(3)?,
-                scope: row.get(4)?,
-                latest_revision: row.get::<_, i64>(5)? as u64,
-                created_at: row.get::<_, i64>(6)? as u64,
-                updated_at: row.get::<_, i64>(7)? as u64,
-                retired_at: row.get::<_, Option<i64>>(8)?.map(|value| value as u64),
-            })
-        },
-    )
-    .optional()
-    .map_err(db_error)
-}
-
-fn load_revision(
-    conn: &Connection,
-    backup_id: &str,
-    revision: u64,
-) -> Result<Option<RevisionRecord>, BackupError> {
-    conn.query_row(
-        "SELECT backup_id, revision, scope, digest, ciphertext_len, envelope_bytes, created_at, \
-         received_at, envelope_json FROM backup_revisions WHERE backup_id = ?1 AND revision = ?2",
-        params![backup_id, revision as i64],
-        |row| {
-            Ok(RevisionRecord {
-                backup_id: row.get(0)?,
-                revision: row.get::<_, i64>(1)? as u64,
-                scope: row.get(2)?,
-                digest: row.get(3)?,
-                ciphertext_len: row.get::<_, i64>(4)? as u64,
-                envelope_bytes: row.get::<_, i64>(5)? as u64,
-                created_at: row.get(6)?,
-                received_at: row.get::<_, i64>(7)? as u64,
-                envelope_json: row.get(8)?,
-            })
-        },
-    )
-    .optional()
-    .map_err(db_error)
-}
-
-fn load_revisions(conn: &Connection, backup_id: &str) -> Result<Vec<RevisionRecord>, BackupError> {
-    let mut statement = conn
-        .prepare(
-            "SELECT backup_id, revision, scope, digest, ciphertext_len, envelope_bytes, created_at, \
-             received_at, envelope_json FROM backup_revisions WHERE backup_id = ?1 \
-             ORDER BY revision ASC",
-        )
-        .map_err(db_error)?;
-    let rows = statement
-        .query_map(params![backup_id], |row| {
-            Ok(RevisionRecord {
-                backup_id: row.get(0)?,
-                revision: row.get::<_, i64>(1)? as u64,
-                scope: row.get(2)?,
-                digest: row.get(3)?,
-                ciphertext_len: row.get::<_, i64>(4)? as u64,
-                envelope_bytes: row.get::<_, i64>(5)? as u64,
-                created_at: row.get(6)?,
-                received_at: row.get::<_, i64>(7)? as u64,
-                envelope_json: row.get(8)?,
-            })
-        })
-        .map_err(db_error)?;
-    let mut revisions = Vec::new();
-    for row in rows {
-        revisions.push(row.map_err(db_error)?);
-    }
-    Ok(revisions)
-}
-
-fn revision_metadata(revision: &RevisionRecord) -> Value {
-    json!({
-        "backup_id": revision.backup_id,
-        "revision": revision.revision,
-        "scope": revision.scope,
-        "digest": revision.digest,
-        "ciphertext_len": revision.ciphertext_len,
-        "envelope_bytes": revision.envelope_bytes,
-        "created_at": revision.created_at,
-        "received_at": revision.received_at,
-    })
-}
-
-fn check_write_authority(signer: &str, backup: &BackupRecord) -> Result<(), BackupError> {
-    if signer == backup.owner_authority || backup.recovery_authority.as_deref() == Some(signer) {
-        Ok(())
-    } else {
-        Err(BackupError::new(
-            StatusCode::FORBIDDEN,
-            "not_authorized_for_backup",
-            "request signer is not this backup's owner or recovery authority",
-        ))
-    }
-}
-
-fn check_read_authority(signer: &str, backup: &BackupRecord) -> Result<(), BackupError> {
-    if signer == backup.owner_authority
-        || backup.recovery_authority.as_deref() == Some(signer)
-        || backup.backup_access_authority.as_deref() == Some(signer)
-    {
-        Ok(())
-    } else {
-        Err(BackupError::new(
-            StatusCode::FORBIDDEN,
-            "not_authorized_for_backup",
-            "request signer is not this backup's owner, recovery, or backup access authority",
-        ))
-    }
 }
 
 fn consume_nonce(
@@ -398,480 +252,6 @@ fn consume_nonce(
     Ok(())
 }
 
-fn envelope_signature_is_authorized(
-    envelope: &ValidatedEnvelope,
-    owner_authority: &str,
-    recovery_authority: Option<&str>,
-) -> bool {
-    envelope.signature_valid_for(owner_authority)
-        || recovery_authority.is_some_and(|authority| envelope.signature_valid_for(authority))
-}
-
-fn revision_size_limit(config: &PersonBackupConfig, scope: BackupScope) -> u64 {
-    match scope {
-        BackupScope::Identity => config.limits.max_identity_bytes,
-        BackupScope::Full => config.limits.max_full_bytes,
-    }
-}
-
-fn payload_too_large(message: impl Into<String>) -> BackupError {
-    BackupError::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", message)
-}
-
-async fn put_backup(
-    State(state): State<Arc<BackupState>>,
-    Path(backup_id): Path<String>,
-    headers: HeaderMap,
-    OriginalUri(uri): OriginalUri,
-    body: Bytes,
-) -> Result<(StatusCode, Json<Value>), BackupError> {
-    let now = now_unix();
-    let target = request_target(&uri);
-    let auth = authenticate_request(
-        &headers,
-        "PUT",
-        &target,
-        &body,
-        now,
-        state.config.service.request_skew_secs,
-    )?;
-    validate_backup_id(&backup_id)?;
-    let envelope = validate_envelope(&body, &backup_id)?;
-    let limit = revision_size_limit(&state.config, envelope.scope);
-    if envelope.envelope_bytes > limit {
-        return Err(payload_too_large(format!(
-            "envelope body is {} bytes; max for scope {} is {limit}",
-            envelope.envelope_bytes,
-            envelope.scope.as_str()
-        )));
-    }
-    if envelope.revision > state.config.limits.max_revisions_per_backup {
-        return Err(BackupError::new(
-            StatusCode::CONFLICT,
-            "max_revisions_reached",
-            "maximum revisions per backup reached",
-        ));
-    }
-    let envelope_json = std::str::from_utf8(&body)
-        .map_err(|_| BackupError::invalid("envelope is not UTF-8 JSON"))?
-        .to_string();
-
-    let mut conn = state
-        .db
-        .lock()
-        .map_err(|_| BackupError::internal("backup store lock poisoned"))?;
-    let tx = conn.transaction().map_err(db_error)?;
-    let existing = load_backup(&tx, &backup_id)?;
-    if let Some(backup) = &existing {
-        if backup.retired_at.is_some() {
-            return Err(BackupError::new(
-                StatusCode::CONFLICT,
-                "backup_retired",
-                "this backup is retired; create a new backup_id instead",
-            ));
-        }
-        if backup.owner_authority != envelope.owner_authority {
-            return Err(BackupError::new(
-                StatusCode::FORBIDDEN,
-                "owner_authority_mismatch",
-                "owner_authority cannot change after the first upload",
-            ));
-        }
-        if backup.recovery_authority != envelope.recovery_authority {
-            return Err(BackupError::new(
-                StatusCode::FORBIDDEN,
-                "recovery_authority_mismatch",
-                "recovery_authority cannot change after the first upload",
-            ));
-        }
-        if backup.backup_access_authority != envelope.backup_access_authority {
-            return Err(BackupError::new(
-                StatusCode::FORBIDDEN,
-                "backup_access_authority_mismatch",
-                "backup_access_authority cannot change after the first upload",
-            ));
-        }
-        if backup.scope != envelope.scope.as_str() {
-            return Err(BackupError::new(
-                StatusCode::CONFLICT,
-                "scope_mismatch",
-                "a backup revision cannot change the identity/full scope",
-            ));
-        }
-        if !envelope_signature_is_authorized(
-            &envelope,
-            &backup.owner_authority,
-            backup.recovery_authority.as_deref(),
-        ) {
-            return Err(BackupError::new(
-                StatusCode::UNAUTHORIZED,
-                "envelope_signature_invalid",
-                "owner_signature is not valid for the pinned owner or recovery authority",
-            ));
-        }
-        check_write_authority(&auth.signer, backup)?;
-        if envelope.revision <= backup.latest_revision {
-            return Err(BackupError::new(
-                StatusCode::CONFLICT,
-                "revision_conflict",
-                "revision already exists; revisions are immutable",
-            ));
-        }
-        if envelope.revision != backup.latest_revision + 1 {
-            return Err(BackupError::new(
-                StatusCode::CONFLICT,
-                "revision_sequence_mismatch",
-                "new revision must equal latest_revision + 1",
-            ));
-        }
-        consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
-        tx.execute(
-            "INSERT INTO backup_revisions (backup_id, revision, scope, digest, ciphertext_len, \
-             envelope_bytes, created_at, received_at, envelope_json) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                &backup_id,
-                envelope.revision as i64,
-                envelope.scope.as_str(),
-                &envelope.digest,
-                envelope.ciphertext_len as i64,
-                envelope.envelope_bytes as i64,
-                &envelope.created_at,
-                now as i64,
-                &envelope_json
-            ],
-        )
-        .map_err(db_error)?;
-        tx.execute(
-            "UPDATE backups SET latest_revision = ?1, updated_at = ?2 WHERE backup_id = ?3",
-            params![envelope.revision as i64, now as i64, &backup_id],
-        )
-        .map_err(db_error)?;
-        prune_retained_revisions(&tx, &backup_id, state.config.limits.revision_retention)?;
-        tx.commit().map_err(db_error)?;
-    } else {
-        if envelope.revision != 1 {
-            return Err(BackupError::new(
-                StatusCode::CONFLICT,
-                "revision_sequence_mismatch",
-                "first upload must have revision 1",
-            ));
-        }
-        if auth.signer != envelope.owner_authority {
-            return Err(BackupError::new(
-                StatusCode::FORBIDDEN,
-                "not_authorized_for_backup",
-                "first upload request must be signed by envelope.owner_authority",
-            ));
-        }
-        if !envelope.signature_valid_for(&envelope.owner_authority) {
-            return Err(BackupError::new(
-                StatusCode::UNAUTHORIZED,
-                "envelope_signature_invalid",
-                "first upload owner_signature is not valid for envelope.owner_authority",
-            ));
-        }
-        consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
-        tx.execute(
-            "INSERT INTO backups (backup_id, owner_authority, recovery_authority, \
-             backup_access_authority, scope, latest_revision, created_at, updated_at, retired_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6, NULL)",
-            params![
-                &backup_id,
-                &envelope.owner_authority,
-                envelope.recovery_authority.as_deref(),
-                envelope.backup_access_authority.as_deref(),
-                envelope.scope.as_str(),
-                now as i64
-            ],
-        )
-        .map_err(db_error)?;
-        tx.execute(
-            "INSERT INTO backup_revisions (backup_id, revision, scope, digest, ciphertext_len, \
-             envelope_bytes, created_at, received_at, envelope_json) \
-             VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                &backup_id,
-                envelope.scope.as_str(),
-                &envelope.digest,
-                envelope.ciphertext_len as i64,
-                envelope.envelope_bytes as i64,
-                &envelope.created_at,
-                now as i64,
-                &envelope_json
-            ],
-        )
-        .map_err(db_error)?;
-        prune_retained_revisions(&tx, &backup_id, state.config.limits.revision_retention)?;
-        tx.commit().map_err(db_error)?;
-    }
-
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "backup_id": backup_id,
-            "revision": envelope.revision,
-            "latest_revision": envelope.revision,
-            "scope": envelope.scope.as_str(),
-            "digest": envelope.digest,
-            "ciphertext_len": envelope.ciphertext_len,
-            "envelope_bytes": envelope.envelope_bytes,
-            "created_at": envelope.created_at,
-            "received_at": now,
-            "owner_authority": envelope.owner_authority,
-            "recovery_authority": envelope.recovery_authority,
-            "backup_access_authority": envelope.backup_access_authority,
-        })),
-    ))
-}
-
-fn prune_retained_revisions(
-    tx: &Transaction<'_>,
-    backup_id: &str,
-    retention: u64,
-) -> Result<(), BackupError> {
-    let count: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM backup_revisions WHERE backup_id = ?1",
-            params![backup_id],
-            |row| row.get(0),
-        )
-        .map_err(db_error)?;
-    let retention = retention as i64;
-    if count <= retention {
-        return Ok(());
-    }
-    let excess = count - retention;
-    let revisions: Vec<i64> = {
-        let mut statement = tx
-            .prepare(
-                "SELECT revision FROM backup_revisions WHERE backup_id = ?1 \
-                 ORDER BY revision ASC LIMIT ?2",
-            )
-            .map_err(db_error)?;
-        let mapped = statement
-            .query_map(params![backup_id, excess], |row| row.get(0))
-            .map_err(db_error)?;
-        let mut revisions = Vec::new();
-        for revision in mapped {
-            revisions.push(revision.map_err(db_error)?);
-        }
-        revisions
-    };
-    for revision in revisions {
-        tx.execute(
-            "DELETE FROM backup_revisions WHERE backup_id = ?1 AND revision = ?2",
-            params![backup_id, revision],
-        )
-        .map_err(db_error)?;
-    }
-    Ok(())
-}
-
-fn get_response(backup: &BackupRecord, revision: &RevisionRecord) -> Result<Value, BackupError> {
-    let envelope: Value = serde_json::from_str(&revision.envelope_json)
-        .map_err(|error| BackupError::internal(format!("stored envelope JSON: {error}")))?;
-    Ok(json!({
-        "backup_id": backup.backup_id,
-        "revision": revision.revision,
-        "latest_revision": backup.latest_revision,
-        "scope": revision.scope,
-        "digest": revision.digest,
-        "ciphertext_len": revision.ciphertext_len,
-        "envelope_bytes": revision.envelope_bytes,
-        "created_at": revision.created_at,
-        "received_at": revision.received_at,
-        "owner_authority": backup.owner_authority,
-        "recovery_authority": backup.recovery_authority,
-        "backup_access_authority": backup.backup_access_authority,
-        "envelope": envelope,
-    }))
-}
-
-async fn get_backup(
-    State(state): State<Arc<BackupState>>,
-    Path(backup_id): Path<String>,
-    Query(query): Query<RevisionQuery>,
-    headers: HeaderMap,
-    OriginalUri(uri): OriginalUri,
-    body: Bytes,
-) -> Result<Json<Value>, BackupError> {
-    let now = now_unix();
-    let target = request_target(&uri);
-    let auth = authenticate_request(
-        &headers,
-        "GET",
-        &target,
-        &body,
-        now,
-        state.config.service.request_skew_secs,
-    )?;
-    validate_backup_id(&backup_id)?;
-    let mut conn = state
-        .db
-        .lock()
-        .map_err(|_| BackupError::internal("backup store lock poisoned"))?;
-    let tx = conn.transaction().map_err(db_error)?;
-    let backup = load_backup(&tx, &backup_id)?.ok_or_else(|| {
-        BackupError::new(
-            StatusCode::NOT_FOUND,
-            "backup_not_found",
-            "no backup has this backup_id",
-        )
-    })?;
-    check_read_authority(&auth.signer, &backup)?;
-    if backup.retired_at.is_some() {
-        return Err(BackupError::new(
-            StatusCode::GONE,
-            "backup_retired",
-            "this backup is retired",
-        ));
-    }
-    let revision = query.revision.unwrap_or(backup.latest_revision);
-    let revision_record = load_revision(&tx, &backup_id, revision)?.ok_or_else(|| {
-        BackupError::new(
-            StatusCode::NOT_FOUND,
-            "revision_not_found",
-            "no retained revision has this number",
-        )
-    })?;
-    let response = get_response(&backup, &revision_record)?;
-    consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
-    tx.commit().map_err(db_error)?;
-    Ok(Json(response))
-}
-
-async fn list_revisions(
-    State(state): State<Arc<BackupState>>,
-    Path(backup_id): Path<String>,
-    headers: HeaderMap,
-    OriginalUri(uri): OriginalUri,
-    body: Bytes,
-) -> Result<Json<Value>, BackupError> {
-    let now = now_unix();
-    let target = request_target(&uri);
-    let auth = authenticate_request(
-        &headers,
-        "GET",
-        &target,
-        &body,
-        now,
-        state.config.service.request_skew_secs,
-    )?;
-    validate_backup_id(&backup_id)?;
-    let mut conn = state
-        .db
-        .lock()
-        .map_err(|_| BackupError::internal("backup store lock poisoned"))?;
-    let tx = conn.transaction().map_err(db_error)?;
-    let backup = load_backup(&tx, &backup_id)?.ok_or_else(|| {
-        BackupError::new(
-            StatusCode::NOT_FOUND,
-            "backup_not_found",
-            "no backup has this backup_id",
-        )
-    })?;
-    check_read_authority(&auth.signer, &backup)?;
-    if backup.retired_at.is_some() {
-        return Err(BackupError::new(
-            StatusCode::GONE,
-            "backup_retired",
-            "this backup is retired",
-        ));
-    }
-    let revisions = load_revisions(&tx, &backup_id)?
-        .iter()
-        .map(revision_metadata)
-        .collect::<Vec<_>>();
-    consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
-    tx.commit().map_err(db_error)?;
-    Ok(Json(json!({
-        "backup_id": backup.backup_id,
-        "owner_authority": backup.owner_authority,
-        "recovery_authority": backup.recovery_authority,
-        "backup_access_authority": backup.backup_access_authority,
-        "latest_revision": backup.latest_revision,
-        "created_at": backup.created_at,
-        "updated_at": backup.updated_at,
-        "revisions": revisions,
-    })))
-}
-
-async fn retire_backup_inner(
-    state: Arc<BackupState>,
-    backup_id: String,
-    headers: HeaderMap,
-    uri: OriginalUri,
-    body: Bytes,
-    method: &str,
-) -> Result<Json<Value>, BackupError> {
-    let now = now_unix();
-    let target = request_target(&uri.0);
-    let auth = authenticate_request(
-        &headers,
-        method,
-        &target,
-        &body,
-        now,
-        state.config.service.request_skew_secs,
-    )?;
-    validate_backup_id(&backup_id)?;
-    let mut conn = state
-        .db
-        .lock()
-        .map_err(|_| BackupError::internal("backup store lock poisoned"))?;
-    let tx = conn.transaction().map_err(db_error)?;
-    let backup = load_backup(&tx, &backup_id)?.ok_or_else(|| {
-        BackupError::new(
-            StatusCode::NOT_FOUND,
-            "backup_not_found",
-            "no backup has this backup_id",
-        )
-    })?;
-    check_write_authority(&auth.signer, &backup)?;
-    consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
-    let retired_at = match backup.retired_at {
-        Some(retired_at) => retired_at,
-        None => {
-            tx.execute(
-                "UPDATE backups SET retired_at = ?1, updated_at = ?1 WHERE backup_id = ?2",
-                params![now as i64, &backup_id],
-            )
-            .map_err(db_error)?;
-            now
-        }
-    };
-    tx.commit().map_err(db_error)?;
-    Ok(Json(json!({
-        "backup_id": backup.backup_id,
-        "retired_at": retired_at,
-        "latest_revision": backup.latest_revision,
-        "owner_authority": backup.owner_authority,
-        "recovery_authority": backup.recovery_authority,
-        "backup_access_authority": backup.backup_access_authority,
-    })))
-}
-
-async fn delete_backup(
-    State(state): State<Arc<BackupState>>,
-    Path(backup_id): Path<String>,
-    headers: HeaderMap,
-    OriginalUri(uri): OriginalUri,
-    body: Bytes,
-) -> Result<Json<Value>, BackupError> {
-    retire_backup_inner(state, backup_id, headers, OriginalUri(uri), body, "DELETE").await
-}
-
-async fn retire_backup_post(
-    State(state): State<Arc<BackupState>>,
-    Path(backup_id): Path<String>,
-    headers: HeaderMap,
-    OriginalUri(uri): OriginalUri,
-    body: Bytes,
-) -> Result<Json<Value>, BackupError> {
-    retire_backup_inner(state, backup_id, headers, OriginalUri(uri), body, "POST").await
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -886,7 +266,7 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use did_sdk::backup::{BackupStoreSnapshot, PERSON_BACKUP_STORE_SNAPSHOT_PROFILE};
     use did_sdk::backup_v2::BackupCatalog;
-    use did_sdk::{BackupAccessAuthority, BackupScope, PersonBackupEnvelope, RecoveryPassphrase};
+    use did_sdk::{BackupAccessAuthority, RecoveryPassphrase};
     use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicU64, Ordering};
     use tempfile::{TempDir, tempdir};
@@ -1020,46 +400,6 @@ mod tests {
         (status, value)
     }
 
-    fn make_envelope(
-        backup_id: &str,
-        revision: u64,
-        scope: &str,
-        owner_did: &str,
-        recovery_did: Option<&str>,
-        signer: &TestSigner,
-        plaintext: &str,
-    ) -> Value {
-        let scope = match scope {
-            "identity" => BackupScope::Identity,
-            "full" => BackupScope::Full,
-            other => panic!("unknown test scope: {other}"),
-        };
-        let passphrase = test_passphrase();
-        let mut envelope = PersonBackupEnvelope::seal(
-            scope,
-            backup_id,
-            revision,
-            "2026-12-29T00:00:00Z",
-            plaintext.as_bytes(),
-            &passphrase,
-        )
-        .unwrap();
-        envelope.recovery_authority = recovery_did.map(str::to_string);
-        sign_owner_envelope(envelope, owner_did, signer)
-    }
-
-    fn put_request<S: RequestSigner + ?Sized>(
-        backup_id: &str,
-        envelope: &Value,
-        signer: &S,
-        timestamp: u64,
-        nonce: &str,
-    ) -> Request<Body> {
-        let target = format!("/person-backups/{backup_id}");
-        let body = serde_json::to_vec(envelope).unwrap();
-        signed_request("PUT", &target, signer, body, timestamp, nonce)
-    }
-
     const TEST_PASSPHRASE: &str = "person-backup-service-test-passphrase";
 
     fn test_passphrase() -> RecoveryPassphrase {
@@ -1068,29 +408,6 @@ mod tests {
 
     fn access_authority_for(backup_id: &str) -> BackupAccessAuthority {
         BackupAccessAuthority::derive(&test_passphrase(), backup_id).unwrap()
-    }
-
-    fn sign_owner_envelope(
-        mut envelope: PersonBackupEnvelope,
-        owner_did: &str,
-        signer: &TestSigner,
-    ) -> Value {
-        let input = envelope.owner_signing_input(owner_did).unwrap();
-        envelope
-            .set_owner_signature(owner_did, &signer.sign(&input))
-            .unwrap();
-        serde_json::to_value(envelope).unwrap()
-    }
-
-    fn with_access_authority(
-        value: Value,
-        access_did: Option<&str>,
-        owner_did: &str,
-        signer: &TestSigner,
-    ) -> Value {
-        let mut envelope: PersonBackupEnvelope = serde_json::from_value(value).unwrap();
-        envelope.backup_access_authority = access_did.map(str::to_string);
-        sign_owner_envelope(envelope, owner_did, signer)
     }
 
     fn owner_and_recovery() -> (TestSigner, TestSigner) {
@@ -1796,1007 +1113,206 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_upload_valid_owner_signature_pins_owner_and_reads_require_auth() {
+    async fn v1_routes_are_not_mounted_while_v2_routes_and_health_remain() {
         let app = default_app();
-        let (owner, _) = owner_and_recovery();
-        let backup_id = "backup-first";
-        let envelope = make_envelope(
-            backup_id,
-            1,
-            "identity",
-            &owner.did,
-            None,
-            &owner,
-            "opaque-ciphertext-1",
-        );
-        let now = now_unix();
+        let owner = TestSigner::new("v2-route-guard-owner");
+        let backup_set_id = "backup-set-v2-route-guard";
+        let catalog = new_v2_catalog(backup_set_id, &owner, None);
         let (status, value) = send(
             &app.router,
-            put_request(backup_id, &envelope, &owner, now, &nonce()),
+            put_v2_catalog_request(backup_set_id, &catalog, &owner),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{value}");
-        assert_eq!(value["owner_authority"], owner.did);
-        assert_eq!(value["revision"], 1);
 
-        let target = format!("/person-backups/{backup_id}");
-        let (status, _) = send(
+        let v1_targets = [
+            ("GET", format!("/person-backups/{backup_set_id}")),
+            ("GET", format!("/person-backups/{backup_set_id}/revisions")),
+            ("PUT", format!("/person-backups/{backup_set_id}")),
+            ("DELETE", format!("/person-backups/{backup_set_id}")),
+            ("POST", format!("/person-backups/{backup_set_id}/retire")),
+        ];
+        for (method, target) in &v1_targets {
+            // A correctly signed request must still get 404: these routes are not mounted.
+            let request = signed_request(method, target, &owner, Vec::new(), now_unix(), &nonce());
+            let (status, _) = send(&app.router, request).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {target}");
+        }
+
+        // The v2 catalog route remains mounted and readable.
+        let v2_target = format!("/person-backups/{backup_set_id}/catalog");
+        let (status, value) = send(
+            &app.router,
+            signed_request("GET", &v2_target, &owner, Vec::new(), now_unix(), &nonce()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["catalog_revision"], 1);
+
+        // Health no longer advertises the v1 envelope profile.
+        let (status, value) = send(
             &app.router,
             Request::builder()
                 .method("GET")
-                .uri(&target)
+                .uri("/health")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-        let request = signed_request("GET", &target, &owner, Vec::new(), now_unix(), &nonce());
-        let (status, value) = send(&app.router, request).await;
         assert_eq!(status, StatusCode::OK, "{value}");
-        assert_eq!(value["revision"], 1);
-        assert_eq!(value["envelope"], envelope);
-        assert_eq!(value["owner_authority"], owner.did);
+        assert_eq!(value["api_version"], "v2");
+        assert_eq!(value["profile"], "did-ddk.person-backup-catalog/v2");
+        assert_eq!(value["object_profile"], "did-ddk.person-backup-object/v2");
+        assert_ne!(value["profile"], "did-ddk.person-backup-envelope/v1");
     }
 
     #[tokio::test]
-    async fn first_upload_rejects_invalid_signature_and_does_not_pin() {
-        let app = default_app();
-        let (owner, _) = owner_and_recovery();
-        let other = TestSigner::new("other");
-        let backup_id = "backup-invalid-signature";
-        let mut bad = make_envelope(
-            backup_id,
-            1,
-            "identity",
-            &owner.did,
-            None,
-            &other,
-            "opaque-ciphertext",
-        );
-        // `other` produced the envelope signature while owner_authority names the owner.
+    async fn backup_v2_collection_quotas_are_enforced() {
+        let app = test_app(LimitsSection {
+            max_v2_catalog_revisions: 3,
+            max_v2_identity_snapshots: 1,
+            max_v2_private_blocks: 1,
+            ..LimitsSection::default()
+        });
+        let owner = TestSigner::new("v2-quota-owner");
+        let passphrase = test_passphrase();
+        let backup_set_id = "backup-set-v2-quota";
+        let host_id = TestSigner::new("v2-quota-host").did;
+        let catalog1 = new_v2_catalog(backup_set_id, &owner, None);
         let (status, value) = send(
             &app.router,
-            put_request(backup_id, &bad, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
-        assert_eq!(value["error"], "envelope_signature_invalid");
-
-        // Replace only the signature with another valid-shape but wrong signature.
-        bad["owner_signature"] = json!("00".repeat(64));
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &bad, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
-        assert_eq!(value["error"], "envelope_signature_invalid");
-
-        // Failed first uploads must not pin the id; a valid revision 1 still works.
-        let valid = make_envelope(
-            backup_id,
-            1,
-            "identity",
-            &owner.did,
-            None,
-            &owner,
-            "valid-after-failures",
-        );
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &valid, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{value}");
-    }
-
-    #[tokio::test]
-    async fn owner_and_registered_recovery_can_revise_but_other_signers_cannot() {
-        let app = default_app();
-        let (owner, recovery) = owner_and_recovery();
-        let other = TestSigner::new("other");
-        let backup_id = "backup-revisions";
-        let revision1 = make_envelope(
-            backup_id,
-            1,
-            "identity",
-            &owner.did,
-            Some(&recovery.did),
-            &owner,
-            "rev-1",
-        );
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &revision1, &owner, now_unix(), &nonce()),
+            put_v2_catalog_request(backup_set_id, &catalog1, &owner),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{value}");
 
-        let revision2 = make_envelope(
-            backup_id,
-            2,
-            "identity",
-            &owner.did,
-            Some(&recovery.did),
-            &owner,
-            "rev-2",
-        );
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &revision2, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{value}");
-
-        let revision3 = make_envelope(
-            backup_id,
-            3,
-            "identity",
-            &owner.did,
-            Some(&recovery.did),
-            &recovery,
-            "rev-3",
-        );
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &revision3, &recovery, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{value}");
-
-        let changed_recovery = make_envelope(
-            backup_id,
-            4,
-            "identity",
-            &owner.did,
-            Some(&other.did),
-            &owner,
-            "rev-4-recovery-change",
-        );
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &changed_recovery, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
-        assert_eq!(value["error"], "recovery_authority_mismatch");
-
-        let unauthorized_revision = make_envelope(
-            backup_id,
-            4,
-            "identity",
-            &owner.did,
-            Some(&recovery.did),
-            &other,
-            "rev-4",
-        );
-        let (status, value) = send(
-            &app.router,
-            put_request(
-                backup_id,
-                &unauthorized_revision,
-                &other,
-                now_unix(),
-                &nonce(),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
-        assert_eq!(value["error"], "envelope_signature_invalid");
-
-        let target = format!("/person-backups/{backup_id}");
-        let (status, _) = send(
-            &app.router,
-            signed_request("GET", &target, &other, Vec::new(), now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-
-        let changed_owner = make_envelope(
-            backup_id,
-            4,
-            "identity",
-            &other.did,
-            Some(&recovery.did),
-            &other,
-            "rev-4-owner-change",
-        );
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &changed_owner, &other, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
-        assert_eq!(value["error"], "owner_authority_mismatch");
-    }
-
-    #[tokio::test]
-    async fn revisions_are_immutable_conflict_checked_and_old_revisions_readable() {
-        let app = default_app();
-        let (owner, recovery) = owner_and_recovery();
-        let backup_id = "backup-immutable";
-        let revision1 = make_envelope(
-            backup_id,
-            1,
-            "identity",
-            &owner.did,
-            Some(&recovery.did),
-            &owner,
-            "immutable-1",
-        );
-        let revision2 = make_envelope(
-            backup_id,
-            2,
-            "identity",
-            &owner.did,
-            Some(&recovery.did),
-            &owner,
-            "immutable-2",
-        );
-        for revision in [&revision1, &revision2] {
-            let (status, value) = send(
-                &app.router,
-                put_request(backup_id, revision, &owner, now_unix(), &nonce()),
+        let snapshot1 = catalog1
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_id,
+                1,
+                None,
+                "2026-12-30T00:01:00Z",
+                empty_store_snapshot(),
             )
-            .await;
-            assert_eq!(status, StatusCode::CREATED, "{value}");
-        }
-
-        let changed_scope = make_envelope(
-            backup_id,
-            3,
-            "full",
-            &owner.did,
-            Some(&recovery.did),
-            &owner,
-            "immutable-scope-change",
-        );
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &changed_scope, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{value}");
-        assert_eq!(value["error"], "scope_mismatch");
-
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &revision2, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{value}");
-        assert_eq!(value["error"], "revision_conflict");
-
-        let skipped = make_envelope(
-            backup_id,
-            4,
-            "identity",
-            &owner.did,
-            Some(&recovery.did),
-            &owner,
-            "immutable-4",
-        );
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &skipped, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{value}");
-        assert_eq!(value["error"], "revision_sequence_mismatch");
-
-        let target = format!("/person-backups/{backup_id}?revision=1");
-        let (status, value) = send(
-            &app.router,
-            signed_request("GET", &target, &owner, Vec::new(), now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{value}");
-        assert_eq!(value["revision"], 1);
-        assert_eq!(value["envelope"], revision1);
-
-        let list_target = format!("/person-backups/{backup_id}/revisions");
-        let (status, value) = send(
-            &app.router,
-            signed_request(
-                "GET",
-                &list_target,
-                &owner,
-                Vec::new(),
-                now_unix(),
-                &nonce(),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{value}");
-        assert_eq!(value["latest_revision"], 2);
-        assert_eq!(value["revisions"].as_array().unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn full_chunked_envelope_is_stored_opaque_and_returned_unchanged() {
-        let app = default_app();
-        let (owner, _) = owner_and_recovery();
-        let backup_id = "backup-full";
-        let envelope = make_envelope(
-            backup_id,
-            1,
-            "full",
-            &owner.did,
-            None,
-            &owner,
-            "full-scope-opaque-payload",
-        );
-        assert!(envelope.get("ciphertext").is_none());
-        assert!(!envelope["chunks"].as_array().unwrap().is_empty());
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &envelope, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{value}");
-        assert_eq!(value["scope"], "full");
-        let target = format!("/person-backups/{backup_id}");
-        let (status, value) = send(
-            &app.router,
-            signed_request("GET", &target, &owner, Vec::new(), now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{value}");
-        assert_eq!(value["envelope"], envelope);
-    }
-
-    #[tokio::test]
-    async fn tampered_digest_ciphertext_and_signature_are_rejected() {
-        let app = default_app();
-        let (owner, _) = owner_and_recovery();
-        let backup_id = "backup-tamper";
-        let mut envelope = make_envelope(
-            backup_id,
-            1,
-            "identity",
-            &owner.did,
-            None,
-            &owner,
-            "original-ciphertext",
-        );
-        let original_ciphertext = envelope["ciphertext"].as_str().unwrap().to_string();
-        let mut mutated_ciphertext = original_ciphertext.into_bytes();
-        mutated_ciphertext[0] = if mutated_ciphertext[0] == b'A' {
-            b'B'
-        } else {
-            b'A'
-        };
-        envelope["ciphertext"] = json!(String::from_utf8(mutated_ciphertext).unwrap());
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &envelope, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
-        assert_eq!(value["error"], "envelope_digest_mismatch");
-
-        let mut envelope = make_envelope(
-            backup_id,
-            1,
-            "identity",
-            &owner.did,
-            None,
-            &owner,
-            "valid-ciphertext",
-        );
-        let signature = envelope["owner_signature"].as_str().unwrap().to_string();
-        let mut changed = signature.into_bytes();
-        changed[0] = if changed[0] == b'0' { b'1' } else { b'0' };
-        envelope["owner_signature"] = json!(String::from_utf8(changed).unwrap());
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &envelope, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
-        assert_eq!(value["error"], "envelope_signature_invalid");
-    }
-
-    #[tokio::test]
-    async fn owner_signature_is_required_even_though_did_sdk_marks_it_optional() {
-        let app = default_app();
-        let (owner, _) = owner_and_recovery();
-        let backup_id = "backup-missing-signature";
-        let mut envelope = make_envelope(
-            backup_id,
-            1,
-            "identity",
-            &owner.did,
-            None,
-            &owner,
-            "missing-signature",
-        );
-        envelope
-            .as_object_mut()
-            .unwrap()
-            .remove("owner_signature")
             .unwrap();
+        let catalog2 = sign_v2_catalog(
+            catalog1.append_identity_snapshot(&snapshot1).unwrap(),
+            &owner,
+        );
+        let snapshot_target = format!("/person-backups/{backup_set_id}/identity/{host_id}/1");
         let (status, value) = send(
             &app.router,
-            put_request(backup_id, &envelope, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
-        assert_eq!(value["error"], "owner_signature_required");
-    }
-
-    #[tokio::test]
-    async fn anonymous_read_list_delete_and_retire_are_rejected() {
-        let app = default_app();
-        let (owner, _) = owner_and_recovery();
-        let backup_id = "backup-anonymous";
-        let envelope = make_envelope(
-            backup_id,
-            1,
-            "identity",
-            &owner.did,
-            None,
-            &owner,
-            "anonymous-test",
-        );
-        let (status, _) = send(
-            &app.router,
-            put_request(backup_id, &envelope, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-        for (method, path) in [
-            ("GET", format!("/person-backups/{backup_id}")),
-            ("GET", format!("/person-backups/{backup_id}/revisions")),
-            ("DELETE", format!("/person-backups/{backup_id}")),
-            ("POST", format!("/person-backups/{backup_id}/retire")),
-        ] {
-            let (status, _) = send(
-                &app.router,
-                Request::builder()
-                    .method(method)
-                    .uri(&path)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
-        }
-        // The backup remains readable by its owner.
-        let target = format!("/person-backups/{backup_id}");
-        let (status, _) = send(
-            &app.router,
-            signed_request("GET", &target, &owner, Vec::new(), now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn signed_request_is_bound_to_target_nonce_time_and_body() {
-        let app = default_app();
-        let (owner, _) = owner_and_recovery();
-        let backup_id = "backup-request-auth";
-        let envelope = make_envelope(
-            backup_id,
-            1,
-            "identity",
-            &owner.did,
-            None,
-            &owner,
-            "request-auth",
-        );
-        let (status, _) = send(
-            &app.router,
-            put_request(backup_id, &envelope, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-        let target = format!("/person-backups/{backup_id}");
-        let now = now_unix();
-        let n = nonce();
-        let request = signed_request("GET", &target, &owner, Vec::new(), now, &n);
-        let (status, _) = send(&app.router, request).await;
-        assert_eq!(status, StatusCode::OK);
-
-        // Exact nonce replay.
-        let replay = signed_request("GET", &target, &owner, Vec::new(), now, &n);
-        let (status, value) = send(&app.router, replay).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{value}");
-        assert_eq!(value["error"], "request_replay");
-
-        // Old timestamp.
-        let old = signed_request(
-            "GET",
-            &target,
-            &owner,
-            Vec::new(),
-            now.saturating_sub(1000),
-            &nonce(),
-        );
-        let (status, value) = send(&app.router, old).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
-        assert_eq!(value["error"], "request_expired");
-
-        // Signature for a different target must not authenticate this target.
-        let other_target = format!("/person-backups/{backup_id}/revisions");
-        let mut mismatched =
-            signed_request("GET", &other_target, &owner, Vec::new(), now, &nonce());
-        *mismatched.uri_mut() = target.parse().unwrap();
-        let (status, value) = send(&app.router, mismatched).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
-        assert_eq!(value["error"], "invalid_request_signature");
-
-        // A body substituted after signing must not authenticate.
-        let mut tampered_body =
-            signed_request("PUT", &target, &owner, b"{}".to_vec(), now, &nonce());
-        *tampered_body.body_mut() = Body::from(b"{\"tampered\":true}".to_vec());
-        let (status, value) = send(&app.router, tampered_body).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
-        assert_eq!(value["error"], "invalid_request_signature");
-    }
-
-    #[tokio::test]
-    async fn retire_is_soft_fail_closed_and_rejects_new_revisions() {
-        let app = default_app();
-        let (owner, _) = owner_and_recovery();
-        let backup_id = "backup-retire";
-        let revision1 = make_envelope(
-            backup_id, 1, "identity", &owner.did, None, &owner, "retire-1",
-        );
-        let (status, _) = send(
-            &app.router,
-            put_request(backup_id, &revision1, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-        let target = format!("/person-backups/{backup_id}");
-        let (status, value) = send(
-            &app.router,
-            signed_request("DELETE", &target, &owner, Vec::new(), now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{value}");
-        assert!(value["retired_at"].as_u64().is_some());
-
-        let (status, value) = send(
-            &app.router,
-            signed_request("GET", &target, &owner, Vec::new(), now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::GONE, "{value}");
-        assert_eq!(value["error"], "backup_retired");
-
-        let revision2 = make_envelope(
-            backup_id, 2, "identity", &owner.did, None, &owner, "retire-2",
-        );
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &revision2, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{value}");
-        assert_eq!(value["error"], "backup_retired");
-    }
-
-    #[tokio::test]
-    async fn size_revision_and_retention_limits_are_enforced() {
-        let (owner, _) = owner_and_recovery();
-        let scope_test = "backup-size";
-        let envelope = make_envelope(
-            scope_test,
-            1,
-            "identity",
-            &owner.did,
-            None,
-            &owner,
-            "size-limit-test",
-        );
-        let body_length = serde_json::to_vec(&envelope).unwrap().len() as u64;
-        let app = test_app(LimitsSection {
-            max_identity_bytes: body_length - 1,
-            max_full_bytes: body_length + 1024,
-            ..LimitsSection::default()
-        });
-        let (status, value) = send(
-            &app.router,
-            put_request(scope_test, &envelope, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{value}");
-        assert_eq!(value["error"], "payload_too_large");
-
-        let full_envelope = make_envelope(
-            "backup-size-full",
-            1,
-            "full",
-            &owner.did,
-            None,
-            &owner,
-            "full-size-limit-test",
-        );
-        let full_body_length = serde_json::to_vec(&full_envelope).unwrap().len() as u64;
-        let full_app = test_app(LimitsSection {
-            max_identity_bytes: 1,
-            max_full_bytes: full_body_length - 1,
-            ..LimitsSection::default()
-        });
-        let (status, _) = send(
-            &full_app.router,
-            put_request(
-                "backup-size-full",
-                &full_envelope,
+            signed_request(
+                "PUT",
+                &snapshot_target,
                 &owner,
+                serde_json::to_vec(&snapshot1).unwrap(),
                 now_unix(),
                 &nonce(),
             ),
         )
         .await;
-        // The router-wide body limit is exactly max(max_identity_bytes, max_full_bytes),
-        // so an over-full-scope body is rejected by the HTTP body limit before the handler.
-        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-
-        let app = test_app(LimitsSection {
-            max_identity_bytes: 100_000,
-            max_full_bytes: 100_000,
-            max_revisions_per_backup: 2,
-            revision_retention: 2,
-        });
-        for revision in 1..=2 {
-            let envelope = make_envelope(
-                "backup-revision-cap",
-                revision,
-                "identity",
-                &owner.did,
-                None,
-                &owner,
-                &format!("rev-{revision}"),
-            );
-            let (status, value) = send(
-                &app.router,
-                put_request(
-                    "backup-revision-cap",
-                    &envelope,
-                    &owner,
-                    now_unix(),
-                    &nonce(),
-                ),
-            )
-            .await;
-            assert_eq!(status, StatusCode::CREATED, "{value}");
-        }
-        let revision3 = make_envelope(
-            "backup-revision-cap",
-            3,
-            "identity",
-            &owner.did,
-            None,
-            &owner,
-            "rev-3",
-        );
+        assert_eq!(status, StatusCode::CREATED, "{value}");
         let (status, value) = send(
             &app.router,
-            put_request(
-                "backup-revision-cap",
-                &revision3,
+            put_v2_catalog_request(backup_set_id, &catalog2, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let snapshot2 = catalog2
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_id,
+                2,
+                Some(1),
+                "2026-12-30T00:05:00Z",
+                empty_store_snapshot(),
+            )
+            .unwrap();
+        let snapshot2_target = format!("/person-backups/{backup_set_id}/identity/{host_id}/2");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot2_target,
                 &owner,
+                serde_json::to_vec(&snapshot2).unwrap(),
                 now_unix(),
                 &nonce(),
             ),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{value}");
-        assert_eq!(value["error"], "max_revisions_reached");
+        assert_eq!(value["error"], "identity_snapshot_quota_exceeded");
 
-        let app = test_app(LimitsSection {
-            max_identity_bytes: 100_000,
-            max_full_bytes: 100_000,
-            max_revisions_per_backup: 4,
-            revision_retention: 2,
-        });
-        let backup_id = "backup-retention";
-        for revision in 1..=3 {
-            let envelope = make_envelope(
-                backup_id,
-                revision,
-                "identity",
-                &owner.did,
-                None,
-                &owner,
-                &format!("retention-{revision}"),
-            );
-            let (status, value) = send(
-                &app.router,
-                put_request(backup_id, &envelope, &owner, now_unix(), &nonce()),
+        let block1 = catalog2
+            .seal_private_block(
+                &passphrase,
+                "2026-12-30",
+                "Asia/Shanghai",
+                1,
+                "2026-12-30T00:03:00Z",
+                json!({"mail": "quota-block-1"}),
             )
-            .await;
-            assert_eq!(status, StatusCode::CREATED, "{value}");
-        }
-        let list_target = format!("/person-backups/{backup_id}/revisions");
+            .unwrap();
+        let catalog3 = sign_v2_catalog(catalog2.append_private_block(&block1).unwrap(), &owner);
+        let block1_target = format!("/person-backups/{backup_set_id}/private/2026-12-30/1");
         let (status, value) = send(
             &app.router,
             signed_request(
-                "GET",
-                &list_target,
+                "PUT",
+                &block1_target,
                 &owner,
-                Vec::new(),
+                serde_json::to_vec(&block1).unwrap(),
                 now_unix(),
                 &nonce(),
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{value}");
-        let revisions: Vec<u64> = value["revisions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["revision"].as_u64().unwrap())
-            .collect();
-        assert_eq!(revisions, vec![2, 3]);
-        let old_target = format!("/person-backups/{backup_id}?revision=1");
+        assert_eq!(status, StatusCode::CREATED, "{value}");
         let (status, value) = send(
             &app.router,
-            signed_request("GET", &old_target, &owner, Vec::new(), now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
-        assert_eq!(value["error"], "revision_not_found");
-    }
-
-    #[tokio::test]
-    async fn backup_access_authority_can_read_and_list_but_not_write() {
-        let app = default_app();
-        let (owner, recovery) = owner_and_recovery();
-        let backup_id = "backup-access-read-only";
-        let access = access_authority_for(backup_id);
-        let envelope = make_envelope(
-            backup_id,
-            1,
-            "identity",
-            &owner.did,
-            Some(&recovery.did),
-            &owner,
-            "access-read-only-1",
-        );
-        assert_eq!(envelope["backup_access_authority"], access.did());
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &envelope, &owner, now_unix(), &nonce()),
+            put_v2_catalog_request(backup_set_id, &catalog3, &owner),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "{value}");
-        assert_eq!(value["backup_access_authority"], access.did());
 
-        let target = format!("/person-backups/{backup_id}");
-        let (status, value) = send(
-            &app.router,
-            signed_request("GET", &target, &access, Vec::new(), now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{value}");
-        assert_eq!(value["revision"], 1);
-
-        let list_target = format!("/person-backups/{backup_id}/revisions");
+        let block2 = catalog3
+            .seal_private_block(
+                &passphrase,
+                "2026-12-30",
+                "Asia/Shanghai",
+                2,
+                "2026-12-30T00:04:00Z",
+                json!({"mail": "quota-block-2"}),
+            )
+            .unwrap();
+        let catalog4 = sign_v2_catalog(catalog3.append_private_block(&block2).unwrap(), &owner);
+        let block2_target = format!("/person-backups/{backup_set_id}/private/2026-12-30/2");
         let (status, value) = send(
             &app.router,
             signed_request(
-                "GET",
-                &list_target,
-                &access,
-                Vec::new(),
+                "PUT",
+                &block2_target,
+                &owner,
+                serde_json::to_vec(&block2).unwrap(),
                 now_unix(),
                 &nonce(),
             ),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{value}");
-        assert_eq!(value["latest_revision"], 1);
-        assert_eq!(value["backup_access_authority"], access.did());
-
-        let revision2 = make_envelope(
-            backup_id,
-            2,
-            "identity",
-            &owner.did,
-            Some(&recovery.did),
-            &owner,
-            "access-read-only-2",
-        );
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &revision2, &access, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
-        assert_eq!(value["error"], "not_authorized_for_backup");
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "private_block_quota_exceeded");
 
         let (status, value) = send(
             &app.router,
-            signed_request("DELETE", &target, &access, Vec::new(), now_unix(), &nonce()),
+            put_v2_catalog_request(backup_set_id, &catalog4, &owner),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
-        assert_eq!(value["error"], "not_authorized_for_backup");
-
-        let retire_target = format!("/person-backups/{backup_id}/retire");
-        let (status, value) = send(
-            &app.router,
-            signed_request(
-                "POST",
-                &retire_target,
-                &access,
-                Vec::new(),
-                now_unix(),
-                &nonce(),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
-        assert_eq!(value["error"], "not_authorized_for_backup");
-
-        // Denied writes leave the backup readable and unretired at revision 1.
-        let (status, value) = send(
-            &app.router,
-            signed_request("GET", &target, &owner, Vec::new(), now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{value}");
-        assert_eq!(value["latest_revision"], 1);
-    }
-
-    #[tokio::test]
-    async fn backup_access_authority_is_pinned_and_owner_signature_covers_it() {
-        let app = default_app();
-        let (owner, recovery) = owner_and_recovery();
-        let other = TestSigner::new("other");
-        let backup_id = "backup-access-pin";
-        let first = make_envelope(
-            backup_id,
-            1,
-            "identity",
-            &owner.did,
-            Some(&recovery.did),
-            &owner,
-            "access-pin-1",
-        );
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &first, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{value}");
-
-        let changed_access = make_envelope(
-            backup_id,
-            2,
-            "identity",
-            &owner.did,
-            Some(&recovery.did),
-            &owner,
-            "access-pin-2",
-        );
-        let changed_access =
-            with_access_authority(changed_access, Some(&other.did), &owner.did, &owner);
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &changed_access, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
-        assert_eq!(value["error"], "backup_access_authority_mismatch");
-
-        let removed_access = make_envelope(
-            backup_id,
-            2,
-            "identity",
-            &owner.did,
-            Some(&recovery.did),
-            &owner,
-            "access-pin-2-removed",
-        );
-        let removed_access = with_access_authority(removed_access, None, &owner.did, &owner);
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &removed_access, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
-        assert_eq!(value["error"], "backup_access_authority_mismatch");
-
-        let valid_second = make_envelope(
-            backup_id,
-            2,
-            "identity",
-            &owner.did,
-            Some(&recovery.did),
-            &owner,
-            "access-pin-2-valid",
-        );
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &valid_second, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{value}");
-
-        let tamper_id = "backup-access-tamper";
-        let valid = make_envelope(
-            tamper_id,
-            1,
-            "identity",
-            &owner.did,
-            None,
-            &owner,
-            "access-tamper-1",
-        );
-        let mut tampered = valid.clone();
-        tampered["backup_access_authority"] = json!(other.did);
-        let (status, value) = send(
-            &app.router,
-            put_request(tamper_id, &tampered, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
-        assert_eq!(value["error"], "envelope_signature_invalid");
-        let (status, value) = send(
-            &app.router,
-            put_request(tamper_id, &valid, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{value}");
-    }
-
-    #[tokio::test]
-    async fn optional_backup_access_authority_stays_absent_and_does_not_authorize_reads() {
-        let app = default_app();
-        let (owner, _) = owner_and_recovery();
-        let backup_id = "backup-access-absent";
-        let sealed = make_envelope(
-            backup_id,
-            1,
-            "identity",
-            &owner.did,
-            None,
-            &owner,
-            "access-absent-1",
-        );
-        let without_access = with_access_authority(sealed, None, &owner.did, &owner);
-        assert!(without_access.get("backup_access_authority").is_none());
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &without_access, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{value}");
-        assert!(value["backup_access_authority"].is_null());
-
-        let access = access_authority_for(backup_id);
-        let target = format!("/person-backups/{backup_id}");
-        let (status, value) = send(
-            &app.router,
-            signed_request("GET", &target, &access, Vec::new(), now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
-        assert_eq!(value["error"], "not_authorized_for_backup");
-
-        let adding_access = make_envelope(
-            backup_id,
-            2,
-            "identity",
-            &owner.did,
-            None,
-            &owner,
-            "access-absent-2",
-        );
-        let (status, value) = send(
-            &app.router,
-            put_request(backup_id, &adding_access, &owner, now_unix(), &nonce()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
-        assert_eq!(value["error"], "backup_access_authority_mismatch");
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "catalog_revision_quota_exceeded");
     }
 
     #[test]

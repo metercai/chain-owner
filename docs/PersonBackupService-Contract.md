@@ -4,8 +4,11 @@ Status: current contract for the independent Person Backup Service (backup v2,
 Track A). It supersedes the legacy single-envelope v1 contract. New flows use
 the v2 collection/catalog/object API below. v1 read compatibility, v1-to-v2
 conversion, and v1 envelope semantics are not provided or accepted by these
-routes. Any legacy v1 routes/tables still present from the prior delivery are
-not part of this contract and are not read by v2.
+routes. Legacy v1 single-envelope routes are **not mounted**: requests to the
+old `/person-backups/{backup_id}`, `/revisions`, and `/retire` paths return
+404. Existing v1 payload tables (`backups`, `backup_revisions`) remain only as
+inert operator-retained data and are never read or written by v2; see
+[Operator disposition](#storage-compatibility-and-operator-disposition).
 
 The service is a separate deployment: package and binary
 `person-backup-service`, its own TOML config and its own SQLite file. It does
@@ -38,12 +41,23 @@ is `true`. Defaults/settings:
 - `limits.max_identity_bytes=1048576`, `limits.max_full_bytes=67108864`; the
   HTTP body limit for **all** routes is `max(max_identity_bytes,max_full_bytes)`
   (the larger of the two);
-- `limits.max_revisions_per_backup=16` and `limits.revision_retention=8` are
-  legacy v1 settings and are not applied to v2; v2 stores catalog history in
-  full and has no separate retention/quota policy in this implementation.
+- Legacy v1 fields `limits.max_revisions_per_backup=16` and
+  `limits.revision_retention=8` remain for config compatibility and are not
+  used by v2;
+- v2 collection quotas (per backup_set_id):
+  `limits.max_v2_catalog_revisions=4096`,
+  `limits.max_v2_identity_snapshots=1024`, and
+  `limits.max_v2_private_blocks=16384`. Exceeding a quota returns 409
+  (`catalog_revision_quota_exceeded`, `identity_snapshot_quota_exceeded`, or
+  `private_block_quota_exceeded`). Quotas bound new writes only; reads and
+  existing history remain available. There is no automatic v2 retention
+  pruning and no per-request rate limiter yet.
 
-Limits are operator configuration, not a trust root. `/health` remains an
-unauthenticated liveness endpoint and exposes no backup data.
+Limits are operator configuration, not a trust root. `/health` is an
+unauthenticated liveness endpoint that exposes no backup data: `api_version` is
+`"v2"`, `profile` is `"did-ddk.person-backup-catalog/v2"`, and
+`object_profile` is `"did-ddk.person-backup-object/v2"`. It no longer reports
+the v1 envelope profile.
 
 ## Request authentication
 
@@ -263,16 +277,38 @@ reference is 409 `catalog_reference_mismatch`. A pending object can remain
 stored if no catalog references it, but is not served by GET. v2 stores only
 opaque ciphertext and the did-sdk metadata/refs; it derives no KDF key.
 
-## Storage and compatibility
+## Storage, compatibility, and operator disposition
 
-V2 uses four new SQLite tables: `backup_v2_collections`, `backup_v2_catalogs`,
-`backup_v2_identity_snapshots`, and `backup_v2_private_blocks`. They are
-created with `CREATE TABLE IF NOT EXISTS` when the service starts. V2 never
-reads or writes v1 tables, and old v1 data need not be migrated or deleted.
-Catalog revisions and object rows are retained; objects are immutable. This
-track provides no v2 delete/retire endpoint or tombstone store, no batch
+The service uses four active v2 SQLite tables: `backup_v2_collections`,
+`backup_v2_catalogs`, `backup_v2_identity_snapshots`, and
+`backup_v2_private_blocks`, plus the shared `used_request_nonces` replay table
+(which remains active for v2 request replay protection). The v2 tables are
+created with `CREATE TABLE IF NOT EXISTS` when the service starts. Catalog
+revisions and object rows are retained; objects are immutable. This track
+provides no v2 delete/retire endpoint or tombstone store, no batch
 (multiple-object) catalog revision, and no catalog encryption. Those remain
 out of scope.
+
+The database may also contain the old v1 payload tables `backups` and
+`backup_revisions` (including the previously added nullable
+`backup_access_authority` column). Existing rows are **not deleted, migrated,
+or rewritten** by this release. V1 routes are not mounted and v2 never reads
+or writes those payload rows. Startup still performs the idempotent legacy
+schema bootstrap/column migration so the existing file stays structurally
+intact; that does not serve v1 data. The old v1 single-envelope API is not
+part of this contract.
+
+**Operator disposition:** by default take no action — treat the legacy
+`backups`/`backup_revisions` rows as an inert archive and leave them in place
+until the normal data-retention/approval process says otherwise. Take a
+normal SQLite-file backup before any out-of-band disposal. Do not delete
+`used_request_nonces`: v2 still uses it for replay protection. If an operator
+later chooses to remove legacy payload rows/tables with the service stopped,
+that is an explicit manual retention action, not a service migration; this
+release performs no automatic cleanup/drop. The legacy schema bootstrap is
+still applied at startup, so a manually dropped legacy payload table can be
+re-created empty at the next start; prefer archiving the full file if the
+data must be disposed of.
 
 ## Errors
 
@@ -292,11 +328,12 @@ Errors are JSON `{"error":"<code>","message":"..."}`. Main v2 codes:
   `catalog_revision_gap`, `catalog_revision_mismatch`,
   `catalog_backup_set_mismatch`, `catalog_previous_digest_mismatch`,
   `catalog_append_only_violation`, `catalog_append_object_count_invalid`,
-  `catalog_object_missing`, `catalog_reference_mismatch`, `object_conflict`,
-  `object_path_mismatch`, `object_backup_set_mismatch`,
-  `object_catalog_revision_conflict`, `identity_version_conflict`,
-  `identity_parent_mismatch`, `private_sequence_conflict`,
-  `private_timezone_mismatch`.
+  `catalog_revision_quota_exceeded`, `catalog_object_missing`,
+  `catalog_reference_mismatch`, `object_conflict`, `object_path_mismatch`,
+  `object_backup_set_mismatch`, `object_catalog_revision_conflict`,
+  `identity_version_conflict`, `identity_parent_mismatch`,
+  `private_sequence_conflict`, `private_timezone_mismatch`,
+  `identity_snapshot_quota_exceeded`, `private_block_quota_exceeded`.
 - **413:** configured HTTP body limit.
 - **422:** `invalid_catalog`, `invalid_identity_snapshot`,
   `invalid_private_block`, `invalid_initial_catalog`.
