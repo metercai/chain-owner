@@ -1072,6 +1072,7 @@ async fn put_identity_snapshot(
             "identity snapshot person_id must match the collection",
         ));
     }
+    let mut replace_orphan = false;
     if let Some(existing) = load_identity_snapshot(&tx, &backup_set_id, &host_id, identity_version)?
     {
         if existing == snapshot {
@@ -1079,23 +1080,35 @@ async fn put_identity_snapshot(
             tx.commit().map_err(db_error)?;
             return Ok((StatusCode::OK, Json(identity_summary(&snapshot))));
         }
-        return Err(conflict(
-            "object_conflict",
-            "identity snapshot is immutable; this host/version already has different content",
-        ));
+        // Published catalogs are append-only, so the latest catalog contains every
+        // reference ever published. A path absent from it is an orphan from a failed
+        // catalog publication and may be overwritten; a referenced path is immutable.
+        let published_catalog = latest_catalog(&collection)?;
+        if published_catalog
+            .identity_ref(&host_id, identity_version)
+            .is_some()
+        {
+            return Err(conflict(
+                "object_conflict",
+                "identity snapshot is immutable once referenced by a published catalog",
+            ));
+        }
+        replace_orphan = true;
     }
-    let identity_count: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM backup_v2_identity_snapshots WHERE backup_set_id = ?1",
-            params![&backup_set_id],
-            |row| row.get(0),
-        )
-        .map_err(db_error)?;
-    if identity_count as u64 >= state.config.limits.max_v2_identity_snapshots {
-        return Err(conflict(
-            "identity_snapshot_quota_exceeded",
-            "identity snapshot count exceeds max_v2_identity_snapshots for this collection",
-        ));
+    if !replace_orphan {
+        let identity_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM backup_v2_identity_snapshots WHERE backup_set_id = ?1",
+                params![&backup_set_id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if identity_count as u64 >= state.config.limits.max_v2_identity_snapshots {
+            return Err(conflict(
+                "identity_snapshot_quota_exceeded",
+                "identity snapshot count exceeds max_v2_identity_snapshots for this collection",
+            ));
+        }
     }
     let expected_revision = collection.latest_revision.checked_add(1).ok_or_else(|| {
         conflict(
@@ -1142,26 +1155,55 @@ async fn put_identity_snapshot(
         .map_err(|_| invalid_identity("catalog_revision exceeds storage range"))?;
     let size_i64 =
         i64::try_from(snapshot.size).map_err(|_| invalid_identity("size exceeds storage range"))?;
-    tx.execute(
-        "INSERT INTO backup_v2_identity_snapshots (backup_set_id, host_id, identity_version, \
-         parent_version, catalog_revision, created_at, digest, size, object_json, received_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            &backup_set_id,
-            &snapshot.host_id,
-            version_i64,
-            parent_i64,
-            revision_i64,
-            &snapshot.created_at,
-            &snapshot.digest,
-            size_i64,
-            &snapshot_json,
-            now as i64
-        ],
-    )
-    .map_err(db_error)?;
+    if replace_orphan {
+        tx.execute(
+            "UPDATE backup_v2_identity_snapshots SET parent_version = ?1, \
+             catalog_revision = ?2, created_at = ?3, digest = ?4, size = ?5, \
+             object_json = ?6, received_at = ?7 \
+             WHERE backup_set_id = ?8 AND host_id = ?9 AND identity_version = ?10",
+            params![
+                parent_i64,
+                revision_i64,
+                &snapshot.created_at,
+                &snapshot.digest,
+                size_i64,
+                &snapshot_json,
+                now as i64,
+                &backup_set_id,
+                &snapshot.host_id,
+                version_i64
+            ],
+        )
+        .map_err(db_error)?;
+    } else {
+        tx.execute(
+            "INSERT INTO backup_v2_identity_snapshots (backup_set_id, host_id, identity_version, \
+             parent_version, catalog_revision, created_at, digest, size, object_json, received_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                &backup_set_id,
+                &snapshot.host_id,
+                version_i64,
+                parent_i64,
+                revision_i64,
+                &snapshot.created_at,
+                &snapshot.digest,
+                size_i64,
+                &snapshot_json,
+                now as i64
+            ],
+        )
+        .map_err(db_error)?;
+    }
     tx.commit().map_err(db_error)?;
-    Ok((StatusCode::CREATED, Json(identity_summary(&snapshot))))
+    Ok((
+        if replace_orphan {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        },
+        Json(identity_summary(&snapshot)),
+    ))
 }
 
 fn get_private_inner(
@@ -1324,29 +1366,42 @@ async fn put_private_block(
             "private block person_id must match the collection",
         ));
     }
+    let mut replace_orphan = false;
     if let Some(existing) = load_private_block(&tx, &backup_set_id, &date, sequence)? {
         if existing == block {
             consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
             tx.commit().map_err(db_error)?;
             return Ok((StatusCode::OK, Json(private_summary(&block))));
         }
-        return Err(conflict(
-            "object_conflict",
-            "private block is immutable; this date/sequence already has different content",
-        ));
+        // Published catalogs are append-only, so the latest catalog contains every
+        // reference ever published. A path absent from it is an orphan from a failed
+        // catalog publication and may be overwritten; a referenced path is immutable.
+        let published_catalog = latest_catalog(&collection)?;
+        if published_catalog
+            .private_block_ref(&date, sequence)
+            .is_some()
+        {
+            return Err(conflict(
+                "object_conflict",
+                "private block is immutable once referenced by a published catalog",
+            ));
+        }
+        replace_orphan = true;
     }
-    let private_count: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM backup_v2_private_blocks WHERE backup_set_id = ?1",
-            params![&backup_set_id],
-            |row| row.get(0),
-        )
-        .map_err(db_error)?;
-    if private_count as u64 >= state.config.limits.max_v2_private_blocks {
-        return Err(conflict(
-            "private_block_quota_exceeded",
-            "private block count exceeds max_v2_private_blocks for this collection",
-        ));
+    if !replace_orphan {
+        let private_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM backup_v2_private_blocks WHERE backup_set_id = ?1",
+                params![&backup_set_id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if private_count as u64 >= state.config.limits.max_v2_private_blocks {
+            return Err(conflict(
+                "private_block_quota_exceeded",
+                "private block count exceeds max_v2_private_blocks for this collection",
+            ));
+        }
     }
     let expected_revision = collection.latest_revision.checked_add(1).ok_or_else(|| {
         conflict(
@@ -1396,24 +1451,52 @@ async fn put_private_block(
         .map_err(|_| invalid_private("catalog_revision exceeds storage range"))?;
     let size_i64 =
         i64::try_from(block.size).map_err(|_| invalid_private("size exceeds storage range"))?;
-    tx.execute(
-        "INSERT INTO backup_v2_private_blocks (backup_set_id, date, sequence, timezone, \
-         catalog_revision, created_at, digest, size, object_json, received_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            &backup_set_id,
-            &block.date,
-            sequence_i64,
-            &block.timezone,
-            revision_i64,
-            &block.created_at,
-            &block.digest,
-            size_i64,
-            &block_json,
-            now as i64
-        ],
-    )
-    .map_err(db_error)?;
+    if replace_orphan {
+        tx.execute(
+            "UPDATE backup_v2_private_blocks SET timezone = ?1, catalog_revision = ?2, \
+             created_at = ?3, digest = ?4, size = ?5, object_json = ?6, received_at = ?7 \
+             WHERE backup_set_id = ?8 AND date = ?9 AND sequence = ?10",
+            params![
+                &block.timezone,
+                revision_i64,
+                &block.created_at,
+                &block.digest,
+                size_i64,
+                &block_json,
+                now as i64,
+                &backup_set_id,
+                &block.date,
+                sequence_i64
+            ],
+        )
+        .map_err(db_error)?;
+    } else {
+        tx.execute(
+            "INSERT INTO backup_v2_private_blocks (backup_set_id, date, sequence, timezone, \
+             catalog_revision, created_at, digest, size, object_json, received_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                &backup_set_id,
+                &block.date,
+                sequence_i64,
+                &block.timezone,
+                revision_i64,
+                &block.created_at,
+                &block.digest,
+                size_i64,
+                &block_json,
+                now as i64
+            ],
+        )
+        .map_err(db_error)?;
+    }
     tx.commit().map_err(db_error)?;
-    Ok((StatusCode::CREATED, Json(private_summary(&block))))
+    Ok((
+        if replace_orphan {
+            StatusCode::OK
+        } else {
+            StatusCode::CREATED
+        },
+        Json(private_summary(&block)),
+    ))
 }

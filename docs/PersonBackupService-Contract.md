@@ -49,8 +49,9 @@ is `true`. Defaults/settings:
   `limits.max_v2_identity_snapshots=1024`, and
   `limits.max_v2_private_blocks=16384`. Exceeding a quota returns 409
   (`catalog_revision_quota_exceeded`, `identity_snapshot_quota_exceeded`, or
-  `private_block_quota_exceeded`). Quotas bound new writes only; reads and
-  existing history remain available. There is no automatic v2 retention
+  `private_block_quota_exceeded`). Quotas bound new catalog revisions and new
+  object rows only; replacing an unreferenced orphan and all reads remain
+  available. There is no automatic v2 retention
   pruning and no per-request rate limiter yet.
 
 Limits are operator configuration, not a trust root. `/health` is an
@@ -142,7 +143,7 @@ stored collection as follows.
 - Exactly one reference must be appended per catalog revision: one new
   identity snapshot or one private block. The appended reference must have
   `catalog_revision` equal to the new catalog revision and must exactly match
-  an already-uploaded immutable object (host/version/parent, or
+  the already-uploaded object's current bytes (host/version/parent, or
   date/sequence/timezone, plus `created_at`, digest, size, and canonical
   `snapshot_ref`/`block_ref`).
 - Lower catalog revision → 409 `catalog_rollback`; same revision with a
@@ -199,7 +200,7 @@ Bodies and responses are the raw did-sdk `IdentitySnapshot` JSON object
 
 | route | meaning |
 | --- | --- |
-| `PUT /person-backups/{backup_set_id}/identity/{host_id}/{identity_version}` | upload immutable snapshot |
+| `PUT /person-backups/{backup_set_id}/identity/{host_id}/{identity_version}` | upload snapshot (immutable once referenced) |
 | `GET /person-backups/{backup_set_id}/identity/{host_id}` | latest by default; `?version=latest&#124;N` |
 | `GET /person-backups/{backup_set_id}/identity/{host_id}/{identity_version}` | specific snapshot |
 
@@ -209,9 +210,13 @@ collection; `catalog_revision` equals the collection's current
 `latest_revision + 1`; for a first version for a host, identity_version must
 be 1 and `parent_version=null`; a later version must be current latest+1 with
 `parent_version` naming that previous latest.
-`IdentitySnapshot::validate_structure` validates field shapes. Re-uploading identical content is
-200; different content at an already-stored path is 409 `object_conflict`
-(objects are immutable). A PUT returns metadata including
+`IdentitySnapshot::validate_structure` validates field shapes. Re-uploading
+identical content is 200. If different content already exists at this path it
+is 409 `object_conflict` once the path is referenced by a published catalog.
+If the path is an unreferenced orphan — absent from the latest signed catalog,
+which by append-only invariants contains every published reference — an
+authenticated owner/recovery PUT replaces it with the newly sealed bytes
+(200). A PUT returns metadata including
 `object_type="identity_snapshot"`, canonical `object_ref`, `host_id`,
 `identity_version`, `parent_version`, `catalog_revision`, `created_at`,
 `digest`, and `size`.
@@ -239,7 +244,7 @@ object profile): `profile`, `backup_set_id`, `person_id`, `date`, `timezone`,
 
 | route | meaning |
 | --- | --- |
-| `PUT /person-backups/{backup_set_id}/private/{date}/{sequence}` | upload immutable block |
+| `PUT /person-backups/{backup_set_id}/private/{date}/{sequence}` | upload block (immutable once referenced) |
 | `GET /person-backups/{backup_set_id}/private/{date}` | latest for date by default; `?sequence=latest&#124;N` |
 | `GET /person-backups/{backup_set_id}/private/{date}/{sequence}` | specific block |
 
@@ -248,7 +253,9 @@ PUT requires path date/sequence to equal object fields, object
 latest + 1`, and sequence strictly greater than the prior maximum for that
 date; all blocks for one date must use the same timezone (did-sdk enforces
 date/sequence canonical forms). Identical retry is 200; different content at
-the same path is 409 `object_conflict`. The PUT summary includes
+the same path is replaceable under the same unreferenced-orphan rule as
+identity snapshots and otherwise 409 `object_conflict` once referenced. The
+PUT summary includes
 `object_type="private_data_block"`, `object_ref`, `block_id`, date/timezone,
 sequence, catalog_revision, created_at, digest, and size.
 
@@ -277,6 +284,28 @@ reference is 409 `catalog_reference_mismatch`. A pending object can remain
 stored if no catalog references it, but is not served by GET. v2 stores only
 opaque ciphertext and the did-sdk metadata/refs; it derives no KDF key.
 
+### Orphan recovery and immutability
+
+An object PUT can succeed while the following catalog PUT fails (or never
+happens), leaving an unreferenced object behind. Until a signed catalog
+references that path, owner/recovery may PUT newly sealed bytes
+for the same object path; this replaces the orphan atomically and returns 200.
+The exact same object content remains a 200 idempotent retry. If the old bytes
+were referenced by the ordered catalog publication first, the replace returns
+409 `object_conflict` and the referenced bytes stay immutable. Append-only
+catalog validation means the latest catalog lists every reference ever
+published, so absence from the latest catalog is authoritative for orphan
+status. GET never exposes an unreferenced orphan (404); it becomes downloadable
+only after a matching catalog revision is accepted.
+
+The orphan reference check and the row overwrite happen inside one SQLite
+transaction while holding the service's single DB-connection mutex, the same
+critical section used to validate and publish a catalog. A catalog publication
+therefore cannot interleave between checking orphan status and overwriting the
+old bytes. This guarantee is **single-node / single service process** only: a
+multi-process or HA deployment sharing the SQLite file would need its own
+coordination/exclusive database locking (not provided by this service).
+
 ## Storage, compatibility, and operator disposition
 
 The service uses four active v2 SQLite tables: `backup_v2_collections`,
@@ -284,10 +313,11 @@ The service uses four active v2 SQLite tables: `backup_v2_collections`,
 `backup_v2_private_blocks`, plus the shared `used_request_nonces` replay table
 (which remains active for v2 request replay protection). The v2 tables are
 created with `CREATE TABLE IF NOT EXISTS` when the service starts. Catalog
-revisions and object rows are retained; objects are immutable. This track
-provides no v2 delete/retire endpoint or tombstone store, no batch
-(multiple-object) catalog revision, and no catalog encryption. Those remain
-out of scope.
+revisions and object rows are retained; objects are immutable after reference
+by a published catalog, while an unreferenced orphan can be replaced as
+described above. This track provides no v2 delete/retire endpoint or tombstone
+store, no batch (multiple-object) catalog revision, and no catalog encryption.
+Those remain out of scope.
 
 The database may also contain the old v1 payload tables `backups` and
 `backup_revisions` (including the previously added nullable

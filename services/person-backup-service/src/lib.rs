@@ -1000,7 +1000,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED, "{value}");
 
-        // Identical object retry is idempotent; different content at same path conflicts.
+        // Identical object retry is idempotent while the object is still an orphan.
         let (status, value) = send(
             &app.router,
             signed_request(
@@ -1014,6 +1014,19 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{value}");
+
+        let catalog2 = sign_v2_catalog(
+            catalog1.append_identity_snapshot(&snapshot_a).unwrap(),
+            &owner,
+        );
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog2, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        // Once referenced by the published catalog, the same path is immutable.
         let mut altered = snapshot_a.clone();
         altered.created_at = "2026-12-30T09:59:59Z".into();
         let (status, value) = send(
@@ -1030,17 +1043,6 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{value}");
         assert_eq!(value["error"], "object_conflict");
-
-        let catalog2 = sign_v2_catalog(
-            catalog1.append_identity_snapshot(&snapshot_a).unwrap(),
-            &owner,
-        );
-        let (status, value) = send(
-            &app.router,
-            put_v2_catalog_request(backup_set_id, &catalog2, &owner),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{value}");
 
         let (status, value) = send(
             &app.router,
@@ -1164,6 +1166,449 @@ mod tests {
         assert_eq!(value["profile"], "did-ddk.person-backup-catalog/v2");
         assert_eq!(value["object_profile"], "did-ddk.person-backup-object/v2");
         assert_ne!(value["profile"], "did-ddk.person-backup-envelope/v1");
+    }
+
+    #[tokio::test]
+    async fn backup_v2_unreferenced_orphan_objects_can_be_replaced() {
+        let app = default_app();
+        let owner = TestSigner::new("v2-orphan-owner");
+        let passphrase = test_passphrase();
+        let backup_set_id = "backup-set-v2-orphan";
+        let host_id = TestSigner::new("v2-orphan-host").did;
+        let catalog1 = new_v2_catalog(backup_set_id, &owner, None);
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog1, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let snapshot_target = format!("/person-backups/{backup_set_id}/identity/{host_id}/1");
+        let snapshot_first = catalog1
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_id,
+                1,
+                None,
+                "2026-12-30T00:01:00Z",
+                empty_store_snapshot(),
+            )
+            .unwrap();
+        let first_body = serde_json::to_vec(&snapshot_first).unwrap();
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                first_body.clone(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let identity_target = format!("/person-backups/{backup_set_id}/identity/{host_id}");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &identity_target,
+                &owner,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+        assert_eq!(value["error"], "identity_snapshot_not_found");
+
+        // Exact retry of an unreferenced object is the existing idempotent path.
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                first_body,
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+
+        // Different sealed bytes replace the still-unreferenced orphan.
+        let snapshot_second = catalog1
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_id,
+                1,
+                None,
+                "2026-12-30T00:01:30Z",
+                empty_store_snapshot(),
+            )
+            .unwrap();
+        assert_ne!(snapshot_first.digest, snapshot_second.digest);
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                serde_json::to_vec(&snapshot_second).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &identity_target,
+                &owner,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+        assert_eq!(value["error"], "identity_snapshot_not_found");
+
+        let catalog2 = sign_v2_catalog(
+            catalog1.append_identity_snapshot(&snapshot_second).unwrap(),
+            &owner,
+        );
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog2, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &identity_target,
+                &owner,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value, serde_json::to_value(&snapshot_second).unwrap());
+
+        // Once a catalog published this path, even owner writes cannot change it.
+        let snapshot_after_publish = catalog1
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_id,
+                1,
+                None,
+                "2026-12-30T00:01:45Z",
+                empty_store_snapshot(),
+            )
+            .unwrap();
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                serde_json::to_vec(&snapshot_after_publish).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "object_conflict");
+
+        // The same orphan-recovery and immutability rules apply to private blocks.
+        let block_target = format!("/person-backups/{backup_set_id}/private/2026-12-30/1");
+        let block_first = catalog2
+            .seal_private_block(
+                &passphrase,
+                "2026-12-30",
+                "Asia/Shanghai",
+                1,
+                "2026-12-30T00:02:00Z",
+                json!({"mail": "orphan-block-first"}),
+            )
+            .unwrap();
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &block_target,
+                &owner,
+                serde_json::to_vec(&block_first).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let private_target = format!("/person-backups/{backup_set_id}/private/2026-12-30");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &private_target,
+                &owner,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+        assert_eq!(value["error"], "private_block_not_found");
+
+        let block_second = catalog2
+            .seal_private_block(
+                &passphrase,
+                "2026-12-30",
+                "Asia/Shanghai",
+                1,
+                "2026-12-30T00:02:30Z",
+                json!({"mail": "orphan-block-second"}),
+            )
+            .unwrap();
+        assert_ne!(block_first.digest, block_second.digest);
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &block_target,
+                &owner,
+                serde_json::to_vec(&block_second).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &private_target,
+                &owner,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{value}");
+
+        let catalog3 = sign_v2_catalog(
+            catalog2.append_private_block(&block_second).unwrap(),
+            &owner,
+        );
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog3, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &block_target,
+                &owner,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value, serde_json::to_value(&block_second).unwrap());
+
+        let block_after_publish = catalog2
+            .seal_private_block(
+                &passphrase,
+                "2026-12-30",
+                "Asia/Shanghai",
+                1,
+                "2026-12-30T00:02:45Z",
+                json!({"mail": "orphan-block-after-publish"}),
+            )
+            .unwrap();
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &block_target,
+                &owner,
+                serde_json::to_vec(&block_after_publish).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "object_conflict");
+    }
+
+    #[tokio::test]
+    async fn backup_v2_published_first_bytes_block_late_orphan_replacement() {
+        let app = default_app();
+        let owner = TestSigner::new("v2-ordered-owner");
+        let passphrase = test_passphrase();
+        let backup_set_id = "backup-set-v2-ordered-reference";
+        let host_id = TestSigner::new("v2-ordered-host").did;
+        let catalog1 = new_v2_catalog(backup_set_id, &owner, None);
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog1, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let snapshot_first = catalog1
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_id,
+                1,
+                None,
+                "2026-12-30T00:01:00Z",
+                empty_store_snapshot(),
+            )
+            .unwrap();
+        let snapshot_target = format!("/person-backups/{backup_set_id}/identity/{host_id}/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                serde_json::to_vec(&snapshot_first).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        // Ordered catalog publish references the first bytes before the replacement attempt.
+        let catalog2 = sign_v2_catalog(
+            catalog1.append_identity_snapshot(&snapshot_first).unwrap(),
+            &owner,
+        );
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog2, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let snapshot_alt = catalog1
+            .seal_identity_snapshot(
+                &passphrase,
+                &host_id,
+                1,
+                None,
+                "2026-12-30T00:03:00Z",
+                empty_store_snapshot(),
+            )
+            .unwrap();
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &snapshot_target,
+                &owner,
+                serde_json::to_vec(&snapshot_alt).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "object_conflict");
+        let identity_target = format!("/person-backups/{backup_set_id}/identity/{host_id}");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "GET",
+                &identity_target,
+                &owner,
+                Vec::new(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value, serde_json::to_value(&snapshot_first).unwrap());
+
+        let block_first = catalog2
+            .seal_private_block(
+                &passphrase,
+                "2026-12-30",
+                "Asia/Shanghai",
+                1,
+                "2026-12-30T00:02:00Z",
+                json!({"mail": "ordered-first-block"}),
+            )
+            .unwrap();
+        let block_target = format!("/person-backups/{backup_set_id}/private/2026-12-30/1");
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &block_target,
+                &owner,
+                serde_json::to_vec(&block_first).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+        let catalog3 =
+            sign_v2_catalog(catalog2.append_private_block(&block_first).unwrap(), &owner);
+        let (status, value) = send(
+            &app.router,
+            put_v2_catalog_request(backup_set_id, &catalog3, &owner),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{value}");
+
+        let block_alt = catalog2
+            .seal_private_block(
+                &passphrase,
+                "2026-12-30",
+                "Asia/Shanghai",
+                1,
+                "2026-12-30T00:04:00Z",
+                json!({"mail": "ordered-alt-block"}),
+            )
+            .unwrap();
+        let (status, value) = send(
+            &app.router,
+            signed_request(
+                "PUT",
+                &block_target,
+                &owner,
+                serde_json::to_vec(&block_alt).unwrap(),
+                now_unix(),
+                &nonce(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{value}");
+        assert_eq!(value["error"], "object_conflict");
     }
 
     #[tokio::test]
