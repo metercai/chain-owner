@@ -367,23 +367,25 @@ or new AnchorSubject. It closes the identity and credential loop as follows:
   anchor/VC binding, anchor currentness, the Provider policy/identity/assurance, and equality with the complete
   PersonHostBinding chain. Host key currentness, Provider Registry currentness and global uniqueness remain
   explicit caller checks; missing or unverifiable evidence fails closed.
-- **Two-layer issuance governance.** chain-owner's immutable `policy_id@version` definitions govern anchor
-  issuance by anchor type. Issuer-side did-sdk `IssuancePolicyRegistry` and `IssuancePolicyContext` govern Provider,
-  Service and Gateway VC issuance before signing. Each decision records the policy id/version and can cap
-  `valid_until`; unknown, retired or unavailable policy fails closed.
+- **Issuance governance and unified issuance v2.** chain-owner's immutable `policy_id@version` definitions
+  govern anchor issuance by anchor type. Issuer-side did-sdk `IssuancePolicyRegistry`/`IssuancePolicyContext` v2
+  and the shared reissue dispatcher govern Provider/Service/Gateway VC issuance before signing. Every issuance
+  request has an `origin`: `Fresh` or `Reissue` (HostMigrationReissue, ClaimUpgrade, Renewal). Reissue is a
+  standard issuance origin with a predecessor credential, grant authorization and shared validator — not a
+  separate recovery bypass. The active versioned policy is mandatory and fail-closed; every successful v2
+  issuance records a receipt with policy_id/version, reason, predecessor, final VC hash and anchor.
 - **Credential taxonomy.** `CredentialKind` is exactly Anchor or Vc; Vc is `W3cVc` or `ProviderVc`. Anchor and VC
   remain distinct; proof and reference artifacts (`HostExecutionProof`, `HostRef`, AnchorProof, anchor id, VC hash)
   are not credentials and are not a third kind.
-- **Identity backup and Host migration.** The sixth contract defines Person-scoped encrypted backup and migration to
-  a new Host: `identity` scope covers the Person root plus the complete did-sdk store (exportable KeyVault entries,
-  all old-Host VCs and anchor evidence, and a backup-able recovery-authority seed; non-exportable hardware keys are
-  metadata only). The recovery authority's public key is bound by the optional Provider-issued
-  `PersonIdentityCredential.recovery_authority` claim and is used for lost-Host migration. Optional `full` adds
-  Person's “other private data” with chunked AEAD; `identity` is single AEAD. A recovery passphrase is never
-  persisted and never reaches the independent Person Backup Service. A new Host has a
-  new HostKey/HostID and Person authority key; old-Host still-valid credentials and anchors are migration evidence,
-  not new current Host credentials. Provider/Gateway/Service use
-  their versioned issuer policies to automatically reissue eligible objects after old anchors are revoked.
+- **Identity backup and Host migration (v2).** The sixth contract is the current v2 design (the single-envelope v1
+  backup is retired and no compatibility is provided): a Person backup is a signed append-only **Backup Collection**
+  with a catalog, **identity snapshots indexed by host_id and identity_version**, and **private data blocks indexed
+  by date and sequence**. Identity snapshots and private blocks are independently downloadable authenticated
+  objects; a migration downloads only the old Host's identity snapshot first, finishes reissue/host activation,
+  and downloads selected date private blocks afterwards. A recovery passphrase is never persisted and never reaches
+  the independent Person Backup Service; its derived read-only access authority authorizes download, while
+  owner/recovery authority authorize writes. The recovery authority claim, old-anchor revocation, HIA validation
+  and reissue policy checks remain mandatory; a v2 receipt is required for every successful migration issuance.
 
 The implementation and acceptance evidence for this phase are in the AIMail app repository (Phase 1 acceptance
 report). This section is the cross-contract summary; field-level definitions remain in the five supporting contracts.

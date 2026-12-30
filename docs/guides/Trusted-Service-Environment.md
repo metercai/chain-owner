@@ -297,17 +297,22 @@ Host roots 经 `AnchorVerifier` 验证 → Gateway 签发并内联交付 EmailBi
   与 proof/日期、`IssuedVc` claim 与 anchor/VC 绑定、anchor currentness、Provider policy/identity/assurance，并与完整的
   PersonHostBinding 链等值校验。Host key currentness、Provider Registry currentness 与全局唯一性仍由调用方显式检查；
   缺失或不可验证的证据 fail closed。
-- **两层签发治理。** chain-owner 的不可变 `policy_id@version` 定义按 anchor type 治理 anchor 签发；issuer 侧 did-sdk
-  `IssuancePolicyRegistry` 与 `IssuancePolicyContext` 在 Provider/Service/Gateway 的 VC 签名前治理 VC 签发。每个决策记录
-  policy id/version，并可收紧 `valid_until`；未知、已退役或不可用的 policy fail closed。
-- **Credential 分类。** `CredentialKind` 恰好为 Anchor 或 Vc；Vc 为 `W3cVc` 或 `ProviderVc`。Anchor 与 VC 保持区分；
-  proof 与引用（`HostExecutionProof`、`HostRef`、AnchorProof、anchor id、VC hash）不是凭证，不是第三种 kind。
-- **身份备份与 Host 迁移。** 第六份契约定义 Person 级加密备份和新 Host 迁移：`identity` scope 覆盖 Person 根与完整
-  did-sdk store（可导出 KeyVault 项、全部旧 Host 的 VC 与 anchor 证据及可备份 recovery authority 种子）；不可导出硬件 key
-  只存元数据。recovery authority 公钥通过 Provider 签发的 `PersonIdentityCredential.recovery_authority` 可选 claim
-  绑定，用于旧机丢失迁移。可选 `full` 再加上 Person 的“其他私有数据”并使用分块 AEAD；`identity` 是单次 AEAD。恢复口令不落盘、不到达
-  独立的 Person Backup Service。新 Host 有新 HostKey/HostID 与新 Person authority key；旧 Host 仍有效的凭证与 anchor 是迁移证据，不是新 Host
-  的当前凭证。Provider/Gateway/Service 通过各自版本化 issuer policy，在撤销旧 anchor 后自动重签符合条件对象。
+- **签发治理与统一签发 v2。** chain-owner 的不可变 `policy_id@version` 定义按 anchor type 治理 anchor 签发；
+  issuer 侧 did-sdk `IssuancePolicyRegistry`/`IssuancePolicyContext` v2 与共享 reissue dispatcher 在
+  Provider/Service/Gateway 的 VC 签名前治理签发。每次签发有 `origin`：`Fresh` 或 `Reissue`
+  （HostMigrationReissue、ClaimUpgrade、Renewal）。重签是带 predecessor credential、grant 授权和共享
+  validator 的标准签发来源，不是独立的恢复旁路。当前 active 的版本化 policy 必填且 fail closed；每次成功的
+  v2 签发记录 receipt，包括 policy_id/version、reason、predecessor、最终 VC hash 与 anchor。
+- **Credential 分类。** `CredentialKind` 恰好为 Anchor 或 Vc；Vc 为 `W3cVc` 或 `ProviderVc`。Anchor 与 VC
+  保持区分；proof 与引用（`HostExecutionProof`、`HostRef`、AnchorProof、anchor id、VC hash）不是凭证，
+  不是第三种 kind。
+- **身份备份与 Host 迁移（v2）。** 第六份契约是当前 v2 设计（单 envelope 的 v1 备份已退役，不提供兼容）：
+  Person 备份是有签名的追加式 **Backup Collection**，包含 catalog、按 `host_id + identity_version`
+  索引的 **identity snapshot**，以及按 `date + sequence` 索引的 **private data block**。identity snapshot
+  与 private block 是可独立下载并认证的对象；迁移先只下载旧 Host 的一个 identity snapshot，完成重签与
+  Host 激活后再按需下载某日期的 private block。恢复口令不落盘、不到达独立的 Person Backup Service；
+  它派生的只读 access authority 授权下载，owner/recovery authority 授权写入。recovery authority claim、
+  旧 anchor 撤销、HIA 校验和 reissue policy 检查仍是强制项；每次成功的迁移签发都必须有 v2 receipt。
 
 第一阶段的实现和验收证据在 AIMail app 仓库（第一阶段验收报告）。本节是跨契约总结；字段级定义仍以五份支撑契约为准。
 
