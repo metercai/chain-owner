@@ -1,9 +1,9 @@
-//! Track A backup v2 HTTP API: collection catalogs, identity snapshots and private blocks.
+//! Collection/catalog HTTP API: catalogs, identity snapshots and private blocks.
 //!
 //! The store is immutable and append-only. Catalog JSON is the did-sdk
 //! `BackupCatalog` itself (signed owner/recovery canonical bytes), so the
 //! service verifies structure and signature with `BackupCatalog::open`.
-//! Objects have no separate signature in the did-sdk v2 model; they are
+//! Objects have no separate signature in the did-sdk model; they are
 //! validated structurally, pinned to their catalog reference and immutable by
 //! path. The service never decrypts object ciphertext.
 
@@ -19,6 +19,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::host_check::{
+    bind_host_operation, parse_host_operation_header, require_verified_operation,
+    verify_host_operation,
+};
 use crate::request_auth::{RequestAuth, authenticate_request};
 use crate::{
     BackupError, BackupState, consume_nonce, db_error, now_unix, request_target, validate_backup_id,
@@ -29,9 +33,9 @@ CREATE TABLE IF NOT EXISTS backup_v2_collections (
     backup_set_id TEXT PRIMARY KEY,
     person_id TEXT NOT NULL,
     owner_authority TEXT NOT NULL,
-    recovery_authority TEXT,
+    recovery_authority TEXT NOT NULL,
     backup_access_authority TEXT NOT NULL,
-    kdf_json TEXT NOT NULL,
+    catalog_salt TEXT NOT NULL,
     created_at TEXT NOT NULL,
     latest_revision INTEGER NOT NULL,
     latest_catalog_digest TEXT NOT NULL,
@@ -76,12 +80,12 @@ CREATE TABLE IF NOT EXISTS backup_v2_private_blocks (
 );
 "#;
 
-/// Install the new backup v2 tables. Existing v1 tables are neither touched nor read.
+/// Install the collection/catalog tables.
 pub(crate) fn initialize_schema(conn: &Connection) -> Result<(), BackupError> {
     conn.execute_batch(V2_SCHEMA).map_err(db_error)
 }
 
-/// The v2 routes to merge into the service router.
+/// The collection routes to merge into the service router.
 pub(crate) fn router() -> Router<Arc<BackupState>> {
     Router::new()
         .route(
@@ -133,9 +137,9 @@ struct PrivateQuery {
 struct CollectionRecord {
     person_id: String,
     owner_authority: String,
-    recovery_authority: Option<String>,
+    recovery_authority: String,
     backup_access_authority: String,
-    kdf_json: String,
+    catalog_salt: String,
     created_at: String,
     latest_revision: u64,
     latest_catalog_digest: String,
@@ -213,7 +217,7 @@ fn load_collection(
 ) -> Result<Option<CollectionRecord>, BackupError> {
     conn.query_row(
         "SELECT person_id, owner_authority, recovery_authority, \
-         backup_access_authority, kdf_json, created_at, latest_revision, \
+         backup_access_authority, catalog_salt, created_at, latest_revision, \
          latest_catalog_digest, latest_catalog_json FROM backup_v2_collections \
          WHERE backup_set_id = ?1",
         params![backup_set_id],
@@ -223,7 +227,7 @@ fn load_collection(
                 owner_authority: row.get(1)?,
                 recovery_authority: row.get(2)?,
                 backup_access_authority: row.get(3)?,
-                kdf_json: row.get(4)?,
+                catalog_salt: row.get(4)?,
                 created_at: row.get(5)?,
                 latest_revision: row.get::<_, i64>(6)? as u64,
                 latest_catalog_digest: row.get(7)?,
@@ -237,7 +241,7 @@ fn load_collection(
 
 fn latest_catalog(collection: &CollectionRecord) -> Result<BackupCatalog, BackupError> {
     serde_json::from_str(&collection.latest_catalog_json)
-        .map_err(|error| BackupError::internal(format!("stored backup v2 catalog: {error}")))
+        .map_err(|error| BackupError::internal(format!("stored backup catalog: {error}")))
 }
 
 fn load_catalog_json(
@@ -330,9 +334,7 @@ fn quota_conflict(code: &'static str, message: impl Into<String>) -> BackupError
 }
 
 fn authorize_write(collection: &CollectionRecord, signer: &str) -> Result<(), BackupError> {
-    if signer == collection.owner_authority
-        || collection.recovery_authority.as_deref() == Some(signer)
-    {
+    if signer == collection.owner_authority || signer == collection.recovery_authority {
         Ok(())
     } else {
         Err(v2_error(
@@ -345,7 +347,7 @@ fn authorize_write(collection: &CollectionRecord, signer: &str) -> Result<(), Ba
 
 fn authorize_read(collection: &CollectionRecord, signer: &str) -> Result<(), BackupError> {
     if signer == collection.owner_authority
-        || collection.recovery_authority.as_deref() == Some(signer)
+        || signer == collection.recovery_authority
         || signer == collection.backup_access_authority
     {
         Ok(())
@@ -601,7 +603,7 @@ fn verify_catalog_append(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn put_catalog_inner(
+async fn put_catalog_inner(
     state: &BackupState,
     backup_set_id: String,
     expected_revision: Option<u64>,
@@ -621,6 +623,16 @@ fn put_catalog_inner(
         state.config.service.request_skew_secs,
     )?;
     validate_backup_id(&backup_set_id)?;
+    let operation = parse_host_operation_header(headers)?;
+    let request_digest = bind_host_operation(
+        &operation,
+        method,
+        target,
+        &backup_set_id,
+        &auth.nonce,
+        body,
+        now,
+    )?;
     let catalog = BackupCatalog::open(body).map_err(invalid_catalog)?;
     if catalog.backup_set_id != backup_set_id {
         return Err(conflict(
@@ -647,13 +659,22 @@ fn put_catalog_inner(
         .map_err(|error| BackupError::internal(error.to_string()))?;
     let catalog_json = serde_json::to_string(&catalog)
         .map_err(|error| BackupError::internal(error.to_string()))?;
-    let kdf_json = serde_json::to_string(&catalog.kdf)
-        .map_err(|error| BackupError::internal(error.to_string()))?;
     let revision_i64 = i64::try_from(catalog.catalog_revision).map_err(|_| {
         invalid_catalog(BackupV2Error::InvalidCatalog(
             "catalog_revision exceeds storage range".into(),
         ))
     })?;
+
+    let verification = verify_host_operation(state, &operation, now).await?;
+    require_verified_operation(
+        &verification,
+        &operation,
+        method,
+        target,
+        &backup_set_id,
+        &request_digest,
+        &auth.nonce,
+    )?;
 
     let mut conn = state
         .db
@@ -663,6 +684,13 @@ fn put_catalog_inner(
     let existing = load_collection(&tx, &backup_set_id)?;
 
     let (status, summary) = if let Some(collection) = existing {
+        if operation.body.person_id != collection.person_id {
+            return Err(v2_error(
+                StatusCode::FORBIDDEN,
+                "host_operation_rejected",
+                "HostOperation person_id does not match the collection",
+            ));
+        }
         if catalog.owner_authority != collection.owner_authority {
             return Err(v2_error(
                 StatusCode::FORBIDDEN,
@@ -698,15 +726,11 @@ fn put_catalog_inner(
                 "created_at cannot change after collection creation",
             ));
         }
-        let stored_kdf: Value = serde_json::from_str(&collection.kdf_json)
-            .map_err(|error| BackupError::internal(format!("stored kdf: {error}")))?;
-        let incoming_kdf = serde_json::to_value(&catalog.kdf)
-            .map_err(|error| BackupError::internal(error.to_string()))?;
-        if incoming_kdf != stored_kdf {
+        if catalog.catalog_salt != collection.catalog_salt {
             return Err(v2_error(
                 StatusCode::FORBIDDEN,
-                "kdf_mismatch",
-                "collection kdf parameters cannot change",
+                "catalog_salt_mismatch",
+                "collection catalog_salt cannot change",
             ));
         }
         authorize_write(&collection, &auth.signer)?;
@@ -752,7 +776,7 @@ fn put_catalog_inner(
             if projected_total_bytes > state.config.limits.max_v2_collection_total_bytes {
                 return Err(quota_conflict(
                     "collection_storage_quota_exceeded",
-                    "stored v2 bytes would exceed max_v2_collection_total_bytes for this collection",
+                    "stored bytes would exceed max_v2_collection_total_bytes for this collection",
                 ));
             }
             consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
@@ -781,6 +805,13 @@ fn put_catalog_inner(
             )
         }
     } else {
+        if operation.body.person_id != catalog.person_id.as_str() {
+            return Err(v2_error(
+                StatusCode::FORBIDDEN,
+                "host_operation_rejected",
+                "HostOperation person_id does not match the first catalog's Person",
+            ));
+        }
         if catalog.catalog_revision != 1 {
             return Err(conflict(
                 "catalog_revision_gap",
@@ -811,22 +842,22 @@ fn put_catalog_inner(
         if catalog_json.len() as u64 > state.config.limits.max_v2_collection_total_bytes {
             return Err(quota_conflict(
                 "collection_storage_quota_exceeded",
-                "stored v2 bytes would exceed max_v2_collection_total_bytes for this collection",
+                "stored bytes would exceed max_v2_collection_total_bytes for this collection",
             ));
         }
         consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
         tx.execute(
             "INSERT INTO backup_v2_collections (backup_set_id, person_id, owner_authority, \
-             recovery_authority, backup_access_authority, kdf_json, created_at, latest_revision, \
+             recovery_authority, backup_access_authority, catalog_salt, created_at, latest_revision, \
              latest_catalog_digest, latest_catalog_json) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)",
             params![
                 &backup_set_id,
                 catalog.person_id.as_str(),
                 &catalog.owner_authority,
-                catalog.recovery_authority.as_deref(),
+                &catalog.recovery_authority,
                 &catalog.backup_access_authority,
-                &kdf_json,
+                &catalog.catalog_salt,
                 &catalog.created_at,
                 &catalog_digest,
                 &catalog_json
@@ -857,7 +888,7 @@ async fn put_catalog_body(
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), BackupError> {
     let target = request_target(&uri);
-    put_catalog_inner(&state, backup_set_id, None, "PUT", &target, &headers, &body)
+    put_catalog_inner(&state, backup_set_id, None, "PUT", &target, &headers, &body).await
 }
 
 async fn put_catalog_path(
@@ -878,6 +909,7 @@ async fn put_catalog_path(
         &headers,
         &body,
     )
+    .await
 }
 
 async fn publish_catalog(
@@ -897,6 +929,7 @@ async fn publish_catalog(
         &headers,
         &body,
     )
+    .await
 }
 
 fn get_catalog_inner(
@@ -927,7 +960,7 @@ fn get_catalog_inner(
         v2_error(
             StatusCode::NOT_FOUND,
             "backup_set_not_found",
-            "no backup v2 collection has this backup_set_id",
+            "no backup collection has this backup_set_id",
         )
     })?;
     authorize_read(&collection, &auth.signer)?;
@@ -1012,7 +1045,7 @@ fn get_identity_inner(
         v2_error(
             StatusCode::NOT_FOUND,
             "backup_set_not_found",
-            "no backup v2 collection has this backup_set_id",
+            "no backup collection has this backup_set_id",
         )
     })?;
     authorize_read(&collection, &auth.signer)?;
@@ -1114,6 +1147,16 @@ async fn put_identity_snapshot(
         state.config.service.request_skew_secs,
     )?;
     validate_backup_id(&backup_set_id)?;
+    let operation = parse_host_operation_header(&headers)?;
+    let request_digest = bind_host_operation(
+        &operation,
+        "PUT",
+        &target,
+        &backup_set_id,
+        &auth.nonce,
+        &body,
+        now,
+    )?;
     if body.len() as u64 > state.config.limits.max_v2_identity_object_bytes {
         return Err(v2_error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1134,6 +1177,16 @@ async fn put_identity_snapshot(
             "identity snapshot host_id/identity_version must equal the path",
         ));
     }
+    let verification = verify_host_operation(&state, &operation, now).await?;
+    require_verified_operation(
+        &verification,
+        &operation,
+        "PUT",
+        &target,
+        &backup_set_id,
+        &request_digest,
+        &auth.nonce,
+    )?;
     let mut conn = state
         .db
         .lock()
@@ -1143,9 +1196,16 @@ async fn put_identity_snapshot(
         v2_error(
             StatusCode::NOT_FOUND,
             "backup_set_not_found",
-            "no backup v2 collection has this backup_set_id",
+            "no backup collection has this backup_set_id",
         )
     })?;
+    if operation.body.person_id != collection.person_id {
+        return Err(v2_error(
+            StatusCode::FORBIDDEN,
+            "host_operation_rejected",
+            "HostOperation person_id does not match the collection",
+        ));
+    }
     authorize_write(&collection, &auth.signer)?;
     if snapshot.person_id.as_str() != collection.person_id {
         return Err(conflict(
@@ -1241,7 +1301,7 @@ async fn put_identity_snapshot(
     if projected_total_bytes > state.config.limits.max_v2_collection_total_bytes {
         return Err(quota_conflict(
             "collection_storage_quota_exceeded",
-            "stored v2 bytes would exceed max_v2_collection_total_bytes for this collection",
+            "stored bytes would exceed max_v2_collection_total_bytes for this collection",
         ));
     }
     consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;
@@ -1336,7 +1396,7 @@ fn get_private_inner(
         v2_error(
             StatusCode::NOT_FOUND,
             "backup_set_not_found",
-            "no backup v2 collection has this backup_set_id",
+            "no backup collection has this backup_set_id",
         )
     })?;
     authorize_read(&collection, &auth.signer)?;
@@ -1437,6 +1497,16 @@ async fn put_private_block(
         state.config.service.request_skew_secs,
     )?;
     validate_backup_id(&backup_set_id)?;
+    let operation = parse_host_operation_header(&headers)?;
+    let request_digest = bind_host_operation(
+        &operation,
+        "PUT",
+        &target,
+        &backup_set_id,
+        &auth.nonce,
+        &body,
+        now,
+    )?;
     if body.len() as u64 > state.config.limits.max_v2_private_block_bytes {
         return Err(v2_error(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1457,6 +1527,16 @@ async fn put_private_block(
             "private block date/sequence must equal the path",
         ));
     }
+    let verification = verify_host_operation(&state, &operation, now).await?;
+    require_verified_operation(
+        &verification,
+        &operation,
+        "PUT",
+        &target,
+        &backup_set_id,
+        &request_digest,
+        &auth.nonce,
+    )?;
     let mut conn = state
         .db
         .lock()
@@ -1466,9 +1546,16 @@ async fn put_private_block(
         v2_error(
             StatusCode::NOT_FOUND,
             "backup_set_not_found",
-            "no backup v2 collection has this backup_set_id",
+            "no backup collection has this backup_set_id",
         )
     })?;
+    if operation.body.person_id != collection.person_id {
+        return Err(v2_error(
+            StatusCode::FORBIDDEN,
+            "host_operation_rejected",
+            "HostOperation person_id does not match the collection",
+        ));
+    }
     authorize_write(&collection, &auth.signer)?;
     if block.person_id.as_str() != collection.person_id {
         return Err(conflict(
@@ -1571,7 +1658,7 @@ async fn put_private_block(
     if projected_total_bytes > state.config.limits.max_v2_collection_total_bytes {
         return Err(quota_conflict(
             "collection_storage_quota_exceeded",
-            "stored v2 bytes would exceed max_v2_collection_total_bytes for this collection",
+            "stored bytes would exceed max_v2_collection_total_bytes for this collection",
         ));
     }
     consume_nonce(&tx, &auth, now, state.config.service.request_skew_secs)?;

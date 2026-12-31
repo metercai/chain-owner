@@ -1,10 +1,10 @@
-# Independent Person Backup Service (backup v2) configuration.
+# Independent Person Backup Service configuration.
 # The service is disabled by default; this flag is the operator enable switch.
 [service]
 enabled = false
 listen = "127.0.0.1:18092"
 request_skew_secs = 300
-# Authenticated v2 requests: fixed-window per-signer budget and bounded bucket memory.
+# Authenticated requests: fixed-window per-signer budget and bounded bucket memory.
 rate_limit_v2_requests_per_window = 120
 rate_limit_v2_window_secs = 60
 rate_limit_v2_max_signers = 4096
@@ -14,20 +14,27 @@ rate_limit_v2_max_signers = 4096
 [storage]
 path = "data/person-backups.sqlite"
 
-# Service quotas, not a trust root. The HTTP body limit for all v2 routes is the
-# larger of max_identity_bytes/max_full_bytes (legacy names).
+# Service quotas, not a trust root. The HTTP body limit for all routes is the
+# larger of max_identity_bytes/max_full_bytes.
 [limits]
 max_identity_bytes = 1048576
 max_full_bytes = 67108864
-# Legacy v1 fields retained for config compatibility; not used by v2.
-max_revisions_per_backup = 16
-revision_retention = 8
-# v2 per-backup_set_id quotas.
+# Per-backup_set_id quotas.
 max_v2_catalog_revisions = 4096
 max_v2_identity_snapshots = 1024
 max_v2_private_blocks = 16384
 # Per-object raw HTTP body caps; the service-wide HTTP body limit above also bounds them.
 max_v2_identity_object_bytes = 1048576
 max_v2_private_block_bytes = 16777216
-# Total stored v2 bytes (catalog + object JSON) per backup_set_id.
+# Total stored bytes (catalog + object JSON) per backup_set_id.
 max_v2_collection_total_bytes = 268435456
+
+# Every write requires an online current-Host check against chain-owner.
+# When service.enabled=true, both endpoint and attestation_trust_root are
+# required and must be valid. Pin the Ed25519 did:key trust root here from
+# trusted configuration; the service never accepts a trust root from a request,
+# response, or header. timeout_ms bounds each verification call.
+[chain_owner]
+endpoint = "http://127.0.0.1:18091"
+attestation_trust_root = "did:key:z6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S"
+timeout_ms = 5000

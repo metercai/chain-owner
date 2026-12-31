@@ -3,7 +3,9 @@
 //! There is no anonymous access. A caller signs a canonical line-oriented text
 //! with the Ed25519 did:key named in the signer header. The request signature
 //! binds the HTTP method, exact request target (path + query), signer, unix
-//! timestamp, nonce, and SHA-256 of the raw request body.
+//! timestamp, nonce, and SHA-256 of the raw request body. Reads need only this
+//! capability authentication; writes additionally require the HostOperation
+//! header parsed and checked by `host_check`.
 
 use axum::http::{HeaderMap, StatusCode};
 use did_sdk::crypto::ed25519;
@@ -12,7 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::error::BackupError;
 
 /// Domain separator for signed HTTP requests.
-pub const REQUEST_SIGNATURE_DOMAIN: &str = "aimail.person-backup.request/v1";
+pub const REQUEST_SIGNATURE_DOMAIN: &str = "aimail.person-backup.request";
 /// Header carrying the did:key of the signer.
 pub const SIGNER_HEADER: &str = "x-person-backup-signer";
 /// Header carrying the request unix timestamp.

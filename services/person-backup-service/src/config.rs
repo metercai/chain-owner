@@ -1,14 +1,18 @@
-//! Configuration for the independent backup v2 Person Backup Service.
+//! Configuration for the independent Person Backup Service.
 //!
 //! The service is disabled by default. Enabling it is an operator decision via
 //! `[service] enabled = true`; limits are service configuration, not a trust
-//! root and never change the encryption scheme.
+//! root and never change the encryption scheme. Every write additionally
+//! requires an online current-Host check against the configured chain-owner,
+//! whose attestation trust root is pinned here and never taken from a request,
+//! response, or header.
 
+use did_sdk::crypto::decode_did_key_pubkey;
 use serde::Deserialize;
 
 /// Complete configuration for the Person Backup Service.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PersonBackupConfig {
     /// Process and feature-flag settings.
     pub service: ServiceSection,
@@ -16,11 +20,13 @@ pub struct PersonBackupConfig {
     pub storage: StorageSection,
     /// Quota and retention limits.
     pub limits: LimitsSection,
+    /// Online current-Host verification configuration.
+    pub chain_owner: ChainOwnerSection,
 }
 
 /// Service process settings.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ServiceSection {
     /// Feature flag: the service refuses to start unless this is true.
     pub enabled: bool,
@@ -28,9 +34,9 @@ pub struct ServiceSection {
     pub listen: String,
     /// Maximum accepted clock skew for signed requests, in seconds.
     pub request_skew_secs: u64,
-    /// Maximum authenticated v2 requests per signer per fixed window.
+    /// Maximum authenticated requests per signer per fixed window.
     pub rate_limit_v2_requests_per_window: u64,
-    /// Fixed window length for v2 per-signer rate limiting, in seconds.
+    /// Fixed window length for per-signer rate limiting, in seconds.
     pub rate_limit_v2_window_secs: u64,
     /// Maximum number of per-signer rate-limit buckets retained in memory.
     pub rate_limit_v2_max_signers: usize,
@@ -51,7 +57,7 @@ impl Default for ServiceSection {
 
 /// Dedicated data store settings (never the chain-owner database).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct StorageSection {
     /// SQLite database path owned by this service.
     pub path: String,
@@ -65,31 +71,27 @@ impl Default for StorageSection {
     }
 }
 
-/// Request-body, v2 collection quota, and legacy configuration-compatibility limits.
+/// Request-body and per-collection quota limits.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LimitsSection {
-    /// Legacy-named upper bound for the service-wide HTTP body limit
+    /// Upper bound for the service-wide HTTP body limit
     /// (the router uses max(max_identity_bytes, max_full_bytes)).
     pub max_identity_bytes: u64,
-    /// Legacy-named upper bound for the service-wide HTTP body limit
+    /// Upper bound for the service-wide HTTP body limit
     /// (the router uses max(max_identity_bytes, max_full_bytes)).
     pub max_full_bytes: u64,
-    /// Legacy v1 setting retained for config compatibility; v2 does not use it.
-    pub max_revisions_per_backup: u64,
-    /// Legacy v1 setting retained for config compatibility; v2 does not use it.
-    pub revision_retention: u64,
-    /// Maximum accepted catalog_revision per backup_set_id in backup v2.
+    /// Maximum accepted catalog_revision per backup_set_id.
     pub max_v2_catalog_revisions: u64,
-    /// Maximum retained identity snapshots per backup_set_id in backup v2.
+    /// Maximum retained identity snapshots per backup_set_id.
     pub max_v2_identity_snapshots: u64,
-    /// Maximum retained private blocks per backup_set_id in backup v2.
+    /// Maximum retained private blocks per backup_set_id.
     pub max_v2_private_blocks: u64,
-    /// Maximum raw HTTP body bytes for one v2 identity snapshot PUT.
+    /// Maximum raw HTTP body bytes for one identity snapshot PUT.
     pub max_v2_identity_object_bytes: u64,
-    /// Maximum raw HTTP body bytes for one v2 private block PUT.
+    /// Maximum raw HTTP body bytes for one private block PUT.
     pub max_v2_private_block_bytes: u64,
-    /// Maximum total stored v2 bytes (catalog and object JSON) per backup_set_id.
+    /// Maximum total stored bytes (catalog and object JSON) per backup_set_id.
     pub max_v2_collection_total_bytes: u64,
 }
 
@@ -98,8 +100,6 @@ impl Default for LimitsSection {
         Self {
             max_identity_bytes: 1_048_576,
             max_full_bytes: 67_108_864,
-            max_revisions_per_backup: 16,
-            revision_retention: 8,
             max_v2_catalog_revisions: 4096,
             max_v2_identity_snapshots: 1024,
             max_v2_private_blocks: 16_384,
@@ -108,6 +108,51 @@ impl Default for LimitsSection {
             max_v2_collection_total_bytes: 268_435_456,
         }
     }
+}
+
+/// Online current-Host verification configuration.
+///
+/// `endpoint` and `attestation_trust_root` are required when the service is
+/// enabled. The trust root is an Ed25519 did:key pinned from this configuration
+/// only; it is never accepted from a request, response, or header.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChainOwnerSection {
+    /// Base URL of the chain-owner HTTP API. Writes call
+    /// `POST {endpoint}/host-operations/verify`.
+    pub endpoint: String,
+    /// Pinned Ed25519 did:key trust root for chain-owner attestations.
+    pub attestation_trust_root: String,
+    /// Per-write verification timeout in milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl Default for ChainOwnerSection {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            attestation_trust_root: String::new(),
+            timeout_ms: 5_000,
+        }
+    }
+}
+
+fn validate_endpoint(endpoint: &str) -> Result<(), String> {
+    let url = reqwest::Url::parse(endpoint)
+        .map_err(|error| format!("chain_owner.endpoint is not a valid URL: {error}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("chain_owner.endpoint must use http or https".into());
+    }
+    if url.host_str().is_none() {
+        return Err("chain_owner.endpoint must include a host".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("chain_owner.endpoint must not embed credentials".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("chain_owner.endpoint must not contain a query or fragment".into());
+    }
+    Ok(())
 }
 
 impl PersonBackupConfig {
@@ -134,12 +179,6 @@ impl PersonBackupConfig {
         if self.limits.max_full_bytes < self.limits.max_identity_bytes {
             return Err("max_full_bytes must be >= max_identity_bytes".into());
         }
-        if self.limits.max_revisions_per_backup == 0 || self.limits.revision_retention == 0 {
-            return Err("max_revisions_per_backup and revision_retention must be > 0".into());
-        }
-        if self.limits.revision_retention > self.limits.max_revisions_per_backup {
-            return Err("revision_retention must be <= max_revisions_per_backup".into());
-        }
         if self.limits.max_v2_catalog_revisions == 0
             || self.limits.max_v2_identity_snapshots == 0
             || self.limits.max_v2_private_blocks == 0
@@ -154,6 +193,33 @@ impl PersonBackupConfig {
             || self.service.rate_limit_v2_max_signers == 0
         {
             return Err("rate_limit_v2_* settings must be > 0".into());
+        }
+        if self.chain_owner.timeout_ms == 0 || self.chain_owner.timeout_ms > 60_000 {
+            return Err("chain_owner.timeout_ms must be 1..=60000".into());
+        }
+        let endpoint = self.chain_owner.endpoint.trim();
+        let trust_root = self.chain_owner.attestation_trust_root.trim();
+        let endpoint_present = !endpoint.is_empty();
+        let trust_root_present = !trust_root.is_empty();
+        if self.service.enabled && (!endpoint_present || !trust_root_present) {
+            return Err(
+                "chain_owner.endpoint and chain_owner.attestation_trust_root are required when service.enabled=true"
+                    .into(),
+            );
+        }
+        if endpoint_present != trust_root_present {
+            return Err(
+                "chain_owner.endpoint and chain_owner.attestation_trust_root must be configured together"
+                    .into(),
+            );
+        }
+        if endpoint_present {
+            validate_endpoint(endpoint)?;
+        }
+        if trust_root_present {
+            decode_did_key_pubkey(trust_root).map_err(|error| {
+                format!("chain_owner.attestation_trust_root must be an Ed25519 did:key: {error}")
+            })?;
         }
         Ok(())
     }
@@ -173,6 +239,14 @@ mod tests {
 
     use super::*;
 
+    const TEST_TRUST_ROOT: &str = "did:key:z6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S";
+
+    fn enabled_toml(chain_owner: &str) -> String {
+        format!(
+            "[service]\nenabled = true\nlisten = \"127.0.0.1:18092\"\n[chain_owner]\n{chain_owner}\n"
+        )
+    }
+
     #[test]
     fn defaults_are_disabled_and_have_documented_limits() {
         let config = PersonBackupConfig::default();
@@ -181,8 +255,6 @@ mod tests {
         assert_eq!(config.service.request_skew_secs, 300);
         assert_eq!(config.limits.max_identity_bytes, 1_048_576);
         assert_eq!(config.limits.max_full_bytes, 67_108_864);
-        assert_eq!(config.limits.max_revisions_per_backup, 16);
-        assert_eq!(config.limits.revision_retention, 8);
         assert_eq!(config.limits.max_v2_catalog_revisions, 4096);
         assert_eq!(config.limits.max_v2_identity_snapshots, 1024);
         assert_eq!(config.limits.max_v2_private_blocks, 16_384);
@@ -192,6 +264,9 @@ mod tests {
         assert_eq!(config.service.rate_limit_v2_requests_per_window, 120);
         assert_eq!(config.service.rate_limit_v2_window_secs, 60);
         assert_eq!(config.service.rate_limit_v2_max_signers, 4096);
+        assert_eq!(config.chain_owner.timeout_ms, 5_000);
+        assert!(config.chain_owner.endpoint.is_empty());
+        assert!(config.chain_owner.attestation_trust_root.is_empty());
         config.validate().unwrap();
     }
 
@@ -202,8 +277,6 @@ mod tests {
         assert!(!config.service.enabled);
         assert_eq!(config.limits.max_identity_bytes, 1_048_576);
         assert_eq!(config.limits.max_full_bytes, 67_108_864);
-        assert_eq!(config.limits.max_revisions_per_backup, 16);
-        assert_eq!(config.limits.revision_retention, 8);
         assert_eq!(config.limits.max_v2_catalog_revisions, 4096);
         assert_eq!(config.limits.max_v2_identity_snapshots, 1024);
         assert_eq!(config.limits.max_v2_private_blocks, 16_384);
@@ -219,10 +292,51 @@ mod tests {
     #[test]
     fn partial_toml_uses_defaults_and_rejects_impossible_limits() {
         let config = PersonBackupConfig::from_toml(
-            "[service]\nenabled = true\nlisten = \"127.0.0.1:18092\"\n[limits]\nmax_identity_bytes = 10\nmax_full_bytes = 5\n",
+            "[service]\nenabled = false\nlisten = \"127.0.0.1:18092\"\n[limits]\nmax_identity_bytes = 10\nmax_full_bytes = 5\n",
         )
         .unwrap();
-        assert_eq!(config.limits.max_revisions_per_backup, 16);
+        assert_eq!(config.limits.max_v2_catalog_revisions, 4096);
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn legacy_v1_config_fields_are_rejected() {
+        for legacy in ["max_revisions_per_backup = 16", "revision_retention = 8"] {
+            let text =
+                format!("[limits]\nmax_identity_bytes = 1024\nmax_full_bytes = 1024\n{legacy}\n");
+            assert!(
+                PersonBackupConfig::from_toml(&text).is_err(),
+                "legacy field {legacy} must not be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn enabled_service_requires_valid_pinned_chain_owner_configuration() {
+        let missing = PersonBackupConfig::from_toml(&enabled_toml("")).unwrap();
+        assert!(missing.validate().is_err());
+
+        let endpoint_only =
+            PersonBackupConfig::from_toml(&enabled_toml("endpoint = \"http://127.0.0.1:18091\""))
+                .unwrap();
+        assert!(endpoint_only.validate().is_err());
+
+        let malformed_endpoint = PersonBackupConfig::from_toml(&enabled_toml(&format!(
+            "endpoint = \"ftp://127.0.0.1:18091\"\nattestation_trust_root = \"{TEST_TRUST_ROOT}\""
+        )))
+        .unwrap();
+        assert!(malformed_endpoint.validate().is_err());
+
+        let malformed_root = PersonBackupConfig::from_toml(&enabled_toml(
+            "endpoint = \"http://127.0.0.1:18091\"\nattestation_trust_root = \"not-a-did-key\"",
+        ))
+        .unwrap();
+        assert!(malformed_root.validate().is_err());
+
+        let valid = PersonBackupConfig::from_toml(&enabled_toml(&format!(
+            "endpoint = \"http://127.0.0.1:18091\"\nattestation_trust_root = \"{TEST_TRUST_ROOT}\"\ntimeout_ms = 2500"
+        )))
+        .unwrap();
+        valid.validate().unwrap();
     }
 }
