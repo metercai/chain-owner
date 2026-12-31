@@ -11,10 +11,8 @@ license = "Apache-2.0"
 repository = "https://github.com/metercai/chain-owner"
 
 [workspace.dependencies]
-# chain-owner crates consume did-sdk/keyvault through chain-sdk re-exports.
-# The independent P3 person-backup-service also uses did-sdk's PersonBackupEnvelope API
-# directly; those unreleased backup types are not re-exported by chain-sdk main yet.
-# Temporary development/CI pins; release builds pin release tags instead.
+# The workspace consumes one did-sdk source through chain-sdk and its direct dependency.
+# Development/CI pins follow the active branch; release builds pin release tags instead.
 chain-sdk = { git = "https://github.com/metercai/chain-sdk", branch = "aimail-phase1" }
 did-sdk = { git = "https://github.com/metercai/did-sdk", branch = "aimail-phase1" }
 
