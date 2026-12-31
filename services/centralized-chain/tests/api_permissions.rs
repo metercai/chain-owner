@@ -8,7 +8,6 @@
 
 use std::sync::Arc;
 
-#[cfg(feature = "test-host-provider")]
 use async_trait::async_trait;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
