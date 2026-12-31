@@ -380,13 +380,13 @@ dependencies = [
 [[package]]
 name = "chain-sdk"
 version = "0.8.0"
-source = "git+https://github.com/metercai/chain-sdk?branch=main#f81cfe15b7789ab0b3247b400672c2a4b759775c"
+source = "git+https://github.com/metercai/chain-sdk?branch=aimail-phase1#d6c0343220744775d054539dabf533040976a24e"
 dependencies = [
  "async-lock",
  "async-trait",
  "base64 0.22.1",
  "bs58",
- "did-sdk 0.8.0 (git+https://github.com/metercai/did-sdk?branch=main)",
+ "did-sdk",
  "dirs",
  "futures",
  "getrandom 0.4.3",
@@ -563,44 +563,7 @@ dependencies = [
  "bs58",
  "caseless",
  "chacha20poly1305",
- "did-sdk-host-platform 0.1.0 (git+https://github.com/metercai/did-sdk?branch=aimail-phase1)",
- "dirs",
- "ed25519-dalek",
- "futures",
- "getrandom 0.4.3",
- "hex",
- "hkdf",
- "multibase",
- "rustix",
- "schnorrkel",
- "secrecy",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "toml",
- "tracing",
- "unicode-general-category",
- "unicode-normalization",
- "x25519-dalek",
- "zeroize",
- "zxcvbn",
-]
-
-[[package]]
-name = "did-sdk"
-version = "0.8.0"
-source = "git+https://github.com/metercai/did-sdk?branch=main#b3b89a38772a7eb7fd052329a1470dbc119b0574"
-dependencies = [
- "argon2",
- "async-lock",
- "async-trait",
- "blake2",
- "bs58",
- "caseless",
- "chacha20poly1305",
- "did-sdk-host-platform 0.1.0 (git+https://github.com/metercai/did-sdk?branch=main)",
+ "did-sdk-host-platform",
  "dirs",
  "ed25519-dalek",
  "futures",
@@ -629,14 +592,6 @@ dependencies = [
 name = "did-sdk-host-platform"
 version = "0.1.0"
 source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#db5c7e70468b7ebfd22e1a322ebcfcc7e7a2d238"
-dependencies = [
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "did-sdk-host-platform"
-version = "0.1.0"
-source = "git+https://github.com/metercai/did-sdk?branch=main#b3b89a38772a7eb7fd052329a1470dbc119b0574"
 dependencies = [
  "windows-sys 0.61.2",
 ]
@@ -735,7 +690,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1521,7 +1476,7 @@ name = "person-backup-service"
 version = "0.9.0"
 dependencies = [
  "axum",
- "did-sdk 0.8.0 (git+https://github.com/metercai/did-sdk?branch=aimail-phase1)",
+ "did-sdk",
  "hex",
  "reqwest",
  "rusqlite",
@@ -1644,7 +1599,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1883,7 +1838,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2202,7 +2157,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
