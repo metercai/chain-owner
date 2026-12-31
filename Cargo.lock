@@ -380,7 +380,7 @@ dependencies = [
 [[package]]
 name = "chain-sdk"
 version = "0.8.0"
-source = "git+https://github.com/metercai/chain-sdk?branch=aimail-phase1#47ae68f876bca15a2e21a59588b96cf55dc2adca"
+source = "git+https://github.com/metercai/chain-sdk?branch=aimail-phase1#77e8aa9ea9bdcaac248e618ea7f28e86847d59e5"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -554,7 +554,7 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 [[package]]
 name = "did-sdk"
 version = "0.8.0"
-source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#63555df6605dfdc1f1b870d5f6efd44885b83ce3"
+source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#3d8e742781adf60f577a27e526a752c9b5dc4696"
 dependencies = [
  "argon2",
  "async-lock",
@@ -591,7 +591,7 @@ dependencies = [
 [[package]]
 name = "did-sdk-host-platform"
 version = "0.1.0"
-source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#63555df6605dfdc1f1b870d5f6efd44885b83ce3"
+source = "git+https://github.com/metercai/did-sdk?branch=aimail-phase1#3d8e742781adf60f577a27e526a752c9b5dc4696"
 dependencies = [
  "windows-sys 0.61.2",
 ]
