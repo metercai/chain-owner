@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chain_owner_sdk::governance::business_type_str;
 use chain_owner_sdk::types::{PersonProviderRecord, PersonProviderState, ServiceAuthorityRecord};
+use chain_sdk::did_sdk::person_control::{PersonControlState, RecoveryTransitionReceipt};
 use chain_sdk::{
     AnchorRecord, AnchorSubject, AnchorType, BusinessType, ChainRole, DidRecord, ParticipantRecord,
     ServiceIdentity, ServiceRoleBinding,
@@ -88,6 +89,12 @@ pub struct State {
     /// Person Provider Registry records (v0.9 Provider metadata only, never Person data).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub person_providers: BTreeMap<String, PersonProviderRecord>,
+    /// PersonControlState records keyed by PersonID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub person_control_states: BTreeMap<String, PersonControlState>,
+    /// Latest accepted recovery receipt per Person (for exact replay responses only).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub last_recovery_receipts: BTreeMap<String, RecoveryTransitionReceipt>,
     /// Optional versioned issuance-policy registry plus per-anchor-type active
     /// bindings. `None` comes from pre-policy state and means the built-in v1
     /// defaults. The field is deliberately omitted from the canonical state
@@ -261,6 +268,14 @@ impl State {
             value["person_providers"] =
                 serde_json::to_value(&self.person_providers).unwrap_or(serde_json::Value::Null);
         }
+        if !self.person_control_states.is_empty() {
+            value["person_control_states"] = serde_json::to_value(&self.person_control_states)
+                .unwrap_or(serde_json::Value::Null);
+        }
+        if !self.last_recovery_receipts.is_empty() {
+            value["last_recovery_receipts"] = serde_json::to_value(&self.last_recovery_receipts)
+                .unwrap_or(serde_json::Value::Null);
+        }
         if let Some(issuance_policies) = &self.issuance_policies {
             value["issuance_policies"] =
                 serde_json::to_value(issuance_policies).unwrap_or(serde_json::Value::Null);
@@ -301,6 +316,29 @@ impl State {
     /// Validate persisted-state indexes, id links and sequence invariants.
     pub fn validate_invariants(&self, root_controller: &str) -> Result<(), String> {
         self.validate_root(root_controller)?;
+        for (person_id, state) in &self.person_control_states {
+            if state.person_id != *person_id {
+                return Err(format!(
+                    "PersonControlState map key {person_id} does not match record person_id"
+                ));
+            }
+            state
+                .validate()
+                .map_err(|error| format!("PersonControlState {person_id}: {error}"))?;
+        }
+        for (person_id, receipt) in &self.last_recovery_receipts {
+            let state = self.person_control_states.get(person_id).ok_or_else(|| {
+                format!("recovery receipt for {person_id} has no PersonControlState")
+            })?;
+            receipt
+                .validate()
+                .map_err(|error| format!("recovery receipt for {person_id}: {error}"))?;
+            if !receipt.matches_state(state) {
+                return Err(format!(
+                    "recovery receipt for {person_id} does not match the current PersonControlState"
+                ));
+            }
+        }
         if let Some(policies) = &self.issuance_policies {
             crate::issuance_policy::validate_issuance_policy_state(policies)
                 .map_err(|error| format!("issuance policies: {error}"))?;

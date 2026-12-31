@@ -32,6 +32,17 @@ use chain_sdk::did_sdk::host::{
     HostIdentityAnchor, HostIdentityAnchorClaim, HostIdentityStatus, HostIdentityStatusKind,
     HostKeyBinding, HostRef, PrincipalHostBinding, verify_host_identity_status_proof,
 };
+use chain_sdk::did_sdk::person_control::{
+    AttestedHostCurrentCredential, AttestedHostOperationVerification, AttestedPersonControlState,
+    AttestedRecoveryTransitionReceipt, BackupHeadAnchor, BackupHeadAnchorBody,
+    HostCurrentCredentialRequest, HostCurrentCredentialRequestBody, HostOperation,
+    HostOperationBody, InitialRegistration, InitialRegistrationBody, PersonActiveHost,
+    RECOVERY_TRANSITION_HOST_KEY_DOMAIN, RECOVERY_TRANSITION_OLD_RECOVERY_AUTHORITY_DOMAIN,
+    RECOVERY_TRANSITION_RECOVERY_AUTHORITY_DOMAIN, RecoveryTransition, RecoveryTransitionBody,
+    sign_object, verify_attested_host_current_credential,
+    verify_attested_host_operation_verification, verify_attested_person_control_state,
+    verify_attested_recovery_transition_receipt,
+};
 #[cfg(feature = "test-host-provider")]
 use chain_sdk::did_sdk::{
     AuthorityDelegationAuthoritySigner, AuthorityDelegationClaims, AuthorityDelegationMode,
@@ -5545,4 +5556,1222 @@ async fn activating_unknown_issuance_policy_fails_closed() {
     assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
     let error: Value = response.json().await.unwrap();
     assert_eq!(error["code"], "ISSUANCE_POLICY_NOT_FOUND");
+}
+
+// ===== PersonControlState / One-Host =====
+
+fn pc_digest(byte: u8) -> String {
+    format!("blake2b:{}", hex::encode([byte; 32]))
+}
+
+fn pc_backup_set(byte: u8) -> String {
+    chain_sdk::keyvault_core::sd::base64url_encode(&[byte; 32])
+}
+
+fn pc_provider_document(service_id: &str, public_key: [u8; 32]) -> chain_sdk::DidDocument {
+    let method = format!("{service_id}#person-issuer");
+    chain_sdk::DidDocument {
+        id: service_id.to_string(),
+        verification_methods: vec![chain_sdk::VerificationMethod {
+            id: method.clone(),
+            controller: service_id.to_string(),
+            public_key_bytes: public_key.to_vec(),
+        }],
+        authentication: Vec::new(),
+        assertion_method: vec![method],
+    }
+}
+
+fn pc_active_host(hkb: &HostKeyBinding, hia_id: &str, authority: &str) -> PersonActiveHost {
+    PersonActiveHost {
+        host_id: hkb.host_id.clone(),
+        host_key_binding_hash: hkb.binding_hash(),
+        hia_id: hia_id.to_string(),
+        person_authority: authority.to_string(),
+    }
+}
+
+async fn pc_register_host(
+    fixture: &Fixture,
+    authority_issuer_seed: &[u8; 32],
+    authority_hkb: &HostKeyBinding,
+    authority_host_seed: &[u8; 32],
+    target_hkb: &HostKeyBinding,
+    target_seed: &[u8; 32],
+    now: u64,
+) -> String {
+    let binding = test_host_binding(
+        authority_issuer_seed,
+        authority_hkb,
+        authority_host_seed,
+        target_hkb,
+        target_seed,
+        now,
+    );
+    let anchor = test_initial_host_identity_anchor(target_hkb, target_seed, binding);
+    let response = post(
+        fixture,
+        &fixture.issuer,
+        "register_host_identity_anchor",
+        "/host-identity-anchors",
+        serde_json::to_value(&anchor).unwrap(),
+    )
+    .await;
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "HIA registration failed: {value}"
+    );
+    value["anchor_id"].as_str().unwrap().to_string()
+}
+
+async fn pc_read_json(response: reqwest::Response) -> (reqwest::StatusCode, Value) {
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    (status, value)
+}
+
+fn pc_registration(
+    body: InitialRegistrationBody,
+    host_seed: &[u8; 32],
+    provider_seed: &[u8; 32],
+) -> InitialRegistration {
+    let host_acceptance = body.sign_host_acceptance(host_seed).unwrap();
+    InitialRegistration::sign_provider(body, host_acceptance, provider_seed).unwrap()
+}
+
+fn pc_transition(
+    body: RecoveryTransitionBody,
+    r0_seed: &[u8; 32],
+    new_host_seed: &[u8; 32],
+    r1_seed: &[u8; 32],
+) -> RecoveryTransition {
+    RecoveryTransition {
+        old_recovery_authority_signature: sign_object(
+            RECOVERY_TRANSITION_OLD_RECOVERY_AUTHORITY_DOMAIN,
+            &body,
+            r0_seed,
+        )
+        .unwrap(),
+        new_host_key_acceptance_signature: sign_object(
+            RECOVERY_TRANSITION_HOST_KEY_DOMAIN,
+            &body,
+            new_host_seed,
+        )
+        .unwrap(),
+        new_recovery_authority_proof_of_possession: sign_object(
+            RECOVERY_TRANSITION_RECOVERY_AUTHORITY_DOMAIN,
+            &body,
+            r1_seed,
+        )
+        .unwrap(),
+        body,
+    }
+}
+
+#[tokio::test]
+async fn person_control_state_one_host_end_to_end() {
+    let fixture = fixture().await;
+    let trust_root = signer_did(0x11);
+    let now = now_unix();
+    let provider_seed = [0x61u8; 32];
+    let provider_service = "did:web:provider.example.com";
+    let provider_public = SigningKey::from_bytes(&provider_seed)
+        .verifying_key()
+        .to_bytes();
+    fixture
+        .resolver
+        .insert(pc_provider_document(provider_service, provider_public));
+    let provider_record = register_person_provider(&fixture, provider_service, "Provider A").await;
+    assert_eq!(provider_record["provider_id"], provider_service);
+
+    let authority_issuer_seed = [0x71u8; 32];
+    let authority_public = SigningKey::from_bytes(&authority_issuer_seed)
+        .verifying_key()
+        .to_bytes();
+    fixture.resolver.insert(test_service_document_with_key(
+        "did:web:host-authority.example.com",
+        authority_public,
+    ));
+    register_host_authority_service(&fixture, "did:web:host-authority.example.com").await;
+    register_anchor_type(&fixture, "HostIdentityAnchor").await;
+    let authority_seed = [0x31u8; 32];
+    let authority_hkb = test_host_key_binding(
+        &authority_seed,
+        [0x41; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let h0_seed = [0x32u8; 32];
+    let h1_seed = [0x33u8; 32];
+    let h0_hkb = test_host_key_binding(
+        &h0_seed,
+        [0x42; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let h1_hkb = test_host_key_binding(
+        &h1_seed,
+        [0x43; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        Some(now + 3_600),
+    );
+    let hia0 = pc_register_host(
+        &fixture,
+        &authority_issuer_seed,
+        &authority_hkb,
+        &authority_seed,
+        &h0_hkb,
+        &h0_seed,
+        now,
+    )
+    .await;
+    let hia1 = pc_register_host(
+        &fixture,
+        &authority_issuer_seed,
+        &authority_hkb,
+        &authority_seed,
+        &h1_hkb,
+        &h1_seed,
+        now,
+    )
+    .await;
+
+    let a0_seed = [0xa0u8; 32];
+    let a0_did = did_key_for_seed(&a0_seed);
+    let r0_seed = [0xb0u8; 32];
+    let r0_did = did_key_for_seed(&r0_seed);
+    let a1_seed = [0xa1u8; 32];
+    let a1_did = did_key_for_seed(&a1_seed);
+    let r1_seed = [0xb1u8; 32];
+    let r1_did = did_key_for_seed(&r1_seed);
+    let a0_b_seed = [0xa2u8; 32];
+    let a0_b_did = did_key_for_seed(&a0_b_seed);
+    let r0_b_seed = [0xb2u8; 32];
+    let r0_b_did = did_key_for_seed(&r0_b_seed);
+    let person_a = "person:00112233445566778899aabbccddeeff";
+    let person_b = "person:ffeeddccbbaa99887766554433221100";
+    let host_a0 = pc_active_host(&h0_hkb, &hia0, &a0_did);
+    let host_a1 = pc_active_host(&h1_hkb, &hia1, &a1_did);
+    let host_b0 = pc_active_host(&h0_hkb, &hia0, &a0_b_did);
+
+    let body_a = InitialRegistrationBody {
+        provider_id: provider_service.into(),
+        person_id: person_a.into(),
+        canonical_nickname: "alice test".into(),
+        active_host: host_a0.clone(),
+        recovery_authority: r0_did.clone(),
+    };
+    let registration_a = pc_registration(body_a.clone(), &h0_seed, &provider_seed);
+    let client = reqwest::Client::new();
+    let registration_nonce = "pcs-registration-a";
+    let response = client
+        .post(format!(
+            "{}/person-control-states?nonce={registration_nonce}",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&registration_a).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "registration failed: {value}"
+    );
+    let attested: AttestedPersonControlState = serde_json::from_value(value).unwrap();
+    let state_a = verify_attested_person_control_state(
+        &attested,
+        &trust_root,
+        person_a,
+        registration_nonce,
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(state_a.epoch, 1);
+    assert_eq!(state_a.canonical_nickname, "alice test");
+    assert_eq!(state_a.active_host, host_a0);
+    assert_eq!(state_a.recovery_authority, r0_did);
+    assert!(state_a.active_backup_set_id.is_none());
+
+    // Exact retry is idempotent; different authority for the same existing Person conflicts.
+    let response = client
+        .post(format!(
+            "{}/person-control-states?nonce=pcs-registration-a2",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&registration_a).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "idempotent retry failed: {value}"
+    );
+    let attested: AttestedPersonControlState = serde_json::from_value(value).unwrap();
+    let state_a_retry = verify_attested_person_control_state(
+        &attested,
+        &trust_root,
+        person_a,
+        "pcs-registration-a2",
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(state_a_retry, state_a);
+
+    let mut conflicting_body = body_a.clone();
+    conflicting_body.canonical_nickname = "alice other".into();
+    let conflicting = pc_registration(conflicting_body, &h0_seed, &provider_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states?nonce=pcs-registration-conflict",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&conflicting).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "conflict expected: {value}"
+    );
+
+    // Bad Provider/HostKey signatures and mismatched HIA evidence are rejected.
+    let mut bad_provider_signature = registration_a.clone();
+    bad_provider_signature.provider_signature = body_a.sign_provider(&h0_seed).unwrap();
+    let response = client
+        .post(format!(
+            "{}/person-control-states?nonce=pcs-registration-bad-provider",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&bad_provider_signature).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "bad Provider signature: {value}"
+    );
+
+    let mut bad_host_signature = registration_a.clone();
+    bad_host_signature.host_key_acceptance_signature =
+        body_a.sign_host_acceptance(&h1_seed).unwrap();
+    let response = client
+        .post(format!(
+            "{}/person-control-states?nonce=pcs-registration-bad-host",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&bad_host_signature).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "bad Host acceptance: {value}"
+    );
+
+    let mut bad_hia_body = body_a.clone();
+    bad_hia_body.person_id = "person:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+    bad_hia_body.canonical_nickname = "bad hia".into();
+    bad_hia_body.active_host.host_key_binding_hash = h1_hkb.binding_hash();
+    let bad_hia = pc_registration(bad_hia_body, &h0_seed, &provider_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states?nonce=pcs-registration-bad-hia",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&bad_hia).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "bad HIA evidence: {value}"
+    );
+
+    // Person B shares H0/HIA0 but has its own Person/recovery authority.
+    let body_b = InitialRegistrationBody {
+        provider_id: provider_service.into(),
+        person_id: person_b.into(),
+        canonical_nickname: "bob test".into(),
+        active_host: host_b0.clone(),
+        recovery_authority: r0_b_did.clone(),
+    };
+    let registration_b = pc_registration(body_b.clone(), &h0_seed, &provider_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states?nonce=pcs-registration-b",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&registration_b).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "registration B failed: {value}"
+    );
+    let attested: AttestedPersonControlState = serde_json::from_value(value).unwrap();
+    let state_b = verify_attested_person_control_state(
+        &attested,
+        &trust_root,
+        person_b,
+        "pcs-registration-b",
+        now_unix(),
+    )
+    .unwrap();
+
+    let response = client
+        .get(format!(
+            "{}/person-control-states/{person_a}?nonce=pcs-read-a",
+            fixture.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "PCS read failed: {value}");
+    let attested: AttestedPersonControlState = serde_json::from_value(value).unwrap();
+    let state_a = verify_attested_person_control_state(
+        &attested,
+        &trust_root,
+        person_a,
+        "pcs-read-a",
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(state_a, state_a_retry);
+
+    // Current-Host credential for A; wrong HostKey is rejected even for the right Person.
+    let credential_body_a = HostCurrentCredentialRequestBody {
+        person_id: person_a.into(),
+        host_id: state_a.active_host.host_id.clone(),
+        hia_id: state_a.active_host.hia_id.clone(),
+        host_key_binding_hash: state_a.active_host.host_key_binding_hash.clone(),
+        nonce: "00112233445566778899aabbccddee40".into(),
+        issued_at: now_unix(),
+    };
+    let credential_request_a =
+        HostCurrentCredentialRequest::sign(credential_body_a.clone(), &h0_seed).unwrap();
+    let response = client
+        .post(format!("{}/host-current-credentials", fixture.base))
+        .json(&serde_json::to_value(&credential_request_a).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "credential failed: {value}"
+    );
+    let attested: AttestedHostCurrentCredential = serde_json::from_value(value).unwrap();
+    let credential_a =
+        verify_attested_host_current_credential(&attested, &trust_root, person_a, now_unix())
+            .unwrap();
+    assert!(credential_a.matches_state(&state_a));
+    assert_eq!(credential_a.host_epoch, 1);
+    assert_eq!(credential_a.person_authority, a0_did);
+
+    let wrong_host_credential =
+        HostCurrentCredentialRequest::sign(credential_body_a.clone(), &h1_seed).unwrap();
+    let response = client
+        .post(format!("{}/host-current-credentials", fixture.base))
+        .json(&serde_json::to_value(&wrong_host_credential).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "wrong HostKey: {value}"
+    );
+
+    // Head anchor: current HostKey required, monotonic, idempotent, no rollback.
+    let set1 = pc_backup_set(0x51);
+    assert_eq!(set1.len(), 43);
+    let head_body = BackupHeadAnchorBody {
+        person_id: person_a.into(),
+        backup_set_id: set1.clone(),
+        revision: 1,
+        digest: pc_digest(0x11),
+        nonce: "00112233445566778899aabbccddeeff".into(),
+        issued_at: now_unix(),
+    };
+    let head_anchor = BackupHeadAnchor::sign(head_body.clone(), &h0_seed).unwrap();
+    let response = client
+        .put(format!("{}/backup-heads/{set1}", fixture.base))
+        .json(&serde_json::to_value(&head_anchor).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "head anchor failed: {value}"
+    );
+    let attested: AttestedPersonControlState = serde_json::from_value(value).unwrap();
+    let state_a_head = verify_attested_person_control_state(
+        &attested,
+        &trust_root,
+        person_a,
+        &head_body.nonce,
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(
+        state_a_head.active_backup_set_id.as_deref(),
+        Some(set1.as_str())
+    );
+    assert_eq!(state_a_head.backup_head.as_ref().unwrap().revision, 1);
+    assert_eq!(state_a_head.state_digest, state_a.state_digest);
+
+    let response = client
+        .put(format!("{}/backup-heads/{set1}", fixture.base))
+        .json(&serde_json::to_value(&head_anchor).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "head idempotency failed: {value}"
+    );
+
+    let mut head_revision_2 = head_body.clone();
+    head_revision_2.revision = 2;
+    head_revision_2.digest = pc_digest(0x22);
+    head_revision_2.nonce = "00112233445566778899aabbccddeef0".into();
+    let head_anchor_2 = BackupHeadAnchor::sign(head_revision_2.clone(), &h0_seed).unwrap();
+    let response = client
+        .put(format!("{}/backup-heads/{set1}", fixture.base))
+        .json(&serde_json::to_value(&head_anchor_2).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "head revision 2 failed: {value}"
+    );
+    let attested: AttestedPersonControlState = serde_json::from_value(value).unwrap();
+    let state_a_head = verify_attested_person_control_state(
+        &attested,
+        &trust_root,
+        person_a,
+        &head_revision_2.nonce,
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(state_a_head.backup_head.as_ref().unwrap().revision, 2);
+
+    let mut head_rollback = head_body.clone();
+    head_rollback.revision = 1;
+    head_rollback.digest = pc_digest(0x33);
+    head_rollback.nonce = "00112233445566778899aabbccddeef1".into();
+    let head_anchor_rollback = BackupHeadAnchor::sign(head_rollback, &h0_seed).unwrap();
+    let response = client
+        .put(format!("{}/backup-heads/{set1}", fixture.base))
+        .json(&serde_json::to_value(&head_anchor_rollback).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "rollback expected: {value}"
+    );
+
+    let mut head_wrong_host = head_body.clone();
+    head_wrong_host.revision = 3;
+    head_wrong_host.nonce = "00112233445566778899aabbccddeef2".into();
+    let head_wrong_host = BackupHeadAnchor::sign(head_wrong_host, &h1_seed).unwrap();
+    let response = client
+        .put(format!("{}/backup-heads/{set1}", fixture.base))
+        .json(&serde_json::to_value(&head_wrong_host).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "old/other Host head: {value}"
+    );
+
+    // Online high-risk verification for A on H0.
+    let operation_body = HostOperationBody {
+        person_id: person_a.into(),
+        backup_set_id: set1.clone(),
+        method: "object.put".into(),
+        target: "objects/catalog".into(),
+        request_digest: pc_digest(0x44),
+        nonce: "00112233445566778899aabbccddee10".into(),
+        issued_at: now_unix(),
+    };
+    let operation = HostOperation::sign(operation_body.clone(), &h0_seed).unwrap();
+    let response = client
+        .post(format!("{}/host-operations/verify", fixture.base))
+        .json(&serde_json::to_value(&operation).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "host operation verify failed: {value}"
+    );
+    let attested: AttestedHostOperationVerification = serde_json::from_value(value).unwrap();
+    let verification =
+        verify_attested_host_operation_verification(&attested, &trust_root, &operation, now_unix())
+            .unwrap();
+    assert_eq!(verification.person_id, person_a);
+    assert_eq!(verification.host_epoch, 1);
+    assert_eq!(verification.host_id, h0_hkb.host_id);
+    assert!(verification.matches_operation(&operation.body));
+
+    let wrong_operation_signature = HostOperation::sign(operation_body.clone(), &h1_seed).unwrap();
+    let response = client
+        .post(format!("{}/host-operations/verify", fixture.base))
+        .json(&serde_json::to_value(&wrong_operation_signature).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "wrong operation key: {value}"
+    );
+
+    // Recovery transition: pseudo-switch, wrong R0, wrong previous digest and missing H1 HIA all fail.
+    let transition_nonce = "00112233445566778899aabbccddee20";
+    let valid_transition_body = RecoveryTransitionBody {
+        person_id: person_a.into(),
+        previous_epoch: state_a_head.epoch,
+        previous_state_digest: state_a_head.state_digest.clone(),
+        new_active_host: host_a1.clone(),
+        new_recovery_authority: r1_did.clone(),
+        nonce: transition_nonce.into(),
+        issued_at: now_unix(),
+    };
+    let mut pseudo_body = valid_transition_body.clone();
+    pseudo_body.new_active_host = host_a0.clone();
+    pseudo_body.new_active_host.person_authority = a1_did.clone();
+    let pseudo = pc_transition(pseudo_body, &r0_seed, &h0_seed, &r1_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_a}/recovery-transitions",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&pseudo).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "pseudo-switch expected conflict: {value}"
+    );
+
+    let mut wrong_r0 = pc_transition(
+        valid_transition_body.clone(),
+        &[0xeeu8; 32],
+        &h1_seed,
+        &r1_seed,
+    );
+    wrong_r0.old_recovery_authority_signature = sign_object(
+        RECOVERY_TRANSITION_OLD_RECOVERY_AUTHORITY_DOMAIN,
+        &valid_transition_body,
+        &a0_seed,
+    )
+    .unwrap();
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_a}/recovery-transitions",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&wrong_r0).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "wrong R0 expected: {value}"
+    );
+
+    let mut wrong_previous = valid_transition_body.clone();
+    wrong_previous.previous_state_digest = pc_digest(0x77);
+    wrong_previous.nonce = "00112233445566778899aabbccddee21".into();
+    let wrong_previous = pc_transition(wrong_previous, &r0_seed, &h1_seed, &r1_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_a}/recovery-transitions",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&wrong_previous).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "wrong previous digest expected: {value}"
+    );
+
+    let mut missing_hia_body = valid_transition_body.clone();
+    missing_hia_body.new_active_host.hia_id =
+        "0x00000000000000000000000000000000000000000000000000000000000000ff".into();
+    missing_hia_body.new_active_host.person_authority = a1_did.clone();
+    missing_hia_body.nonce = "00112233445566778899aabbccddee22".into();
+    let missing_hia = pc_transition(missing_hia_body, &r0_seed, &h1_seed, &r1_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_a}/recovery-transitions",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&missing_hia).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "missing H1 HIA expected unprocessable: {value}"
+    );
+
+    // Valid transition switches A to H1/A1/R1 atomically.
+    let transition = pc_transition(valid_transition_body.clone(), &r0_seed, &h1_seed, &r1_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_a}/recovery-transitions",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&transition).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "transition failed: {value}"
+    );
+    let attested_receipt: AttestedRecoveryTransitionReceipt =
+        serde_json::from_value(value).unwrap();
+    let receipt =
+        verify_attested_recovery_transition_receipt(&attested_receipt, &trust_root).unwrap();
+    assert_eq!(receipt.person_id, person_a);
+    assert_eq!(receipt.previous_epoch, 1);
+    assert_eq!(receipt.current_epoch, 2);
+    assert_eq!(receipt.previous_recovery_authority, r0_did);
+    assert_eq!(receipt.current_recovery_authority, r1_did);
+    assert_eq!(receipt.previous_active_host, host_a0);
+    assert_eq!(receipt.current_active_host, host_a1);
+    assert_eq!(
+        receipt.transition_digest,
+        transition.transition_digest().unwrap()
+    );
+
+    let response = client
+        .get(format!(
+            "{}/person-control-states/{person_a}?nonce=pcs-read-after-transition",
+            fixture.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "PCS read after transition: {value}"
+    );
+    let attested: AttestedPersonControlState = serde_json::from_value(value).unwrap();
+    let state_a2 = verify_attested_person_control_state(
+        &attested,
+        &trust_root,
+        person_a,
+        "pcs-read-after-transition",
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(state_a2.epoch, 2);
+    assert_eq!(state_a2.active_host, host_a1);
+    assert_eq!(state_a2.recovery_authority, r1_did);
+    assert_eq!(
+        state_a2.previous_state_digest.as_deref(),
+        Some(state_a_head.state_digest.as_str())
+    );
+    assert_eq!(
+        state_a2.active_backup_set_id.as_deref(),
+        Some(set1.as_str())
+    );
+    assert_eq!(state_a2.backup_head.as_ref().unwrap().revision, 2);
+    assert!(receipt.matches_state(&state_a2));
+    assert!(!receipt.matches_state(&state_a));
+
+    // Exact transition replay returns the same receipt and does not advance the epoch.
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_a}/recovery-transitions",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&transition).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "transition replay failed: {value}"
+    );
+    let attested_receipt: AttestedRecoveryTransitionReceipt =
+        serde_json::from_value(value).unwrap();
+    let replayed =
+        verify_attested_recovery_transition_receipt(&attested_receipt, &trust_root).unwrap();
+    assert_eq!(replayed, receipt);
+    let response = client
+        .get(format!(
+            "{}/person-control-states/{person_a}?nonce=pcs-read-after-replay",
+            fixture.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "PCS read after replay: {value}"
+    );
+    let attested: AttestedPersonControlState = serde_json::from_value(value).unwrap();
+    let state_a2_after = verify_attested_person_control_state(
+        &attested,
+        &trust_root,
+        person_a,
+        "pcs-read-after-replay",
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(state_a2_after, state_a2);
+
+    // A different transition for the already-consumed epoch is rejected.
+    let mut stale_body = valid_transition_body.clone();
+    stale_body.nonce = "00112233445566778899aabbccddee23".into();
+    let stale = pc_transition(stale_body, &r0_seed, &h1_seed, &r1_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_a}/recovery-transitions",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&stale).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "stale transition expected conflict: {value}"
+    );
+
+    // Existing PCS cannot be overwritten by replaying initial enrollment.
+    let response = client
+        .post(format!(
+            "{}/person-control-states?nonce=pcs-registration-a-again",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&registration_a).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "re-registration expected conflict: {value}"
+    );
+
+    // Old Host cannot obtain a new credential, anchor a head or pass online high-risk checks for A.
+    let stale_credential_body = HostCurrentCredentialRequestBody {
+        person_id: person_a.into(),
+        host_id: host_a0.host_id.clone(),
+        hia_id: host_a0.hia_id.clone(),
+        host_key_binding_hash: host_a0.host_key_binding_hash.clone(),
+        nonce: "00112233445566778899aabbccddee41".into(),
+        issued_at: now_unix(),
+    };
+    let stale_credential_request =
+        HostCurrentCredentialRequest::sign(stale_credential_body, &h0_seed).unwrap();
+    let response = client
+        .post(format!("{}/host-current-credentials", fixture.base))
+        .json(&serde_json::to_value(&stale_credential_request).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert!(
+        status.is_client_error(),
+        "old Host credential must fail: {value}"
+    );
+
+    let mut refreshed_old_host_credential_body = credential_body_a.clone();
+    refreshed_old_host_credential_body.nonce = "00112233445566778899aabbccddee42".into();
+    refreshed_old_host_credential_body.host_id = host_a1.host_id.clone();
+    refreshed_old_host_credential_body.hia_id = host_a1.hia_id.clone();
+    refreshed_old_host_credential_body.host_key_binding_hash =
+        host_a1.host_key_binding_hash.clone();
+    let old_key_new_fields =
+        HostCurrentCredentialRequest::sign(refreshed_old_host_credential_body, &h0_seed).unwrap();
+    let response = client
+        .post(format!("{}/host-current-credentials", fixture.base))
+        .json(&serde_json::to_value(&old_key_new_fields).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "old HostKey for new fields: {value}"
+    );
+
+    let old_operation = HostOperation::sign(
+        HostOperationBody {
+            person_id: person_a.into(),
+            backup_set_id: set1.clone(),
+            method: "object.put".into(),
+            target: "objects/catalog".into(),
+            request_digest: pc_digest(0x55),
+            nonce: "00112233445566778899aabbccddee30".into(),
+            issued_at: now_unix(),
+        },
+        &h0_seed,
+    )
+    .unwrap();
+    let response = client
+        .post(format!("{}/host-operations/verify", fixture.base))
+        .json(&serde_json::to_value(&old_operation).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "old Host operation expected: {value}"
+    );
+
+    let old_head = BackupHeadAnchor::sign(
+        BackupHeadAnchorBody {
+            person_id: person_a.into(),
+            backup_set_id: set1.clone(),
+            revision: 3,
+            digest: pc_digest(0x66),
+            nonce: "00112233445566778899aabbccddee31".into(),
+            issued_at: now_unix(),
+        },
+        &h0_seed,
+    )
+    .unwrap();
+    let response = client
+        .put(format!("{}/backup-heads/{set1}", fixture.base))
+        .json(&serde_json::to_value(&old_head).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "old Host head expected: {value}"
+    );
+
+    // New H1 issues credentials, verifies operations and creates a new active collection.
+    let h1_credential_body = HostCurrentCredentialRequestBody {
+        person_id: person_a.into(),
+        host_id: host_a1.host_id.clone(),
+        hia_id: host_a1.hia_id.clone(),
+        host_key_binding_hash: host_a1.host_key_binding_hash.clone(),
+        nonce: "00112233445566778899aabbccddee43".into(),
+        issued_at: now_unix(),
+    };
+    let h1_credential_request =
+        HostCurrentCredentialRequest::sign(h1_credential_body, &h1_seed).unwrap();
+    let response = client
+        .post(format!("{}/host-current-credentials", fixture.base))
+        .json(&serde_json::to_value(&h1_credential_request).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "H1 credential failed: {value}"
+    );
+    let attested: AttestedHostCurrentCredential = serde_json::from_value(value).unwrap();
+    let credential_a2 =
+        verify_attested_host_current_credential(&attested, &trust_root, person_a, now_unix())
+            .unwrap();
+    assert!(credential_a2.matches_state(&state_a2));
+    assert_eq!(credential_a2.host_epoch, 2);
+    assert_eq!(credential_a2.person_authority, a1_did);
+
+    let h1_operation = HostOperation::sign(
+        HostOperationBody {
+            person_id: person_a.into(),
+            backup_set_id: set1.clone(),
+            method: "object.put".into(),
+            target: "objects/catalog".into(),
+            request_digest: pc_digest(0x56),
+            nonce: "00112233445566778899aabbccddee32".into(),
+            issued_at: now_unix(),
+        },
+        &h1_seed,
+    )
+    .unwrap();
+    let response = client
+        .post(format!("{}/host-operations/verify", fixture.base))
+        .json(&serde_json::to_value(&h1_operation).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "H1 operation failed: {value}"
+    );
+    let attested: AttestedHostOperationVerification = serde_json::from_value(value).unwrap();
+    let verification = verify_attested_host_operation_verification(
+        &attested,
+        &trust_root,
+        &h1_operation,
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(verification.host_epoch, 2);
+    assert_eq!(verification.host_id, h1_hkb.host_id);
+
+    let set2 = pc_backup_set(0x52);
+    let new_collection_body = BackupHeadAnchorBody {
+        person_id: person_a.into(),
+        backup_set_id: set2.clone(),
+        revision: 1,
+        digest: pc_digest(0x57),
+        nonce: "00112233445566778899aabbccddee33".into(),
+        issued_at: now_unix(),
+    };
+    let new_collection = BackupHeadAnchor::sign(new_collection_body.clone(), &h1_seed).unwrap();
+    let response = client
+        .put(format!("{}/backup-heads/{set2}", fixture.base))
+        .json(&serde_json::to_value(&new_collection).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "new collection anchor failed: {value}"
+    );
+    let attested: AttestedPersonControlState = serde_json::from_value(value).unwrap();
+    let state_a3 = verify_attested_person_control_state(
+        &attested,
+        &trust_root,
+        person_a,
+        &new_collection_body.nonce,
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(
+        state_a3.active_backup_set_id.as_deref(),
+        Some(set2.as_str())
+    );
+    assert_eq!(state_a3.backup_head.as_ref().unwrap().revision, 1);
+    assert_eq!(state_a3.state_digest, state_a2.state_digest);
+    assert_eq!(state_a3.epoch, 2);
+
+    // Person B still uses shared H0/HIA0 for credentials, head anchors and high-risk verification.
+    let credential_body_b = HostCurrentCredentialRequestBody {
+        person_id: person_b.into(),
+        host_id: state_b.active_host.host_id.clone(),
+        hia_id: state_b.active_host.hia_id.clone(),
+        host_key_binding_hash: state_b.active_host.host_key_binding_hash.clone(),
+        nonce: "00112233445566778899aabbccddee44".into(),
+        issued_at: now_unix(),
+    };
+    let credential_request_b =
+        HostCurrentCredentialRequest::sign(credential_body_b, &h0_seed).unwrap();
+    let response = client
+        .post(format!("{}/host-current-credentials", fixture.base))
+        .json(&serde_json::to_value(&credential_request_b).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "B credential failed after A switch: {value}"
+    );
+    let attested: AttestedHostCurrentCredential = serde_json::from_value(value).unwrap();
+    let credential_b =
+        verify_attested_host_current_credential(&attested, &trust_root, person_b, now_unix())
+            .unwrap();
+    assert!(credential_b.matches_state(&state_b));
+
+    let operation_b = HostOperation::sign(
+        HostOperationBody {
+            person_id: person_b.into(),
+            backup_set_id: set1.clone(),
+            method: "object.put".into(),
+            target: "objects/b".into(),
+            request_digest: pc_digest(0x58),
+            nonce: "00112233445566778899aabbccddee34".into(),
+            issued_at: now_unix(),
+        },
+        &h0_seed,
+    )
+    .unwrap();
+    let response = client
+        .post(format!("{}/host-operations/verify", fixture.base))
+        .json(&serde_json::to_value(&operation_b).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "B operation failed after A switch: {value}"
+    );
+
+    let head_b = BackupHeadAnchor::sign(
+        BackupHeadAnchorBody {
+            person_id: person_b.into(),
+            backup_set_id: set1.clone(),
+            revision: 1,
+            digest: pc_digest(0x59),
+            nonce: "00112233445566778899aabbccddee35".into(),
+            issued_at: now_unix(),
+        },
+        &h0_seed,
+    )
+    .unwrap();
+    let response = client
+        .put(format!("{}/backup-heads/{set1}", fixture.base))
+        .json(&serde_json::to_value(&head_b).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "B head anchor failed after A switch: {value}"
+    );
+
+    // Revoking H1's host-level anchor does not rewrite PCS, but it stops Host-level evidence use.
+    let response = post(
+        &fixture,
+        &fixture.issuer,
+        "revoke_anchor",
+        &format!("/anchors/{hia1}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert!(
+        response.status().is_success(),
+        "revoke HIA1 failed: {}",
+        response.status()
+    );
+    let response = client
+        .post(format!("{}/host-current-credentials", fixture.base))
+        .json(
+            &serde_json::to_value(
+                HostCurrentCredentialRequest::sign(
+                    HostCurrentCredentialRequestBody {
+                        person_id: person_a.into(),
+                        host_id: host_a1.host_id.clone(),
+                        hia_id: host_a1.hia_id.clone(),
+                        host_key_binding_hash: host_a1.host_key_binding_hash.clone(),
+                        nonce: "00112233445566778899aabbccddee45".into(),
+                        issued_at: now_unix(),
+                    },
+                    &h1_seed,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+        "revoked HIA1 must stop credential issuance: {value}"
+    );
+    let response = client
+        .get(format!(
+            "{}/person-control-states/{person_a}?nonce=pcs-read-after-hia-revoke",
+            fixture.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "PCS read after HIA revoke: {value}"
+    );
+    let attested: AttestedPersonControlState = serde_json::from_value(value).unwrap();
+    let state_after_revoke = verify_attested_person_control_state(
+        &attested,
+        &trust_root,
+        person_a,
+        "pcs-read-after-hia-revoke",
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(state_after_revoke.epoch, 2);
+    assert_eq!(state_after_revoke.active_host, host_a1);
 }

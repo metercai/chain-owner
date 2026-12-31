@@ -8,6 +8,7 @@ use chain_sdk::did_sdk::host::{
     HostIdentityAnchor, HostIdentityStatus, HostIdentityStatusKind, HostKeyBinding,
     PrincipalHostBinding,
 };
+use chain_sdk::did_sdk::person_control::PersonActiveHost;
 use chain_sdk::{AnchorRecord, AnchorSubject, AnchorType, ServiceKind};
 
 use crate::state::State;
@@ -129,6 +130,66 @@ pub struct CurrentHostAnchor {
     pub record: AnchorRecord,
     /// Parsed HostIdentityAnchor public payload.
     pub body: HostIdentityAnchor,
+}
+
+/// Validate that one exact Person current Host reference still has active Host-level evidence.
+///
+/// The PersonControlState stores exactly `host_id`, `host_key_binding_hash` and `hia_id`. This
+/// check re-opens that exact HIA record (never "the latest HIA for this Host") and verifies the
+/// Host proof, HostKeyBinding self-signature, subject, hash and current validity window.
+pub fn validate_active_host_evidence(
+    state: &State,
+    host: &PersonActiveHost,
+    now: u64,
+) -> Result<(), String> {
+    host.validate()
+        .map_err(|error| format!("invalid active-host authority: {error}"))?;
+    let record = state
+        .anchors
+        .get(&host.hia_id)
+        .ok_or_else(|| "Person active Host has no HostIdentityAnchor record".to_string())?;
+    if record.anchor_type != AnchorType::HostIdentityAnchor {
+        return Err("Person active Host HIA id does not name a HostIdentityAnchor".into());
+    }
+    if record.revoked {
+        return Err("Person active Host HostIdentityAnchor is revoked".into());
+    }
+    match record.subject.as_ref() {
+        Some(AnchorSubject::Host(subject)) if subject == &host.host_id => {}
+        _ => {
+            return Err(
+                "HostIdentityAnchor subject does not match the Person active HostID".into(),
+            );
+        }
+    }
+    let public_payload = record
+        .public_payload
+        .clone()
+        .ok_or_else(|| "HostIdentityAnchor record has no public payload".to_string())?;
+    let anchor: HostIdentityAnchor = serde_json::from_value(public_payload)
+        .map_err(|error| format!("invalid HostIdentityAnchor public payload: {error}"))?;
+    let binding = &anchor.claim.host_key_binding;
+    if binding.host_id != host.host_id {
+        return Err("HostIdentityAnchor HostID does not match the Person active HostID".into());
+    }
+    if binding.binding_hash() != host.host_key_binding_hash {
+        return Err(
+            "HostIdentityAnchor HostKeyBinding hash does not match the Person active Host".into(),
+        );
+    }
+    anchor
+        .verify_host_proof()
+        .map_err(|error| format!("HostIdentityAnchor Host proof is invalid: {error}"))?;
+    binding
+        .verify_self()
+        .map_err(|error| format!("HostKeyBinding self-signature is invalid: {error}"))?;
+    if !binding.is_valid_at(now) {
+        return Err("HostIdentityAnchor HostKeyBinding is not active at this time".into());
+    }
+    if record.valid_until != 0 && now >= record.valid_until {
+        return Err("HostIdentityAnchor record is expired".into());
+    }
+    Ok(())
 }
 
 /// Find the current HostIdentityAnchor for `host_id`.

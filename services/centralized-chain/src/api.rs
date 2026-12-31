@@ -9,7 +9,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, OriginalUri, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chain_owner_sdk::governance::{build_participant_record, validate_delegated_anchor};
 use chain_owner_sdk::person_provider;
@@ -31,6 +31,14 @@ use chain_sdk::did_sdk::host::{
     HostExecutionProof, HostIdentityAnchor, HostIdentityStatusKind, HostIdentityStatusProof,
     HostRef, PrincipalHostBinding, accept_principal_host_binding, issue_principal_host_binding,
 };
+use chain_sdk::did_sdk::person_control::{
+    AttestedHostCurrentCredential, AttestedHostOperationVerification, AttestedPersonControlState,
+    AttestedRecoveryTransitionReceipt, BackupHeadAnchor,
+    HOST_CURRENT_CREDENTIAL_ATTESTATION_DOMAIN, HOST_OPERATION_VERIFICATION_ATTESTATION_DOMAIN,
+    HostCurrentCredential, HostCurrentCredentialRequest, HostOperation, HostOperationVerification,
+    InitialRegistration, PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+    RECOVERY_TRANSITION_RECEIPT_ATTESTATION_DOMAIN, RecoveryTransition,
+};
 use chain_sdk::did_sdk::{
     DidSdkError, ProviderAuthorityProof, SERVICE_IDENTITY_BINDING_ISSUE_PURPOSE,
     SERVICE_IDENTITY_BINDING_PROFILE, ServiceIdentityBinding, ServiceIdentityBindingClaims,
@@ -41,7 +49,7 @@ use chain_sdk::{
     AnchorProof, AnchorRecord, AnchorSubject, AnchorType, AttestedAnchor,
     AttestedServiceHostBinding, DidRecord, EventData, ParticipantRecord,
     ServiceHostBindingEvidence, ServiceIdentity, ServiceIdentityState, ServiceKind, ServiceRole,
-    ServiceRoleBinding, verify_did_key_signature,
+    ServiceRoleBinding, verify_did_key_signature, verify_service_did_web_method,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -236,6 +244,24 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/person-providers/{provider_id}/default",
             post(set_default_person_provider),
         )
+        .route(
+            "/person-control-states",
+            post(register_person_control_state),
+        )
+        .route(
+            "/person-control-states/{person_id}",
+            get(get_person_control_state),
+        )
+        .route(
+            "/person-control-states/{person_id}/recovery-transitions",
+            post(submit_recovery_transition),
+        )
+        .route("/backup-heads/{backup_set_id}", put(anchor_backup_head))
+        .route(
+            "/host-current-credentials",
+            post(issue_host_current_credential),
+        )
+        .route("/host-operations/verify", post(verify_host_operation))
         .route("/dids/{did}", get(get_did))
         .route("/dids", post(create_did))
         .route("/dids/{did}/update", post(update_did))
@@ -677,6 +703,367 @@ fn event(
         block_number: Some(0),
         payload,
     }
+}
+
+// ===== PersonControlState, recovery, heads and current-host checks =====
+
+async fn synthetic_chain_owner_actor(state: &Arc<AppState>) -> Result<Actor, ApiError> {
+    let snapshot = state.snapshot().await;
+    let root = snapshot
+        .participants
+        .values()
+        .find(|participant| {
+            participant.active
+                && participant.chain_role == ChainRole::ChainOwner
+                && participant.operator == state.config.service.root_controller
+        })
+        .cloned()
+        .ok_or_else(|| ApiError::internal("chain-owner root participant is missing"))?;
+    Ok(Actor {
+        participant: root,
+        request: None,
+    })
+}
+
+async fn resolve_active_provider_public_key(
+    state: &Arc<AppState>,
+    provider_id: &str,
+    now: u64,
+) -> Result<[u8; 32], ApiError> {
+    let provider = {
+        let snapshot = state.snapshot().await;
+        let provider = snapshot
+            .person_providers
+            .get(provider_id)
+            .cloned()
+            .ok_or_else(|| {
+                ApiError::not_found(
+                    "PERSON_PROVIDER_NOT_FOUND",
+                    format!("person provider {provider_id} not found"),
+                )
+            })?;
+        if !provider.is_active_at(now) {
+            return Err(ApiError::conflict(
+                "PERSON_PROVIDER_NOT_ACTIVE",
+                format!("person provider {provider_id} is not active"),
+            ));
+        }
+        provider
+    };
+    let document = state
+        .controller_resolver
+        .resolve_document(&provider.service_id)
+        .await
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PERSON_PROVIDER_RESOLUTION_FAILED",
+                format!("could not resolve provider signing identity: {error}"),
+            )
+        })?;
+    let method = verify_service_did_web_method(
+        &document,
+        &provider.service_id,
+        &provider.verification_method,
+        ServiceRole::Issuer,
+    )
+    .map_err(|error| {
+        ApiError::unprocessable("INVALID_PERSON_PROVIDER_SIGNING_KEY", error.to_string())
+    })?;
+    method.public_key_bytes.as_slice().try_into().map_err(|_| {
+        ApiError::unprocessable(
+            "INVALID_PERSON_PROVIDER_SIGNING_KEY",
+            "provider verification method is not a 32-byte Ed25519 key",
+        )
+    })
+}
+
+/// `GET /person-control-states/{person_id}?nonce=...` — attested authority/head read.
+async fn get_person_control_state(
+    State(state): ApiState,
+    Path(person_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<AttestedPersonControlState>, ApiError> {
+    let nonce = attestation_nonce(&query)?;
+    let signer = require_attestation(&state)?;
+    let snapshot = state.snapshot().await;
+    let state_record = snapshot
+        .person_control_states
+        .get(&person_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "PERSON_CONTROL_STATE_NOT_FOUND",
+                format!("no PersonControlState for {person_id}"),
+            )
+        })?;
+    let (state_json, proof) = attest_record(
+        signer,
+        PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+        &nonce,
+        &state_record,
+    )
+    .await?;
+    Ok(Json(AttestedPersonControlState { state_json, proof }))
+}
+
+/// `POST /person-control-states?nonce=...` — Provider-signed epoch-1 registration.
+async fn register_person_control_state(
+    State(state): ApiState,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let nonce = attestation_nonce(&query)?;
+    let signer = require_attestation(&state)?.clone();
+    let registration: InitialRegistration = parse_body(&body)?;
+    let actor = synthetic_chain_owner_actor(&state).await?;
+    let context = transition_context(&state, now_unix());
+    let provider_public_key = resolve_active_provider_public_key(
+        &state,
+        &registration.body.provider_id,
+        context.block_time,
+    )
+    .await?;
+    let person_id = registration.body.person_id.clone();
+    let provider_id = registration.body.provider_id.clone();
+    let command = transition::RegisterPersonControlStateCommand {
+        registration,
+        provider_public_key,
+    };
+    let commit_context = context.clone();
+    let (record, changed) = commit_outcome(
+        &state,
+        &actor,
+        context.block_time,
+        "register_person_control_state",
+        json!({"person_id": person_id, "provider_id": provider_id}),
+        move |state| {
+            let outcome =
+                transition::apply_register_person_control_state(state, &commit_context, command)
+                    .map_err(ApiError::from)?;
+            Ok((outcome.value, outcome.changed))
+        },
+    )
+    .await?;
+    if changed {
+        state.emit(event(
+            "PersonControlStateRegistered",
+            None,
+            None,
+            json!({"person_id": record.person_id, "epoch": record.epoch}),
+        ));
+    }
+    let (state_json, proof) = attest_record(
+        &signer,
+        PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+        &nonce,
+        &record,
+    )
+    .await?;
+    let status = if changed {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(AttestedPersonControlState { state_json, proof }),
+    ))
+}
+
+/// `POST /person-control-states/{person_id}/recovery-transitions`.
+async fn submit_recovery_transition(
+    State(state): ApiState,
+    Path(person_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<AttestedRecoveryTransitionReceipt>, ApiError> {
+    let transition: RecoveryTransition = parse_body(&body)?;
+    if transition.body.person_id != person_id {
+        return Err(ApiError::invalid(
+            "recovery transition body person_id does not match the path",
+        ));
+    }
+    let signer = require_attestation(&state)?.clone();
+    let actor = synthetic_chain_owner_actor(&state).await?;
+    let context = transition_context(&state, now_unix());
+    let nonce = transition.body.nonce.clone();
+    let audit_person_id = person_id.clone();
+    let command = transition::RecoveryTransitionCommand { transition };
+    let commit_context = context.clone();
+    let (outcome, changed) = commit_outcome(
+        &state,
+        &actor,
+        context.block_time,
+        "recovery_transition",
+        json!({"person_id": audit_person_id}),
+        move |state| {
+            let outcome = transition::apply_recovery_transition(state, &commit_context, command)
+                .map_err(ApiError::from)?;
+            Ok((outcome.value, outcome.changed))
+        },
+    )
+    .await?;
+    let (_record, receipt) = outcome;
+    if changed {
+        state.emit(event(
+            "RecoveryTransitionAccepted",
+            None,
+            None,
+            json!({
+                "person_id": receipt.person_id,
+                "epoch": receipt.current_epoch,
+                "transition_digest": receipt.transition_digest,
+            }),
+        ));
+    }
+    let (receipt_json, proof) = attest_record(
+        &signer,
+        RECOVERY_TRANSITION_RECEIPT_ATTESTATION_DOMAIN,
+        &nonce,
+        &receipt,
+    )
+    .await?;
+    Ok(Json(AttestedRecoveryTransitionReceipt {
+        receipt_json,
+        proof,
+    }))
+}
+
+/// `PUT /backup-heads/{backup_set_id}` — current-Host-signed catalog head anchor.
+async fn anchor_backup_head(
+    State(state): ApiState,
+    Path(backup_set_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<AttestedPersonControlState>, ApiError> {
+    let anchor: BackupHeadAnchor = parse_body(&body)?;
+    if anchor.body.backup_set_id != backup_set_id {
+        return Err(ApiError::invalid(
+            "backup head body backup_set_id does not match the path",
+        ));
+    }
+    let signer = require_attestation(&state)?.clone();
+    let actor = synthetic_chain_owner_actor(&state).await?;
+    let context = transition_context(&state, now_unix());
+    let nonce = anchor.body.nonce.clone();
+    let person_id = anchor.body.person_id.clone();
+    let revision = anchor.body.revision;
+    let command = transition::BackupHeadAnchorCommand { anchor };
+    let commit_context = context.clone();
+    let (record, changed) = commit_outcome(
+        &state,
+        &actor,
+        context.block_time,
+        "anchor_backup_head",
+        json!({
+            "person_id": person_id,
+            "backup_set_id": backup_set_id,
+            "revision": revision,
+        }),
+        move |state| {
+            let outcome = transition::apply_backup_head_anchor(state, &commit_context, command)
+                .map_err(ApiError::from)?;
+            Ok((outcome.value, outcome.changed))
+        },
+    )
+    .await?;
+    if changed {
+        state.emit(event(
+            "BackupHeadAnchored",
+            None,
+            None,
+            json!({
+                "person_id": record.person_id,
+                "backup_set_id": record.active_backup_set_id,
+                "revision": revision,
+            }),
+        ));
+    }
+    let (state_json, proof) = attest_record(
+        &signer,
+        PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+        &nonce,
+        &record,
+    )
+    .await?;
+    Ok(Json(AttestedPersonControlState { state_json, proof }))
+}
+
+/// `POST /host-current-credentials` — short-lived credential for ordinary Person operations only.
+async fn issue_host_current_credential(
+    State(state): ApiState,
+    body: Bytes,
+) -> Result<Json<AttestedHostCurrentCredential>, ApiError> {
+    let request: HostCurrentCredentialRequest = parse_body(&body)?;
+    let signer = require_attestation(&state)?.clone();
+    let now = now_unix();
+    let snapshot = state.snapshot().await;
+    let record = snapshot
+        .person_control_states
+        .get(&request.body.person_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "PERSON_CONTROL_STATE_NOT_FOUND",
+                format!("no PersonControlState for {}", request.body.person_id),
+            )
+        })?;
+    request
+        .verify_for_state(&record)
+        .map_err(|error| ApiError::from(transition::map_person_control_error(error)))?;
+    crate::host_identity::validate_active_host_evidence(&snapshot, &record.active_host, now)
+        .map_err(|reason| ApiError::unprocessable("PERSON_HOST_EVIDENCE_INVALID", reason))?;
+    let credential = HostCurrentCredential::issue(&record, now)
+        .map_err(|error| ApiError::from(transition::map_person_control_error(error)))?;
+    let (credential_json, proof) = attest_record(
+        &signer,
+        HOST_CURRENT_CREDENTIAL_ATTESTATION_DOMAIN,
+        &request.body.nonce,
+        &credential,
+    )
+    .await?;
+    Ok(Json(AttestedHostCurrentCredential {
+        credential_json,
+        proof,
+    }))
+}
+
+/// `POST /host-operations/verify` — online current-Host check for a high-risk operation.
+async fn verify_host_operation(
+    State(state): ApiState,
+    body: Bytes,
+) -> Result<Json<AttestedHostOperationVerification>, ApiError> {
+    let operation: HostOperation = parse_body(&body)?;
+    let signer = require_attestation(&state)?.clone();
+    let now = now_unix();
+    let snapshot = state.snapshot().await;
+    let record = snapshot
+        .person_control_states
+        .get(&operation.body.person_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "PERSON_CONTROL_STATE_NOT_FOUND",
+                format!("no PersonControlState for {}", operation.body.person_id),
+            )
+        })?;
+    operation
+        .verify_for_state(&record, now)
+        .map_err(|error| ApiError::from(transition::map_person_control_error(error)))?;
+    crate::host_identity::validate_active_host_evidence(&snapshot, &record.active_host, now)
+        .map_err(|reason| ApiError::unprocessable("PERSON_HOST_EVIDENCE_INVALID", reason))?;
+    let verification = HostOperationVerification::issue(&operation.body, &record)
+        .map_err(|error| ApiError::from(transition::map_person_control_error(error)))?;
+    let (verification_json, proof) = attest_record(
+        &signer,
+        HOST_OPERATION_VERIFICATION_ATTESTATION_DOMAIN,
+        &operation.body.nonce,
+        &verification,
+    )
+    .await?;
+    Ok(Json(AttestedHostOperationVerification {
+        verification_json,
+        proof,
+    }))
 }
 
 // ===== health =====
