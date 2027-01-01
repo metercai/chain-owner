@@ -354,6 +354,15 @@ or new AnchorSubject. It closes the identity and credential loop as follows:
   the previous and current state. Retired Host authority fails currentness. Ordinary operations use a
   short-lived `HostCurrentCredential` paired with a matching HostExecutionProof, never as a bearer token;
   high-risk operations require fresh online chain-owner verification.
+  A Host can host at most one non-deleted Person at a time: initial registration and recovery transitions
+  reject a Host active for another Person, while exact replays of the same Person's registration or last
+  accepted transition remain idempotent and are checked first. A committed transition frees its old Host.
+  Permanent deletion is the typed, current-HostKey-signed and current-recovery-authority-signed
+  `PersonDeletion`; chain-owner verifies the exact current state and Host evidence, requires fresh
+  `issued_at`, removes the `PersonControlState` immediately freeing the Host, and records a durable tombstone
+  and attested `PersonDeletionReceipt`. A tombstoned PersonID cannot be registered, recovered, credentialed,
+  operated or headed again; an exact replay of the accepted deletion returns its receipt, while any other
+  deletion for that Person conflicts. App must migrate or delete the existing Person before binding a new one.
 - **PersonIdentityCredential.** The Provider issues the W3C VC `credential.person-identity/v1`. Its subject has
   `person_id`, `person_authority`, `host_id` and `assurance` (optional `display_name`; extra provider attributes
   allowed). It has top-level `anchor_id` on the existing `IssuedVc` anchor and uses the existing

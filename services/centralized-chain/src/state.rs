@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chain_owner_sdk::governance::business_type_str;
 use chain_owner_sdk::types::{PersonProviderRecord, PersonProviderState, ServiceAuthorityRecord};
-use chain_sdk::did_sdk::person_control::{PersonControlState, RecoveryTransitionReceipt};
+use chain_sdk::did_sdk::person_control::{
+    PersonControlState, PersonDeletion, PersonDeletionReceipt, RecoveryTransitionReceipt,
+};
 use chain_sdk::{
     AnchorRecord, AnchorSubject, AnchorType, BusinessType, ChainRole, DidRecord, ParticipantRecord,
     ServiceIdentity, ServiceRoleBinding,
@@ -21,6 +23,59 @@ pub struct AnchorIdempotencyRecord {
     pub anchor_id: String,
     /// Hash of the canonical effective create request.
     pub request_fingerprint: String,
+}
+
+/// Durable proof that one Person was permanently deleted and its Host freed.
+///
+/// The tombstone is part of the canonical state and snapshots. It stores the exact accepted
+/// signed deletion, the previous recovery authority needed to re-verify its signatures and the
+/// durable deletion receipt. An exact replay returns the receipt; any other deletion conflicts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonDeletionTombstone {
+    /// PersonID permanently deleted.
+    pub person_id: String,
+    /// Exact accepted signed deletion.
+    pub deletion: PersonDeletion,
+    /// Previous recovery authority (R0/Rn) that co-signed the deletion.
+    pub previous_recovery_authority: String,
+    /// Durable chain-owner receipt returned on acceptance and exact replay.
+    pub receipt: PersonDeletionReceipt,
+}
+
+impl PersonDeletionTombstone {
+    /// Validate tombstone shape, exact receipt binding and both stored signatures.
+    pub fn validate(&self) -> Result<(), String> {
+        self.receipt
+            .validate()
+            .map_err(|error| format!("deletion receipt: {error}"))?;
+        self.deletion
+            .body
+            .validate()
+            .map_err(|error| format!("deletion body: {error}"))?;
+        if self.person_id != self.deletion.body.person_id
+            || self.person_id != self.receipt.person_id
+        {
+            return Err("tombstone person_id does not match its deletion and receipt".into());
+        }
+        if self.deletion.body.previous_epoch != self.receipt.previous_epoch
+            || self.deletion.body.previous_state_digest != self.receipt.previous_state_digest
+        {
+            return Err(
+                "tombstone deletion does not match its receipt epoch or state digest".into(),
+            );
+        }
+        let digest = self
+            .deletion
+            .deletion_digest()
+            .map_err(|error| format!("deletion digest: {error}"))?;
+        if digest != self.receipt.deletion_digest {
+            return Err("tombstone deletion digest does not match its receipt".into());
+        }
+        self.deletion
+            .verify_signatures(&self.receipt.host_id, &self.previous_recovery_authority)
+            .map_err(|error| format!("deletion signatures: {error}"))?;
+        Ok(())
+    }
 }
 
 /// Chain-owner issued HostBinding authority record.
@@ -95,6 +150,13 @@ pub struct State {
     /// Latest accepted recovery receipt per Person (for exact replay responses only).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_recovery_receipts: BTreeMap<String, RecoveryTransitionReceipt>,
+    /// Permanent Person tombstones keyed by PersonID.
+    ///
+    /// A tombstoned PersonID has no `PersonControlState`; its previous Host is free. The map is
+    /// part of the canonical state so snapshots, restores and the state hash preserve deletion
+    /// proof and prevent resurrection.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub person_deletion_tombstones: BTreeMap<String, PersonDeletionTombstone>,
     /// Optional versioned issuance-policy registry plus per-anchor-type active
     /// bindings. `None` comes from pre-policy state and means the built-in v1
     /// defaults. The field is deliberately omitted from the canonical state
@@ -205,6 +267,18 @@ impl State {
         self.did_participant.get(did).copied()
     }
 
+    /// PersonID of the non-deleted Person currently occupying `host_id`, if any.
+    ///
+    /// Deleted Persons have no `PersonControlState`; their tombstones deliberately do not occupy
+    /// a Host. Callers must treat `Some(other_person)` as a conflict before assigning `host_id`.
+    #[must_use]
+    pub fn active_host_occupant(&self, host_id: &str) -> Option<&str> {
+        self.person_control_states
+            .values()
+            .find(|state| state.active_host.host_id == host_id)
+            .map(|state| state.person_id.as_str())
+    }
+
     /// Whether an operator is bound.
     pub fn operator_bound(&self, operator: &str) -> Option<u32> {
         self.account_participant.get(operator).copied()
@@ -276,6 +350,11 @@ impl State {
             value["last_recovery_receipts"] = serde_json::to_value(&self.last_recovery_receipts)
                 .unwrap_or(serde_json::Value::Null);
         }
+        if !self.person_deletion_tombstones.is_empty() {
+            value["person_deletion_tombstones"] =
+                serde_json::to_value(&self.person_deletion_tombstones)
+                    .unwrap_or(serde_json::Value::Null);
+        }
         if let Some(issuance_policies) = &self.issuance_policies {
             value["issuance_policies"] =
                 serde_json::to_value(issuance_policies).unwrap_or(serde_json::Value::Null);
@@ -338,6 +417,35 @@ impl State {
                     "recovery receipt for {person_id} does not match the current PersonControlState"
                 ));
             }
+        }
+        // One Host can host at most one non-deleted Person at a time. This is derived from the
+        // active states (and therefore already covered by the canonical state hash).
+        let mut host_occupants: BTreeMap<&str, &str> = BTreeMap::new();
+        for (person_id, state) in &self.person_control_states {
+            if let Some(previous) =
+                host_occupants.insert(&state.active_host.host_id, person_id.as_str())
+            {
+                return Err(format!(
+                    "Host {} is occupied by both {previous} and {person_id}",
+                    state.active_host.host_id
+                ));
+            }
+        }
+        for (person_id, tombstone) in &self.person_deletion_tombstones {
+            if tombstone.person_id != *person_id {
+                return Err(format!(
+                    "Person deletion tombstone map key {person_id} does not match record person_id {}",
+                    tombstone.person_id
+                ));
+            }
+            if self.person_control_states.contains_key(person_id) {
+                return Err(format!(
+                    "Person {person_id} is both tombstoned and has an active PersonControlState"
+                ));
+            }
+            tombstone
+                .validate()
+                .map_err(|error| format!("Person deletion tombstone for {person_id}: {error}"))?;
         }
         if let Some(policies) = &self.issuance_policies {
             crate::issuance_policy::validate_issuance_policy_state(policies)

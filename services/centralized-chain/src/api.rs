@@ -33,10 +33,11 @@ use chain_sdk::did_sdk::host::{
 };
 use chain_sdk::did_sdk::person_control::{
     AttestedHostCurrentCredential, AttestedHostOperationVerification, AttestedPersonControlState,
-    AttestedRecoveryTransitionReceipt, BackupHeadAnchor,
+    AttestedPersonDeletionReceipt, AttestedRecoveryTransitionReceipt, BackupHeadAnchor,
     HOST_CURRENT_CREDENTIAL_ATTESTATION_DOMAIN, HOST_OPERATION_VERIFICATION_ATTESTATION_DOMAIN,
     HostCurrentCredential, HostCurrentCredentialRequest, HostOperation, HostOperationVerification,
     InitialRegistration, PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+    PERSON_DELETION_RECEIPT_ATTESTATION_DOMAIN, PersonDeletion,
     RECOVERY_TRANSITION_RECEIPT_ATTESTATION_DOMAIN, RecoveryTransition,
 };
 use chain_sdk::did_sdk::{
@@ -255,6 +256,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/person-control-states/{person_id}/recovery-transitions",
             post(submit_recovery_transition),
+        )
+        .route(
+            "/person-control-states/{person_id}/deletions",
+            post(delete_person_control_state),
         )
         .route("/backup-heads/{backup_set_id}", put(anchor_backup_head))
         .route(
@@ -707,6 +712,14 @@ fn event(
 
 // ===== PersonControlState, recovery, heads and current-host checks =====
 
+fn deleted_person_error(person_id: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::GONE,
+        "PERSON_CONTROL_STATE_DELETED",
+        format!("Person {person_id} was permanently deleted"),
+    )
+}
+
 async fn synthetic_chain_owner_actor(state: &Arc<AppState>) -> Result<Actor, ApiError> {
     let snapshot = state.snapshot().await;
     let root = snapshot
@@ -787,6 +800,9 @@ async fn get_person_control_state(
     let nonce = attestation_nonce(&query)?;
     let signer = require_attestation(&state)?;
     let snapshot = state.snapshot().await;
+    if snapshot.person_deletion_tombstones.contains_key(&person_id) {
+        return Err(deleted_person_error(&person_id));
+    }
     let state_record = snapshot
         .person_control_states
         .get(&person_id)
@@ -929,6 +945,77 @@ async fn submit_recovery_transition(
     }))
 }
 
+/// `POST /person-control-states/{person_id}/deletions?nonce=...` — permanent Person deletion.
+///
+/// The current HostKey and current recovery authority must both sign the exact current state.
+/// The response receipt is attested under the query nonce. An exact replay of the accepted signed
+/// deletion returns the stored receipt and is not subject to the first-acceptance freshness
+/// window; a different deletion for the same Person conflicts.
+async fn delete_person_control_state(
+    State(state): ApiState,
+    Path(person_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Json<AttestedPersonDeletionReceipt>, ApiError> {
+    let nonce = attestation_nonce(&query)?;
+    let deletion: PersonDeletion = parse_body(&body)?;
+    if deletion.body.person_id != person_id {
+        return Err(ApiError::invalid(
+            "deletion body person_id does not match the path",
+        ));
+    }
+    let signer = require_attestation(&state)?.clone();
+    let actor = synthetic_chain_owner_actor(&state).await?;
+    let context = transition_context(&state, now_unix());
+    let audit_person_id = person_id.clone();
+    let deletion_digest = deletion
+        .deletion_digest()
+        .map_err(|error| ApiError::from(transition::map_person_control_error(error)))?;
+    let command = transition::PersonDeletionCommand { deletion };
+    let commit_context = context.clone();
+    let (receipt, changed) = commit_outcome(
+        &state,
+        &actor,
+        context.block_time,
+        "delete_person_control_state",
+        json!({
+            "person_id": audit_person_id,
+            "deletion_digest": deletion_digest,
+        }),
+        move |state| {
+            let outcome = transition::apply_person_deletion(state, &commit_context, command)
+                .map_err(ApiError::from)?;
+            Ok((outcome.value, outcome.changed))
+        },
+    )
+    .await?;
+    if changed {
+        state.emit(event(
+            "PersonControlStateDeleted",
+            None,
+            None,
+            json!({
+                "person_id": receipt.person_id,
+                "host_id": receipt.host_id,
+                "previous_epoch": receipt.previous_epoch,
+                "retired_at": receipt.retired_at,
+                "deletion_digest": receipt.deletion_digest,
+            }),
+        ));
+    }
+    let (receipt_json, proof) = attest_record(
+        &signer,
+        PERSON_DELETION_RECEIPT_ATTESTATION_DOMAIN,
+        &nonce,
+        &receipt,
+    )
+    .await?;
+    Ok(Json(AttestedPersonDeletionReceipt {
+        receipt_json,
+        proof,
+    }))
+}
+
 /// `PUT /backup-heads/{backup_set_id}` — current-Host-signed catalog head anchor.
 async fn anchor_backup_head(
     State(state): ApiState,
@@ -997,6 +1084,12 @@ async fn issue_host_current_credential(
     let signer = require_attestation(&state)?.clone();
     let now = now_unix();
     let snapshot = state.snapshot().await;
+    if snapshot
+        .person_deletion_tombstones
+        .contains_key(&request.body.person_id)
+    {
+        return Err(deleted_person_error(&request.body.person_id));
+    }
     let record = snapshot
         .person_control_states
         .get(&request.body.person_id)
@@ -1036,6 +1129,12 @@ async fn verify_host_operation(
     let signer = require_attestation(&state)?.clone();
     let now = now_unix();
     let snapshot = state.snapshot().await;
+    if snapshot
+        .person_deletion_tombstones
+        .contains_key(&operation.body.person_id)
+    {
+        return Err(deleted_person_error(&operation.body.person_id));
+    }
     let record = snapshot
         .person_control_states
         .get(&operation.body.person_id)

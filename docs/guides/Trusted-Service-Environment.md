@@ -287,6 +287,13 @@ Host roots 经 `AnchorVerifier` 验证 → Gateway 签发并内联交付 EmailBi
   并证明绑定前后状态的 receipt。已退休 Host 权威无法通过当前性验证。普通操作使用短期
   `HostCurrentCredential` 加匹配 HostExecutionProof，不能当作 bearer token；高风险操作必须在线向
   chain-owner 验证。
+  同一 Host 同一时间至多承载一个未删除 Person：初始登记与恢复转换都拒绝已被另一个 Person 占用的
+  Host，而同一 Person 登记或最后一次已接受转换的精确重放仍幂等，并在占用检查之前判定。转换提交后
+  释放旧 Host。永久删除是当前 HostKey 与当前 recovery authority 分别签名的类型化 `PersonDeletion`；
+  chain-owner 验证精确当前状态与 Host 证据、要求 `issued_at` 时效，移除 `PersonControlState` 立即
+  释放 Host，并记录持久 tombstone 与链主证明的 `PersonDeletionReceipt`。被 tombstone 的 PersonID
+  不得再次登记、恢复、获取凭证、执行高风险操作或写 head；已接受删除的精确重放返回其回执，该 Person
+  的任何其他删除都冲突。App 在绑定新 Person 前必须先迁移或删除其 Host 上已有的 Person。
 - **PersonIdentityCredential。** Provider 签发 W3C VC `credential.person-identity/v1`，subject 含 `person_id`、
   `person_authority`、`host_id`、`assurance`（可选 `display_name`，允许额外 Provider 属性）。它用顶层 `anchor_id`
   指向已有的 `IssuedVc` anchor，使用已有的 `anchor_payload_hash`，不引入新 AnchorType。同一 Person 可有多张独立验证的

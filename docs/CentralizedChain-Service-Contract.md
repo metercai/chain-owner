@@ -422,19 +422,74 @@ Registry state is in `state.person_providers`, part of the canonical state hash,
 audit. State invariants require map-key/record-id equality, `revision >= 1`, a nonzero validity
 window, at most one default flag and a default record whose state is active.
 
+### 4.7 PersonControlState, recovery and deletion (v0.9)
+
+The chain-owner service holds one attested `PersonControlState` per non-deleted Person in
+`state.person_control_states`, keyed by PersonID, plus the latest accepted recovery receipt per
+Person in `state.last_recovery_receipts`. The did-sdk contract defines the signed objects, domains
+and verification helpers; the routes are the same authority boundary as §4.5 nonce-attested
+evidence.
+
+- `POST /person-control-states?nonce=` accepts a Provider-signed `InitialRegistration` (H0
+  acceptance plus Provider signature), validates the current HostIdentityAnchor/HostKeyBinding
+  evidence and the active Provider, and creates epoch 1. Exact replay of the same registration
+  for an existing Person is 200 and does not rewrite the state. A different registration for an
+  existing Person is 409 `PERSON_CONTROL_STATE_ALREADY_EXISTS`. A Host that is already
+  `active_host.host_id` of another non-deleted Person is 409 `PERSON_CONTROL_HOST_OCCUPIED`.
+- `GET /person-control-states/{person_id}?nonce=` returns the attested current state.
+  `POST /person-control-states/{person_id}/recovery-transitions` accepts an R0-signed,
+  H1-accepted, R1-proof-of-possession `RecoveryTransition`, validates the exact previous
+  epoch/state digest, new Host HIA evidence, target-Host exclusivity and all three signatures, and
+  atomically replaces the state while freeing its old Host. Exact replay of the last accepted
+  transition returns its stored, freshly attested receipt; a different transition for an
+  already-consumed epoch conflicts. Transitions to a Host active for another Person are 409
+  `PERSON_CONTROL_HOST_OCCUPIED`.
+- `POST /person-control-states/{person_id}/deletions?nonce=` accepts the typed `PersonDeletion`
+  signed by the current HostKey and current recovery authority under distinct deletion domains.
+  The service requires the exact current person/epoch/state digest, fresh `issued_at` (within
+  ±300 seconds at first acceptance) and current Host-level evidence, then atomically removes the
+  `PersonControlState` (freeing its Host), removes its recovery receipt and writes
+  `state.person_deletion_tombstones[person_id] = { person_id, deletion,
+  previous_recovery_authority, receipt }`. The response is an attested
+  `AttestedPersonDeletionReceipt` whose proof uses the query nonce and whose receipt contains
+  `person_id`, `previous_epoch`, `previous_state_digest`, `host_id`, `retired_at` and
+  `deletion_digest`. An exact replay of the stored signed deletion returns the stored receipt with
+  200 (the query nonce may differ); a different deletion for a tombstoned Person is 409
+  `PERSON_CONTROL_STATE_DELETED`. Bad signatures are 401, stale `issued_at` is 401
+  `PERSON_DELETION_STALE`, and a wrong epoch/state digest is 409 `PERSON_DELETION_CONFLICT`.
+- Re-registration of a tombstoned PersonID is 409 `PERSON_CONTROL_STATE_DELETED`; PCS reads,
+  recovery transitions, credential issuance, host-operation verification and backup-head anchors
+  for it are 410 Gone with the same code. A missing non-deleted state is 404
+  `PERSON_CONTROL_STATE_NOT_FOUND`.
+- `PUT /backup-heads/{backup_set_id}`, `POST /host-current-credentials` and
+  `POST /host-operations/verify` require the current attested Host/HIA/HostKeyBinding evidence;
+  retired Hosts fail currentness. All state changes run under the single state write lock with
+  candidate-state commit, audit and event handling.
+
+One Host MUST have at most one active Person. Occupancy is derived from all non-deleted
+`person_control_states`; tombstones do not occupy Hosts, so both migration and deletion free a
+Host for immediate reuse. Exact registration/transition/deletion replays are evaluated before
+occupancy or freshness rules that would otherwise reject them. `state.person_deletion_tombstones`
+is part of the canonical state hash and snapshots/restores; state invariants reject duplicate Host
+occupancy, malformed tombstones, and any PersonID that is simultaneously active and tombstoned.
+
 ## 5. State, snapshots and limits
 
 The in-memory state includes participants and indexes, anchors, anchor types/business types,
 idempotency records, service authorities, service identities, role-binding history,
-`host_bindings`, `person_providers`, and replay ledgers (`consumed_request_nonces`,
+`host_bindings`, `person_providers`, `person_control_states`, `last_recovery_receipts`,
+`person_deletion_tombstones`, and replay ledgers (`consumed_request_nonces`,
 `consumed_governance_proofs`, `consumed_service_binding_ids`). `state_hash` is `sha256:<hex>` over the canonical JSON of the
 full state, including those ledgers. Successful writes update state and audit in one SQLite
 transaction; events are emitted best-effort after commit. Startup verifies state hash, full
 audit chain/head and invariants. Replay ledgers are part of the state hash and snapshots; only a
 successfully committed write consumes a nonce, proof fingerprint or binding id.
-`person_providers` is omitted from the canonical JSON while empty, so hashes of pre-v0.9 states
-without providers are unchanged; the snapshot manifest version remains `chain-owner-snapshot/3`
-and its state JSON carries the optional field.
+`person_providers` and `person_deletion_tombstones` are omitted from the canonical JSON while
+empty, so hashes of pre-v0.9 states without them are unchanged; the snapshot manifest version
+remains `chain-owner-snapshot/3` and its state JSON carries the optional fields. Tombstones and
+the resulting active-Host occupancy survive snapshot/restore; a restore is rejected by
+`validate_invariants` if it would place two non-deleted Persons on one Host or an active Person
+and its tombstone at the same time.
 
 Snapshot manifest version is `chain-owner-snapshot/3`; the signature covers
 `ChainOwnerSnapshot-v3\n` plus canonical manifest JSON. `/snapshot` requires the signer and

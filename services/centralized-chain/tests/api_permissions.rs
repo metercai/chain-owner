@@ -33,14 +33,16 @@ use chain_sdk::did_sdk::host::{
 };
 use chain_sdk::did_sdk::person_control::{
     AttestedHostCurrentCredential, AttestedHostOperationVerification, AttestedPersonControlState,
-    AttestedRecoveryTransitionReceipt, BackupHeadAnchor, BackupHeadAnchorBody,
-    HostCurrentCredentialRequest, HostCurrentCredentialRequestBody, HostOperation,
-    HostOperationBody, InitialRegistration, InitialRegistrationBody, PersonActiveHost,
-    RECOVERY_TRANSITION_HOST_KEY_DOMAIN, RECOVERY_TRANSITION_OLD_RECOVERY_AUTHORITY_DOMAIN,
+    AttestedPersonDeletionReceipt, AttestedRecoveryTransitionReceipt, BackupHeadAnchor,
+    BackupHeadAnchorBody, HostCurrentCredentialRequest, HostCurrentCredentialRequestBody,
+    HostOperation, HostOperationBody, InitialRegistration, InitialRegistrationBody,
+    PERSON_DELETION_MAX_AGE_SECS, PersonActiveHost, PersonControlState, PersonDeletion,
+    PersonDeletionBody, RECOVERY_TRANSITION_HOST_KEY_DOMAIN,
+    RECOVERY_TRANSITION_OLD_RECOVERY_AUTHORITY_DOMAIN,
     RECOVERY_TRANSITION_RECOVERY_AUTHORITY_DOMAIN, RecoveryTransition, RecoveryTransitionBody,
     sign_object, verify_attested_host_current_credential,
     verify_attested_host_operation_verification, verify_attested_person_control_state,
-    verify_attested_recovery_transition_receipt,
+    verify_attested_person_deletion_receipt, verify_attested_recovery_transition_receipt,
 };
 #[cfg(feature = "test-host-provider")]
 use chain_sdk::did_sdk::{
@@ -5670,6 +5672,24 @@ fn pc_transition(
     }
 }
 
+fn pc_deletion_body(state: &PersonControlState, nonce: &str, issued_at: u64) -> PersonDeletionBody {
+    PersonDeletionBody {
+        person_id: state.person_id.clone(),
+        previous_epoch: state.epoch,
+        previous_state_digest: state.state_digest.clone(),
+        nonce: nonce.into(),
+        issued_at,
+    }
+}
+
+fn pc_deletion(
+    body: PersonDeletionBody,
+    host_seed: &[u8; 32],
+    recovery_seed: &[u8; 32],
+) -> PersonDeletion {
+    PersonDeletion::sign(body, host_seed, recovery_seed).unwrap()
+}
+
 #[tokio::test]
 async fn person_control_state_one_host_end_to_end() {
     let fixture = fixture().await;
@@ -5756,6 +5776,10 @@ async fn person_control_state_one_host_end_to_end() {
     let a0_b_did = did_key_for_seed(&a0_b_seed);
     let r0_b_seed = [0xb2u8; 32];
     let r0_b_did = did_key_for_seed(&r0_b_seed);
+    let a1_b_seed = [0xa3u8; 32];
+    let a1_b_did = did_key_for_seed(&a1_b_seed);
+    let r1_b_seed = [0xb3u8; 32];
+    let r1_b_did = did_key_for_seed(&r1_b_seed);
     let person_a = "person:00112233445566778899aabbccddeeff";
     let person_b = "person:ffeeddccbbaa99887766554433221100";
     let host_a0 = pc_active_host(&h0_hkb, &hia0, &a0_did);
@@ -5907,7 +5931,7 @@ async fn person_control_state_one_host_end_to_end() {
         "bad HIA evidence: {value}"
     );
 
-    // Person B shares H0/HIA0 but has its own Person/recovery authority.
+    // Person B cannot register on H0 while A is active there, even with valid H0/R0 evidence.
     let body_b = InitialRegistrationBody {
         provider_id: provider_service.into(),
         person_id: person_b.into(),
@@ -5928,18 +5952,10 @@ async fn person_control_state_one_host_end_to_end() {
     let (status, value) = pc_read_json(response).await;
     assert_eq!(
         status,
-        reqwest::StatusCode::CREATED,
-        "registration B failed: {value}"
+        reqwest::StatusCode::CONFLICT,
+        "second Person on occupied Host must conflict: {value}"
     );
-    let attested: AttestedPersonControlState = serde_json::from_value(value).unwrap();
-    let state_b = verify_attested_person_control_state(
-        &attested,
-        &trust_root,
-        person_b,
-        "pcs-registration-b",
-        now_unix(),
-    )
-    .unwrap();
+    assert_eq!(value["code"], "PERSON_CONTROL_HOST_OCCUPIED");
 
     let response = client
         .get(format!(
@@ -6408,6 +6424,88 @@ async fn person_control_state_one_host_end_to_end() {
         "stale transition expected conflict: {value}"
     );
 
+    // A's commit freed H0, so B can now register there with the same H0/R0 evidence.
+    let response = client
+        .post(format!(
+            "{}/person-control-states?nonce=pcs-registration-b",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&registration_b).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "registration B on freed H0 failed: {value}"
+    );
+    let attested: AttestedPersonControlState = serde_json::from_value(value).unwrap();
+    let state_b = verify_attested_person_control_state(
+        &attested,
+        &trust_root,
+        person_b,
+        "pcs-registration-b",
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(state_b.active_host, host_b0);
+
+    // B cannot migrate onto H1 while A is active there. A valid R0/H1/R1 signature set is not
+    // enough: Host occupancy is part of the transition.
+    let mut occupied_target = host_a1.clone();
+    occupied_target.person_authority = a1_b_did.clone();
+    let occupied_transition_body = RecoveryTransitionBody {
+        person_id: person_b.into(),
+        previous_epoch: state_b.epoch,
+        previous_state_digest: state_b.state_digest.clone(),
+        new_active_host: occupied_target.clone(),
+        new_recovery_authority: r1_b_did.clone(),
+        nonce: "00112233445566778899aabbccddee24".into(),
+        issued_at: now_unix(),
+    };
+    let occupied_transition =
+        pc_transition(occupied_transition_body, &r0_b_seed, &h1_seed, &r1_b_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_b}/recovery-transitions",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&occupied_transition).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "transition onto occupied Host must conflict: {value}"
+    );
+    assert_eq!(value["code"], "PERSON_CONTROL_HOST_OCCUPIED");
+
+    // Replaying A's last accepted transition remains idempotent: H1 is its own current Host (the
+    // occupancy check must not treat that as a conflict), and H0 is now reused by B.
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_a}/recovery-transitions",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&transition).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "transition replay after Host reuse failed: {value}"
+    );
+    let attested_receipt: AttestedRecoveryTransitionReceipt =
+        serde_json::from_value(value).unwrap();
+    let replayed_after_reuse =
+        verify_attested_recovery_transition_receipt(&attested_receipt, &trust_root).unwrap();
+    assert_eq!(replayed_after_reuse, receipt);
+
     // Existing PCS cannot be overwritten by replaying initial enrollment.
     let response = client
         .post(format!(
@@ -6626,7 +6724,8 @@ async fn person_control_state_one_host_end_to_end() {
     assert_eq!(state_a3.state_digest, state_a2.state_digest);
     assert_eq!(state_a3.epoch, 2);
 
-    // Person B still uses shared H0/HIA0 for credentials, head anchors and high-risk verification.
+    // Person B uses H0/HIA0 after A's transition freed it, for credentials, head anchors and
+    // high-risk verification.
     let credential_body_b = HostCurrentCredentialRequestBody {
         person_id: person_b.into(),
         host_id: state_b.active_host.host_id.clone(),
@@ -6705,6 +6804,530 @@ async fn person_control_state_one_host_end_to_end() {
         reqwest::StatusCode::OK,
         "B head anchor failed after A switch: {value}"
     );
+
+    // Deleting B requires the current HostKey (H0) and current R0. Wrong, stale and
+    // mismatched-state attempts fail without freeing H0.
+    let before_deletion_snapshot: Value = client
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        before_deletion_snapshot["state"]["person_deletion_tombstones"].is_null(),
+        "tombstones must be absent before deletion"
+    );
+    let deletion_nonce = "00112233445566778899aabbccddee70";
+    let deletion_body = pc_deletion_body(&state_b, deletion_nonce, now_unix());
+
+    let wrong_host_deletion = pc_deletion(deletion_body.clone(), &h1_seed, &r0_b_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_b}/deletions?nonce={deletion_nonce}",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&wrong_host_deletion).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "wrong deletion HostKey expected: {value}"
+    );
+
+    let wrong_recovery_deletion = pc_deletion(deletion_body.clone(), &h0_seed, &r1_b_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_b}/deletions?nonce={deletion_nonce}",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&wrong_recovery_deletion).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "wrong deletion recovery authority expected: {value}"
+    );
+
+    let stale_deletion_body = pc_deletion_body(
+        &state_b,
+        "00112233445566778899aabbccddee71",
+        now_unix().saturating_sub(PERSON_DELETION_MAX_AGE_SECS + 5),
+    );
+    let stale_deletion = pc_deletion(stale_deletion_body, &h0_seed, &r0_b_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_b}/deletions?nonce=00112233445566778899aabbccddee71",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&stale_deletion).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED,
+        "stale deletion expected: {value}"
+    );
+    assert_eq!(value["code"], "PERSON_DELETION_STALE");
+
+    let mut wrong_state_deletion_body =
+        pc_deletion_body(&state_b, "00112233445566778899aabbccddee72", now_unix());
+    wrong_state_deletion_body.previous_state_digest = pc_digest(0x5f);
+    let wrong_state_deletion = pc_deletion(wrong_state_deletion_body, &h0_seed, &r0_b_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_b}/deletions?nonce=00112233445566778899aabbccddee72",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&wrong_state_deletion).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "wrong deletion state digest expected: {value}"
+    );
+    assert_eq!(value["code"], "PERSON_DELETION_CONFLICT");
+
+    // Current HostKey + current R0 delete B, free H0 and return an attested receipt.
+    let deletion = pc_deletion(deletion_body.clone(), &h0_seed, &r0_b_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_b}/deletions?nonce={deletion_nonce}",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&deletion).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "Person deletion failed: {value}"
+    );
+    let attested_deletion: AttestedPersonDeletionReceipt = serde_json::from_value(value).unwrap();
+    let deletion_receipt = verify_attested_person_deletion_receipt(
+        &attested_deletion,
+        &trust_root,
+        person_b,
+        deletion_nonce,
+    )
+    .unwrap();
+    assert_eq!(deletion_receipt.person_id, person_b);
+    assert_eq!(deletion_receipt.previous_epoch, state_b.epoch);
+    assert_eq!(deletion_receipt.previous_state_digest, state_b.state_digest);
+    assert_eq!(deletion_receipt.host_id, state_b.active_host.host_id);
+    assert_eq!(
+        deletion_receipt.deletion_digest,
+        deletion.deletion_digest().unwrap()
+    );
+    assert!(deletion_receipt.retired_at > 0);
+
+    // Exact replay of the same signed deletion is idempotent, even with a fresh query nonce.
+    let replay_nonce = "pcs-deletion-b-replay";
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_b}/deletions?nonce={replay_nonce}",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&deletion).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "deletion replay failed: {value}"
+    );
+    let attested_replay: AttestedPersonDeletionReceipt = serde_json::from_value(value).unwrap();
+    let replayed_receipt = verify_attested_person_deletion_receipt(
+        &attested_replay,
+        &trust_root,
+        person_b,
+        replay_nonce,
+    )
+    .unwrap();
+    assert_eq!(replayed_receipt, deletion_receipt);
+
+    // A different deletion for an already-deleted Person conflicts.
+    let different_deletion = pc_deletion(
+        pc_deletion_body(&state_b, "00112233445566778899aabbccddee73", now_unix()),
+        &h0_seed,
+        &r0_b_seed,
+    );
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_b}/deletions?nonce=00112233445566778899aabbccddee73",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&different_deletion).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "different deletion after tombstone expected: {value}"
+    );
+    assert_eq!(value["code"], "PERSON_CONTROL_STATE_DELETED");
+
+    // A tombstoned Person cannot be read, recovered, credentialed, operated on, headed or
+    // registered again.
+    let response = client
+        .get(format!(
+            "{}/person-control-states/{person_b}?nonce=after-deletion-read",
+            fixture.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::GONE,
+        "tombstoned PCS read expected Gone: {value}"
+    );
+    assert_eq!(value["code"], "PERSON_CONTROL_STATE_DELETED");
+
+    let response = client
+        .post(format!(
+            "{}/person-control-states?nonce=pcs-registration-b-resurrect",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&registration_b).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "tombstoned Person resurrection expected conflict: {value}"
+    );
+    assert_eq!(value["code"], "PERSON_CONTROL_STATE_DELETED");
+
+    let tombstoned_recovery_body = RecoveryTransitionBody {
+        person_id: person_b.into(),
+        previous_epoch: state_b.epoch,
+        previous_state_digest: state_b.state_digest.clone(),
+        new_active_host: occupied_target,
+        new_recovery_authority: r1_b_did.clone(),
+        nonce: "00112233445566778899aabbccddee74".into(),
+        issued_at: now_unix(),
+    };
+    let tombstoned_recovery =
+        pc_transition(tombstoned_recovery_body, &r0_b_seed, &h1_seed, &r1_b_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_b}/recovery-transitions",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&tombstoned_recovery).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::GONE,
+        "tombstoned Person recovery expected Gone: {value}"
+    );
+
+    let deleted_credential_request = HostCurrentCredentialRequest::sign(
+        HostCurrentCredentialRequestBody {
+            person_id: person_b.into(),
+            host_id: state_b.active_host.host_id.clone(),
+            hia_id: state_b.active_host.hia_id.clone(),
+            host_key_binding_hash: state_b.active_host.host_key_binding_hash.clone(),
+            nonce: "00112233445566778899aabbccddee75".into(),
+            issued_at: now_unix(),
+        },
+        &h0_seed,
+    )
+    .unwrap();
+    let response = client
+        .post(format!("{}/host-current-credentials", fixture.base))
+        .json(&serde_json::to_value(&deleted_credential_request).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::GONE,
+        "tombstoned Person credential expected Gone: {value}"
+    );
+
+    let deleted_operation = HostOperation::sign(
+        HostOperationBody {
+            person_id: person_b.into(),
+            backup_set_id: set1.clone(),
+            method: "object.put".into(),
+            target: "objects/deleted".into(),
+            request_digest: pc_digest(0x5b),
+            nonce: "00112233445566778899aabbccddee76".into(),
+            issued_at: now_unix(),
+        },
+        &h0_seed,
+    )
+    .unwrap();
+    let response = client
+        .post(format!("{}/host-operations/verify", fixture.base))
+        .json(&serde_json::to_value(&deleted_operation).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::GONE,
+        "tombstoned Person operation expected Gone: {value}"
+    );
+
+    let deleted_head = BackupHeadAnchor::sign(
+        BackupHeadAnchorBody {
+            person_id: person_b.into(),
+            backup_set_id: set1.clone(),
+            revision: 2,
+            digest: pc_digest(0x5c),
+            nonce: "00112233445566778899aabbccddee77".into(),
+            issued_at: now_unix(),
+        },
+        &h0_seed,
+    )
+    .unwrap();
+    let response = client
+        .put(format!("{}/backup-heads/{set1}", fixture.base))
+        .json(&serde_json::to_value(&deleted_head).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::GONE,
+        "tombstoned Person head expected Gone: {value}"
+    );
+
+    // Deletion frees H0 immediately: a new Person can register there.
+    let person_c = "person:11223344556677889900aabbccddeeff";
+    let a0_c_seed = [0xc0u8; 32];
+    let a0_c_did = did_key_for_seed(&a0_c_seed);
+    let r0_c_seed = [0xd0u8; 32];
+    let r0_c_did = did_key_for_seed(&r0_c_seed);
+    let mut host_c0 = host_b0.clone();
+    host_c0.person_authority = a0_c_did;
+    let body_c = InitialRegistrationBody {
+        provider_id: provider_service.into(),
+        person_id: person_c.into(),
+        canonical_nickname: "carol test".into(),
+        active_host: host_c0.clone(),
+        recovery_authority: r0_c_did,
+    };
+    let registration_c = pc_registration(body_c, &h0_seed, &provider_seed);
+    let response = client
+        .post(format!(
+            "{}/person-control-states?nonce=pcs-registration-c",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&registration_c).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "registration C on Host freed by deletion failed: {value}"
+    );
+    let attested: AttestedPersonControlState = serde_json::from_value(value).unwrap();
+    let state_c = verify_attested_person_control_state(
+        &attested,
+        &trust_root,
+        person_c,
+        "pcs-registration-c",
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(state_c.active_host, host_c0);
+
+    // C now occupies H0, so another Person cannot register there.
+    let person_d = "person:ffeeddccbbaa99887766554433220001";
+    let a0_d_seed = [0xc1u8; 32];
+    let a0_d_did = did_key_for_seed(&a0_d_seed);
+    let r0_d_seed = [0xd1u8; 32];
+    let r0_d_did = did_key_for_seed(&r0_d_seed);
+    let mut host_d0 = host_b0.clone();
+    host_d0.person_authority = a0_d_did;
+    let registration_d = pc_registration(
+        InitialRegistrationBody {
+            provider_id: provider_service.into(),
+            person_id: person_d.into(),
+            canonical_nickname: "dave test".into(),
+            active_host: host_d0,
+            recovery_authority: r0_d_did,
+        },
+        &h0_seed,
+        &provider_seed,
+    );
+    let response = client
+        .post(format!(
+            "{}/person-control-states?nonce=pcs-registration-d",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&registration_d).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "H0 must stay exclusive to C: {value}"
+    );
+    assert_eq!(value["code"], "PERSON_CONTROL_HOST_OCCUPIED");
+
+    // Snapshot/restore preserves the tombstone, the freed/reused Host occupancy and the state
+    // hash commitment to both.
+    let after_deletion_snapshot: Value = client
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        after_deletion_snapshot["state"]["person_deletion_tombstones"][person_b]["receipt"]["host_id"]
+            == state_b.active_host.host_id
+    );
+    assert!(
+        after_deletion_snapshot["state"]["person_control_states"]
+            .get(person_b)
+            .is_none()
+    );
+    assert!(
+        after_deletion_snapshot["state"]["person_control_states"]
+            .get(person_c)
+            .is_some()
+    );
+    assert_ne!(
+        after_deletion_snapshot["manifest"]["state_hash"],
+        before_deletion_snapshot["manifest"]["state_hash"]
+    );
+    let response = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&after_deletion_snapshot)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::OK,
+        "restore with tombstone failed"
+    );
+    let response = client
+        .get(format!(
+            "{}/person-control-states/{person_b}?nonce=after-restore-deleted-read",
+            fixture.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::GONE,
+        "restored tombstone must stay Gone: {value}"
+    );
+    let response = client
+        .post(format!(
+            "{}/person-control-states/{person_b}/deletions?nonce=after-restore-replay",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&deletion).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "restored deletion replay failed: {value}"
+    );
+    let response = client
+        .post(format!(
+            "{}/person-control-states?nonce=pcs-registration-b-after-restore",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&registration_b).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "restored tombstone must block resurrection: {value}"
+    );
+    assert_eq!(value["code"], "PERSON_CONTROL_STATE_DELETED");
+    let response = client
+        .post(format!(
+            "{}/person-control-states?nonce=pcs-registration-d-after-restore",
+            fixture.base
+        ))
+        .json(&serde_json::to_value(&registration_d).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "restored Host occupancy must block D: {value}"
+    );
+    assert_eq!(value["code"], "PERSON_CONTROL_HOST_OCCUPIED");
+    let response = client
+        .get(format!(
+            "{}/person-control-states/{person_c}?nonce=pcs-read-c-after-restore",
+            fixture.base
+        ))
+        .send()
+        .await
+        .unwrap();
+    let (status, value) = pc_read_json(response).await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "C state after restore: {value}"
+    );
+    let attested: AttestedPersonControlState = serde_json::from_value(value).unwrap();
+    let restored_c = verify_attested_person_control_state(
+        &attested,
+        &trust_root,
+        person_c,
+        "pcs-read-c-after-restore",
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(restored_c, state_c);
 
     // Revoking H1's host-level anchor does not rewrite PCS, but it stops Host-level evidence use.
     let response = post(

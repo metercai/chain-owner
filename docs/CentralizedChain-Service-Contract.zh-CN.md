@@ -277,15 +277,57 @@ created_at, updated_at}`。`state` 为 `active`、`suspended` 或 `revoked`；`d
 
 Registry state 位于 `state.person_providers`，属于 canonical state hash、snapshots 与 audit。State 不变量要求 map key 与记录 id 相等、`revision >= 1`、有效期窗口合法、至多一个 default 且 default 记录的 state 为 active。
 
+### 4.7 PersonControlState、恢复与删除（v0.9）
+
+chain-owner 在 `state.person_control_states` 中按 PersonID 保存每个未删除 Person 唯一的经证明
+`PersonControlState`，并在 `state.last_recovery_receipts` 保存每个 Person 最新已接受的恢复回执。
+签名对象、域与验证 helper 由 did-sdk 契约定义；这些路由沿用 §4.5 的 nonce-attested 证据边界。
+
+- `POST /person-control-states?nonce=` 接受 Provider 签名的 `InitialRegistration`（H0 接受加
+  Provider 签名），验证当前 HostIdentityAnchor/HostKeyBinding 证据与 active Provider，并创建
+  epoch 1。已有 Person 对同一登记的精确重放返回 200 且不改写 state；同一 Person 的不同登记为
+  409 `PERSON_CONTROL_STATE_ALREADY_EXISTS`。已被另一个未删除 Person 作为
+  `active_host.host_id` 占用的 Host 为 409 `PERSON_CONTROL_HOST_OCCUPIED`。
+- `GET /person-control-states/{person_id}?nonce=` 返回经证明的当前 state。
+  `POST /person-control-states/{person_id}/recovery-transitions` 接受 R0 签名、H1 接受、R1
+  持有证明的 `RecoveryTransition`，验证精确前一 epoch/state digest、新 Host HIA 证据、目标
+  Host 独占性及三方签名，并原子替换 state、释放旧 Host。最后一次已接受转换的精确重放返回
+  存储回执的新鲜证明；已消费 epoch 的不同转换为冲突。迁移到已被另一个 Person 占用的 Host 为
+  409 `PERSON_CONTROL_HOST_OCCUPIED`。
+- `POST /person-control-states/{person_id}/deletions?nonce=` 接受当前 HostKey 与当前 recovery
+  authority 在独立删除域签名的类型化 `PersonDeletion`。服务要求精确当前 person/epoch/state
+  digest、首次接受时 `issued_at` 在 ±300 秒内以及当前 Host 级证据，然后原子移除
+  `PersonControlState`（释放其 Host）、移除恢复回执并写入
+  `state.person_deletion_tombstones[person_id] = { person_id, deletion,
+  previous_recovery_authority, receipt }`。响应是经证明的 `AttestedPersonDeletionReceipt`，其
+  proof 使用 query nonce，receipt 含 `person_id`、`previous_epoch`、`previous_state_digest`、
+  `host_id`、`retired_at` 与 `deletion_digest`。已存储签名删除的精确重放返回存储回执与 200
+  （query nonce 可以不同）；tombstoned Person 的不同删除为 409 `PERSON_CONTROL_STATE_DELETED`。
+  签名错误为 401，`issued_at` 过期/超窗为 401 `PERSON_DELETION_STALE`，epoch/state digest 错误
+  为 409 `PERSON_DELETION_CONFLICT`。
+- tombstoned PersonID 的再次登记为 409 `PERSON_CONTROL_STATE_DELETED`；其 PCS 读取、恢复转换、
+  凭证签发、host-operation 验证与 backup-head 锚定均为 410 Gone 且 code 相同。缺失的未删除
+  state 为 404 `PERSON_CONTROL_STATE_NOT_FOUND`。
+- `PUT /backup-heads/{backup_set_id}`、`POST /host-current-credentials` 与
+  `POST /host-operations/verify` 要求当前经证明的 Host/HIA/HostKeyBinding 证据；已退休 Host
+  无法通过当前性。所有 state 变更都在唯一 state 写锁下以 candidate state 提交、audit 与 event
+  处理原子执行。
+
+同一 Host 必须至多有一个 active Person。占用关系由全部未删除 `person_control_states` 派生；
+tombstone 不占用 Host，因此迁移与删除都立即释放 Host 供复用。登记/转换/删除的精确重放在
+会错误拒绝它们的占用或时效规则之前判定。`state.person_deletion_tombstones` 属于 canonical
+state hash、snapshots 与 restores；state 不变量拒绝重复 Host 占用、畸形 tombstone，以及同一
+PersonID 同时 active 且 tombstoned。
+
 ## 5. State、快照与限制
 
 内存 state 包括 participants 和索引、anchors、anchor types/business types、idempotency 记录、service
-authorities、service identities、role-binding history、`host_bindings`、`person_providers` 与 replay ledger（`consumed_request_nonces`、
+authorities、service identities、role-binding history、`host_bindings`、`person_providers`、`person_control_states`、`last_recovery_receipts`、`person_deletion_tombstones` 与 replay ledger（`consumed_request_nonces`、
 `consumed_governance_proofs`、`consumed_service_binding_ids`）。`state_hash` 是完整 state 的 canonical JSON
 的 `sha256:<hex>`，包含这些 ledger。成功写入在同一 SQLite 事务中更新 state 与 audit；events 在提交后
 best-effort 发出。启动时验证 state hash、完整 audit chain/head 与不变量。replay ledger 属于 state hash 与 snapshot；
 只有成功提交的写入才消费 nonce、proof fingerprint 或 binding id。
-`person_providers` 为空时不出现在 canonical JSON 中，因此没有 provider 的 pre-v0.9 state hash 不变；snapshot manifest version 仍为 `chain-owner-snapshot/3`，其 state JSON 携带该可选字段。
+`person_providers` 与 `person_deletion_tombstones` 为空时不出现在 canonical JSON 中，因此没有这些字段的 pre-v0.9 state hash 不变；snapshot manifest version 仍为 `chain-owner-snapshot/3`，其 state JSON 携带这些可选字段。tombstone 及由其形成的 active Host 占用关系在 snapshot/restore 后保持；若 restore 后同一 Host 出现两个未删除 Person，或同一 PersonID 同时 active 且 tombstoned，`validate_invariants` 将拒绝该 restore。
 
 Snapshot manifest version 是 `chain-owner-snapshot/3`；签名覆盖 `ChainOwnerSnapshot-v3\n` 加 canonical
 manifest JSON。`/snapshot` 需要签名者，并抬高单调 audit floor；`/restore` 要求精确当前签名者、有效 manifest 与 state hash、在包含
