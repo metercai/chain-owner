@@ -9,7 +9,7 @@
 | Version | v0.9.1 · 2026-12-30 · Phase 1 closure (v2 baseline) |
 | Nature | Normative |
 | Authority | This document is authoritative for the cross-contract model and decision rules; interface details follow the corresponding supporting contract |
-| Supporting contracts | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md), [Centralized Chain Service](../CentralizedChain-Service-Contract.md), [chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md), [did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md), [did-sdk Identity Backup and Host Migration](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.md), [Person Backup Service (P3)](../PersonBackupService-Contract.md) |
+| Supporting contracts | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md), [Centralized Chain Service](../CentralizedChain-Service-Contract.md), [chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.md), [did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md), [did-sdk Person Backup and Recovery](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.md), [Person Backup Service (P3)](../PersonBackupService-Contract.md) |
 | Audience | Service architects, Gateway/AIMail integrators, chain-owner governance and security auditors |
 
 ## 1. Goals and trust boundaries
@@ -339,7 +339,7 @@ allowed only then. The VC issuer must equal the anchor issuer.
 
 ## 9. Phase 1 Person identity and credential closure (v0.9)
 
-Phase 1 adds Person attribution, credentials and Host migration without introducing a Person ledger, new AnchorType
+Phase 1 adds Person attribution, credentials, current-Host control and recovery without introducing a Person ledger, new AnchorType
 or new AnchorSubject. It closes the identity and credential loop as follows:
 
 - **Person principal.** `person_id` is random `person:<32 lowercase hex>` (16 CSPRNG bytes) and is stable across
@@ -347,6 +347,13 @@ or new AnchorSubject. It closes the identity and credential loop as follows:
   Person authority that must differ from the HostID. did-sdk and chain-owner keep no Person registry; a Provider
   Registry record is Provider metadata only (§5.1). Service trust remains `accepted_provider_ids` plus
   `minimum_assurance`, not registry membership or default.
+- **Person current-Host authority and recovery.** Chain-owner holds the single attested `PersonControlState`:
+  epoch, exact current Host/HIA/HostKeyBinding/Person authority, recovery authority and active backup
+  collection/head. Recovery is an R0-signed, H1-accepted and R1-proof-of-possession `RecoveryTransition` at the
+  next epoch; chain-owner verifies the exact previous state, applies it atomically and attests a receipt binding
+  the previous and current state. Retired Host authority fails currentness. Ordinary operations use a
+  short-lived `HostCurrentCredential` paired with a matching HostExecutionProof, never as a bearer token;
+  high-risk operations require fresh online chain-owner verification.
 - **PersonIdentityCredential.** The Provider issues the W3C VC `credential.person-identity/v1`. Its subject has
   `person_id`, `person_authority`, `host_id` and `assurance` (optional `display_name`; extra provider attributes
   allowed). It has top-level `anchor_id` on the existing `IssuedVc` anchor and uses the existing
@@ -370,26 +377,28 @@ or new AnchorSubject. It closes the identity and credential loop as follows:
 - **Issuance governance and unified issuance v2.** chain-owner's immutable `policy_id@version` definitions
   govern anchor issuance by anchor type. Issuer-side did-sdk `IssuancePolicyRegistry`/`IssuancePolicyContext` v2
   and the shared reissue dispatcher govern Provider/Service/Gateway VC issuance before signing. Every issuance
-  request has an `origin`: `Fresh` or `Reissue` (HostMigrationReissue, ClaimUpgrade, Renewal). Reissue is a
-  standard issuance origin with a predecessor credential, grant authorization and shared validator — not a
-  separate recovery bypass. The active versioned policy is mandatory and fail-closed; every successful v2
-  issuance records a receipt with policy_id/version, reason, predecessor, final VC hash and anchor.
+  request has an `origin`: `Fresh` or `Reissue` (`Renewal` is the only current reissue reason). `Ordinary` is
+  the legacy pre-v2 default and v2 never emits it. Reissue is a standard issuance origin with an exact
+  predecessor and evidence digest, not a separate recovery bypass. The active versioned policy is mandatory
+  and fail-closed; every successful v2 issuance records the fixed nine-field receipt (`profile`, `policy_id`,
+  `policy_version`, `issuance_reason`, `predecessor`, `authorization_digest`, `new_credential`, `new_anchor`,
+  `effective_valid_until`). Recovery-driven Provider PersonIdentityCredential and Service relationship
+  reissues use the current anchored paths with `Ordinary` and purpose-specific issuer-local policy gates, and
+  do not emit a v2 receipt.
 - **Credential taxonomy.** `CredentialKind` is exactly Anchor or Vc; Vc is `W3cVc` or `ProviderVc`. Anchor and VC
   remain distinct; proof and reference artifacts (`HostExecutionProof`, `HostRef`, AnchorProof, anchor id, VC hash)
   are not credentials and are not a third kind.
-- **Identity backup and Host migration (v2).** The sixth contract is the current v2 design (the single-envelope v1
-  backup is retired and no compatibility is provided): a Person backup is a signed append-only **Backup Collection**
-  with a catalog, **identity snapshots indexed by host_id and identity_version**, and **private data blocks indexed
-  by date and sequence**. Identity snapshots and private blocks are independently downloadable authenticated
-  objects; a migration downloads only the old Host's identity snapshot first, finishes reissue/host activation,
-  and downloads selected date private blocks afterwards. A recovery passphrase is never persisted and never reaches
-  the independent Person Backup Service; its derived read-only access authority authorizes download, while
-  owner/recovery authority authorize writes. The recovery authority claim, old-anchor revocation, HIA validation
-  and reissue policy checks remain mandatory; a v2 receipt is required for every successful migration issuance.
-  Migration does not append to or revoke the source collection: the new Host rotates the recovery
-  authority through Provider ClaimUpgrade and creates a fresh collection under the new Person
-  authority, the rotated recovery authority and a new passphrase; the source collection remains
-  abandoned and accessible to the old Host's keys/passphrase.
+- **Person backup and recovery.** A Person backup is a signed append-only **Backup Collection** with a catalog,
+  **identity snapshots indexed by host_id and identity_version**, and **private data blocks indexed by date and
+  sequence** under the single K_unlock-derived format. Identity snapshots and private blocks are independently
+  downloadable authenticated objects; recovery opens only the selected identity snapshot first and downloads
+  private blocks later. Collection handle, access authority and root key require canonical nickname, passphrase,
+  K_unlock and catalog salt; the recovery QR carries only encrypted K_unlock recovery data. The passphrase is
+  never persisted or delivered to the independent Person Backup Service. Recovery uses the PCS and
+  RecoveryTransition receipt; Provider/Service recovery reissues bind the current A1/R1 authorities and the
+  transition digest. The new generation creates a fresh collection with fresh K_unlock, catalog salt, owner and
+  recovery authorities and new QR; the passphrase may be reused only after the current new-Profile policy. The
+  source collection remains an archive and is not revoked; old keys/passphrase/K_unlock still decrypt it.
 
 The v1 implementation and acceptance evidence for this phase are retained in the AIMail app repository as historical
 acceptance. The v2 implementation results and the unresolved security-review items are recorded in the
@@ -408,8 +417,8 @@ traceability only and do not decide trust semantics:
   service-side chain capability, ServiceSigner, attested reads and VC/SD orchestration.
 - [did-sdk Interface Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.md) —
   HostRuntime/HostContext, Host trust roots, AnchorVerifier, DID/VC/wallet.
-- [Identity Backup and Host Migration Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.md) —
-  encrypted Person backup, new-Host migration grant, and automatic reissue of still-valid old-Host VCs/anchor evidence.
+- [Person Backup and Recovery Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.md) —
+  encrypted Person backup, PCS/RecoveryTransition authority and recovery-driven credential reissue.
 
 
 ### 10.1 P3 service contract

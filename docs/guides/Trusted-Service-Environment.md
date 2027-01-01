@@ -9,7 +9,7 @@
 | 版本 | v0.9.1 · 2026-12-30 · Phase 1 闭环（v2 baseline） |
 | 性质 | 规范（Normative） |
 | 权威 | 跨契约模型与判定规则以本文件为准；接口细节以对应支撑契约为准 |
-| 支撑契约 | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md)、[Centralized Chain Service](../CentralizedChain-Service-Contract.md)、[chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.zh-CN.md)、[did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md)、[did-sdk 身份备份与 Host 迁移](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)、[Person Backup Service（P3）](../PersonBackupService-Contract.md) |
+| 支撑契约 | [ChainOwnerSdk](../ChainOwnerSdk-Interface-Contract.md)、[Centralized Chain Service](../CentralizedChain-Service-Contract.md)、[chain-sdk](https://github.com/metercai/chain-sdk/blob/main/docs/ChainSdk-Interface-Contract.zh-CN.md)、[did-sdk](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md)、[did-sdk Person 备份与恢复](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md)、[Person Backup Service（P3）](../PersonBackupService-Contract.md) |
 | 读者 | 服务架构师、Gateway/AIMail 集成者、链主治理与安全审计人员 |
 
 ## 1. 目标与信任边界
@@ -275,12 +275,18 @@ Host roots 经 `AnchorVerifier` 验证 → Gateway 签发并内联交付 EmailBi
 
 ## 9. 第一阶段 Person 身份与凭证闭环（v0.9）
 
-第一阶段增加 Person 归属、凭证与 Host 迁移，同时不引入 Person 账本、新 AnchorType 或新 AnchorSubject。闭环如下：
+第一阶段增加 Person 归属、凭证、当前 Host 控制与恢复，同时不引入 Person 账本、新 AnchorType 或新 AnchorSubject。闭环如下：
 
 - **Person principal。** `person_id` 是随机 `person:<32 位小写十六进制>`（16 字节 CSPRNG），跨 Host、Address、Provider
   不变。`Person { person_id, person_authority }` 的 Person authority 是独立的 Ed25519 did:key，必须不同于 HostID。
   did-sdk 与 chain-owner 都不保存 Person 注册表；Provider Registry 记录只是 Provider 元数据（§5.1）。Service 信任仍由
   `accepted_provider_ids` 与 `minimum_assurance` 决定，不由 registry 成员关系或 default 决定。
+- **Person 当前 Host 权威与恢复。** chain-owner 持有唯一的经证明 `PersonControlState`：epoch、精确当前
+  Host/HIA/HostKeyBinding/Person authority、recovery authority 与活动 backup collection/head。恢复是下一
+  epoch 的 R0 签名、H1 接受、R1 持有证明的 `RecoveryTransition`；chain-owner 验证精确前一状态、原子应用
+  并证明绑定前后状态的 receipt。已退休 Host 权威无法通过当前性验证。普通操作使用短期
+  `HostCurrentCredential` 加匹配 HostExecutionProof，不能当作 bearer token；高风险操作必须在线向
+  chain-owner 验证。
 - **PersonIdentityCredential。** Provider 签发 W3C VC `credential.person-identity/v1`，subject 含 `person_id`、
   `person_authority`、`host_id`、`assurance`（可选 `display_name`，允许额外 Provider 属性）。它用顶层 `anchor_id`
   指向已有的 `IssuedVc` anchor，使用已有的 `anchor_payload_hash`，不引入新 AnchorType。同一 Person 可有多张独立验证的
@@ -300,20 +306,24 @@ Host roots 经 `AnchorVerifier` 验证 → Gateway 签发并内联交付 EmailBi
 - **签发治理与统一签发 v2。** chain-owner 的不可变 `policy_id@version` 定义按 anchor type 治理 anchor 签发；
   issuer 侧 did-sdk `IssuancePolicyRegistry`/`IssuancePolicyContext` v2 与共享 reissue dispatcher 在
   Provider/Service/Gateway 的 VC 签名前治理签发。每次签发有 `origin`：`Fresh` 或 `Reissue`
-  （HostMigrationReissue、ClaimUpgrade、Renewal）。重签是带 predecessor credential、grant 授权和共享
-  validator 的标准签发来源，不是独立的恢复旁路。当前 active 的版本化 policy 必填且 fail closed；每次成功的
-  v2 签发记录 receipt，包括 policy_id/version、reason、predecessor、最终 VC hash 与 anchor。
+  （`Renewal` 是当前唯一重签 reason）。`Ordinary` 是前 v2 legacy 默认值，v2 永不发出。重签是带精确
+  predecessor 与证据摘要的标准签发来源，不是独立的恢复旁路。当前 active 的版本化 policy 必填且
+  fail closed；每次成功的 v2 签发记录固定九字段 receipt（`profile`、`policy_id`、`policy_version`、
+  `issuance_reason`、`predecessor`、`authorization_digest`、`new_credential`、`new_anchor`、
+  `effective_valid_until`）。恢复驱动的 Provider PersonIdentityCredential 与 Service relationship 重签
+  使用当前 anchored 路径、`Ordinary` 与 purpose-specific issuer-local policy gate，不发出 v2 receipt。
 - **Credential 分类。** `CredentialKind` 恰好为 Anchor 或 Vc；Vc 为 `W3cVc` 或 `ProviderVc`。Anchor 与 VC
   保持区分；proof 与引用（`HostExecutionProof`、`HostRef`、AnchorProof、anchor id、VC hash）不是凭证，
   不是第三种 kind。
-- **身份备份与 Host 迁移（v2）。** 第六份契约是当前 v2 设计（单 envelope 的 v1 备份已退役，不提供兼容）：
-  Person 备份是有签名的追加式 **Backup Collection**，包含 catalog、按 `host_id + identity_version`
-  索引的 **identity snapshot**，以及按 `date + sequence` 索引的 **private data block**。identity snapshot
-  与 private block 是可独立下载并认证的对象；迁移先只下载旧 Host 的一个 identity snapshot，完成重签与
-  Host 激活后再按需下载某日期的 private block。恢复口令不落盘、不到达独立的 Person Backup Service；
-  它派生的只读 access authority 授权下载，owner/recovery authority 授权写入。recovery authority claim、
-  旧 anchor 撤销、HIA 校验和 reissue policy 检查仍是强制项；每次成功的迁移签发都必须有 v2 receipt。
-  迁移不向源集合追加，也不撤销源集合：新 Host 通过 Provider ClaimUpgrade 轮换 recovery authority，并在新 Person authority、轮换后 recovery authority 和新口令下创建全新集合；源集合被放弃，旧 Host 的旧密钥/口令仍可访问它。
+- **Person 备份与恢复。** Person 备份是唯一的 K_unlock 派生格式下的签名、追加式 **Backup Collection**，
+  包含 catalog、按 `host_id + identity_version` 索引的 **identity snapshot**，以及按 `date + sequence`
+  索引的 **private data block**。identity snapshot 与 private block 是可独立下载并认证的对象；恢复先只
+  打开所选 identity snapshot，之后再下载 private block。集合 handle、access authority 与 root key 必须
+  同时依赖 canonical 昵称、口令、K_unlock 与 catalog salt；恢复 QR 只携带加密的 K_unlock 恢复数据。
+  口令不落盘、不到达独立的 Person Backup Service。恢复使用 PCS 与 RecoveryTransition receipt；
+  Provider/Service 恢复重签绑定当前 A1/R1 authority 与 transition digest。新一代创建全新集合，使用新
+  K_unlock、catalog salt、owner 与 recovery authority 及新 QR；口令只有在通过当前新建策略后才可沿用。
+  源集合保留为归档、不被撤销，旧密钥/口令/K_unlock 仍可解密它。
 
 第一阶段的 v1 实现与验收证据见 AIMail app 仓库的历史验收报告；v2 的实现结果和未关闭的安全审查项见 [2026-12-30 可信模型安全审查](https://github.com/metercai/aimail-app/blob/main/docs/aimail-trusted-model-security-review-2026-12-30.md)。v2 尚未完成真机和多设备验收，v1 验收不能视作 v2 验收。本节是跨契约总结；字段级定义以对应支撑契约和 P3 服务契约为准。
 
@@ -331,8 +341,8 @@ Host roots 经 `AnchorVerifier` 验证 → Gateway 签发并内联交付 EmailBi
 - [did-sdk Interface
   Contract](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Interface-Contract.zh-CN.md) —
   HostRuntime/HostContext、Host 信任根、AnchorVerifier、DID/VC/钱包。
-- [身份备份与 Host 迁移契约](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md) —
-  Person 加密备份、新 Host 迁移授权以及旧 Host 仍有效 VC/anchor 证据的自动重签。
+- [Person 备份与恢复契约](https://github.com/metercai/did-sdk/blob/main/docs/DidSdk-Identity-Backup-Host-Migration-Contract.zh-CN.md) —
+  Person 加密备份、PCS/RecoveryTransition 权威与恢复驱动的凭证重签。
 
 
 ### 10.1 P3 服务契约
