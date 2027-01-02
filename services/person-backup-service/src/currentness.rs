@@ -15,24 +15,31 @@ use crate::error::BackupError;
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum Currentness {
-    /// Strict HostProof bundle verified for a current active HostClaim/HIA v3/PCS.
+    /// A cryptographically valid currentness bundle for an active HostClaim/HIA/PCS.
     Current(HostCurrentnessBundle),
-    /// Positive terminal evidence. `state_version`/`audit_id` may be absent for a direct
-    /// chain-owner 410 code.
+    /// Signed terminal evidence. Both values come from the verified signed proof; raw HTTP errors
+    /// are never terminal evidence.
     Terminal {
         /// Stable reason for internal classification evidence.
         reason: &'static str,
-        /// Signed state version when a signed lifecycle/envelope supplied the evidence.
+        /// Signed state version.
         state_version: Option<u64>,
-        /// Signed audit id when available.
+        /// Signed audit id.
         audit_id: Option<u64>,
     },
-    /// Unknown HostClaim/current PCS, Reserved or not-yet-current Host. Binding creation maps
-    /// this to `409 host_not_current`; an existing collection fails closed.
+    /// A signed HostLifecycleStatus proves the HostClaim exists but is still Reserved/not active.
+    /// This is pending for first binding and terminal for an already-bound collection.
+    Reserved {
+        /// Signed state version.
+        state_version: u64,
+        /// Signed audit id.
+        audit_id: u64,
+    },
+    /// No signed claim state was available for a first binding; it may become current later.
     Pending,
     /// Malformed, unsigned, tampered, wrong-signer or internally inconsistent evidence.
     Invalid,
-    /// Transport/timeout/5xx/attestation unavailable.
+    /// Transport/timeout/5xx/attestation unavailable or raw terminal code without signed evidence.
     Unavailable,
     /// No configured currentness endpoint/root set.
     RootsUnavailable,
@@ -68,6 +75,16 @@ impl GateFailure {
             reason,
         }
     }
+}
+
+/// Classification of one failed currentness read. The raw HTTP code is only a hint; no failure
+/// class below is itself terminal evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrimaryFailure {
+    Raw410,
+    Unavailable,
+    NotFound,
+    Invalid,
 }
 
 /// Build a nonce from the OS CSPRNG, never from time or authorization material.
@@ -113,8 +130,42 @@ fn rejected_status(error: &ChainSdkError) -> Option<(u16, &str)> {
     }
 }
 
-/// Observe one currentness state with a fresh service-owned nonce. The first call is strict;
-/// terminal/lifecycle fallback uses a second fresh nonce and never authorizes currentness.
+fn classify_primary(error: &ChainSdkError) -> PrimaryFailure {
+    if let Some((410, _)) = rejected_status(error) {
+        return PrimaryFailure::Raw410;
+    }
+    if network_or_unavailable(error) {
+        return PrimaryFailure::Unavailable;
+    }
+    match rejected_status(error) {
+        Some((status, _)) if status >= 500 || status == 429 => PrimaryFailure::Unavailable,
+        Some((404 | 409, _)) => PrimaryFailure::NotFound,
+        _ => PrimaryFailure::Invalid,
+    }
+}
+
+fn primary_is_unavailable(failure: PrimaryFailure) -> bool {
+    matches!(
+        failure,
+        PrimaryFailure::Raw410 | PrimaryFailure::Unavailable
+    )
+}
+
+fn lifecycle_error_is_unavailable(error: &ChainSdkError) -> bool {
+    network_or_unavailable(error)
+        || matches!(
+            rejected_status(error),
+            Some((status, _)) if status >= 500 || status == 429
+        )
+}
+
+/// Observe one currentness state with a fresh service-owned nonce.
+///
+/// The first request uses the did-sdk lifecycle-only HostProof verifier so that a valid signed
+/// bundle carrying an independently revoked/expired HIA is not discarded as a verification
+/// failure. For an Active HIA that verification is the full currentness policy. Terminal codes
+/// and proof/transport failures from that first read are only hints: the service must obtain a
+/// fresh signed HostLifecycleStatus (second fresh nonce) before returning terminal evidence.
 pub async fn observe(
     chain: Option<&ProfileHostClient>,
     person_id: &str,
@@ -129,53 +180,42 @@ pub async fn observe(
         Ok(nonce) => nonce,
         Err(_) => return Currentness::Invalid,
     };
-    let current = chain
-        .person_host_currentness_envelope(person_id, &first_nonce)
+    let first = chain
+        .person_host_currentness_lifecycle_only_envelope(person_id, &first_nonce)
         .await;
-
-    let fallback = match current {
-        Ok(verified) => return Currentness::Current(verified.payload),
-        Err(error) => {
-            if let Some((410, code)) = rejected_status(&error) {
-                match code {
-                    "PERSON_TOMBSTONED" => {
-                        return Currentness::Terminal {
-                            reason: "person_tombstoned",
-                            state_version: None,
-                            audit_id: None,
-                        };
-                    }
-                    "HOST_CLAIM_RETIRED" => {
-                        return Currentness::Terminal {
-                            reason: "host_claim_retired",
-                            state_version: None,
-                            audit_id: None,
-                        };
-                    }
-                    _ => {}
-                }
-            }
-            if network_or_unavailable(&error) {
-                return match error {
-                    ChainSdkError::ConfigError(_) => Currentness::RootsUnavailable,
-                    _ => Currentness::Unavailable,
-                };
-            }
-            if matches!(
-                rejected_status(&error),
-                Some((status, _)) if status >= 500 || status == 429
-            ) {
-                return Currentness::Unavailable;
-            }
-            // Valid signed bundles with independently revoked/expired HIA, retired/missing HIA or
-            // retired HostClaim are rejected by strict did-sdk verification. Resolve those with a
-            // fresh Host-only signed lifecycle read rather than collapsing them to 502.
-            true
-        }
+    let (failure, signed_terminal) = match first {
+        Ok(verified) => match verified.payload.host_lifecycle.hia_state {
+            Some(HiaState::Active) => return Currentness::Current(verified.payload),
+            Some(HiaState::Revoked) => (
+                PrimaryFailure::Invalid,
+                Some((
+                    "hia_revoked",
+                    verified.payload.state_version,
+                    verified.payload.audit_id,
+                )),
+            ),
+            Some(HiaState::Expired) => (
+                PrimaryFailure::Invalid,
+                Some((
+                    "hia_expired",
+                    verified.payload.state_version,
+                    verified.payload.audit_id,
+                )),
+            ),
+            // validate_lifecycle rejects retired/absent HIA, so reaching here is malformed.
+            Some(HiaState::Retired) | None => (PrimaryFailure::Invalid, None),
+        },
+        Err(error) => (classify_primary(&error), None),
     };
-    if !fallback {
-        return Currentness::Invalid;
+    if let Some((reason, state_version, audit_id)) = signed_terminal {
+        return Currentness::Terminal {
+            reason,
+            state_version: Some(state_version),
+            audit_id: Some(audit_id),
+        };
     }
+    // A raw 410 or a proof/transport failure is only a hint. Obtain fresh signed Host-only
+    // evidence; never persist terminal state from the first failure object itself.
     let lifecycle_nonce = match fresh_nonce() {
         Ok(nonce) => nonce,
         Err(_) => return Currentness::Invalid,
@@ -184,26 +224,31 @@ pub async fn observe(
         .host_lifecycle_status_envelope(host_id, &lifecycle_nonce)
         .await;
     match lifecycle {
-        Ok(verified) => {
-            lifecycle_observation(&verified.payload, host_id, host_key_binding_hash, hia_id)
-        }
-        Err(error) => match rejected_status(&error) {
-            Some((404, _)) => Currentness::Pending,
-            Some((410, _)) => Currentness::Terminal {
-                reason: "host_retired",
-                state_version: None,
-                audit_id: None,
-            },
-            Some((503, code))
-                if code == "ATTESTATION_UNAVAILABLE" || code == "CURRENTNESS_UNAVAILABLE" =>
+        Ok(verified) => lifecycle_observation(
+            &verified.payload,
+            host_id,
+            host_key_binding_hash,
+            hia_id,
+            failure,
+        ),
+        Err(error) => {
+            if failure == PrimaryFailure::Raw410
+                || primary_is_unavailable(failure)
+                || lifecycle_error_is_unavailable(&error)
             {
-                Currentness::Unavailable
+                return Currentness::Unavailable;
             }
-            Some((status, _)) if status >= 500 || status == 429 => Currentness::Unavailable,
-            _ if network_or_unavailable(&error) => Currentness::Unavailable,
-            _ => Currentness::Invalid,
-        },
+            if rejection_is_not_found(&error) && failure == PrimaryFailure::NotFound {
+                Currentness::Pending
+            } else {
+                Currentness::Invalid
+            }
+        }
     }
+}
+
+fn rejection_is_not_found(error: &ChainSdkError) -> bool {
+    matches!(rejected_status(error), Some((404, _)))
 }
 
 fn lifecycle_observation(
@@ -211,27 +256,56 @@ fn lifecycle_observation(
     host_id: &str,
     host_key_binding_hash: &str,
     hia_id: &str,
+    primary: PrimaryFailure,
 ) -> Currentness {
     if lifecycle.host_id != host_id
         || lifecycle.host_key_binding_hash != host_key_binding_hash
         || lifecycle.hia_id != hia_id
     {
-        return Currentness::Invalid;
-    }
-    if lifecycle.host_claim_state != HostClaimState::Active
-        || lifecycle.hia_state != Some(HiaState::Active)
-    {
-        return Currentness::Terminal {
-            reason: if lifecycle.host_claim_state != HostClaimState::Active {
-                "host_claim_not_active"
-            } else {
-                "hia_not_active"
-            },
-            state_version: Some(lifecycle.state_version),
-            audit_id: Some(lifecycle.audit_id),
+        return if primary_is_unavailable(primary) {
+            Currentness::Unavailable
+        } else {
+            Currentness::Invalid
         };
     }
-    Currentness::Invalid
+    match lifecycle.host_claim_state {
+        HostClaimState::Reserved => {
+            if primary == PrimaryFailure::Raw410 {
+                // Raw 410 is only a hint and conflicts with signed Reserved evidence. Do not
+                // produce a terminal result and do not silently ignore the raw code.
+                Currentness::Unavailable
+            } else {
+                Currentness::Reserved {
+                    state_version: lifecycle.state_version,
+                    audit_id: lifecycle.audit_id,
+                }
+            }
+        }
+        HostClaimState::Retired => Currentness::Terminal {
+            reason: "host_claim_retired",
+            state_version: Some(lifecycle.state_version),
+            audit_id: Some(lifecycle.audit_id),
+        },
+        HostClaimState::Active => {
+            if lifecycle.hia_state != Some(HiaState::Active) {
+                Currentness::Terminal {
+                    reason: match lifecycle.hia_state {
+                        Some(HiaState::Revoked) => "hia_revoked",
+                        Some(HiaState::Expired) => "hia_expired",
+                        _ => "hia_not_active",
+                    },
+                    state_version: Some(lifecycle.state_version),
+                    audit_id: Some(lifecycle.audit_id),
+                }
+            } else if primary_is_unavailable(primary) {
+                // Currentness could not be proven and the signed lifecycle is still only Host
+                // evidence. Retry rather than treating a raw code as terminal.
+                Currentness::Unavailable
+            } else {
+                Currentness::Invalid
+            }
+        }
+    }
 }
 
 /// Map an observation that should predicate currentness for an existing or new collection.
@@ -261,11 +335,41 @@ pub fn current_gate(
                     "Host or Person generation is terminal"
                 },
             ),
-            existing_collection,
+            true,
             state_version,
             audit_id,
             reason,
         )),
+        Currentness::Reserved {
+            state_version,
+            audit_id,
+        } => {
+            if existing_collection {
+                Err(GateFailure::new(
+                    BackupError::new(
+                        axum::http::StatusCode::GONE,
+                        "collection_archived",
+                        "collection is historical/archived for writes",
+                    ),
+                    true,
+                    Some(state_version),
+                    Some(audit_id),
+                    "host_claim_reserved",
+                ))
+            } else {
+                Err(GateFailure::new(
+                    BackupError::new(
+                        axum::http::StatusCode::CONFLICT,
+                        "host_not_current",
+                        "Host is Reserved and may become current later",
+                    ),
+                    false,
+                    Some(state_version),
+                    Some(audit_id),
+                    "host_claim_reserved",
+                ))
+            }
+        }
         Currentness::Pending => Err(GateFailure::new(
             if existing_collection {
                 BackupError::new(
@@ -300,7 +404,7 @@ pub fn current_gate(
             BackupError::new(
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 "chain_owner_unavailable",
-                "chain-owner currentness is unavailable",
+                "chain-owner currentness is unavailable or lacks signed terminal evidence",
             ),
             false,
             None,
@@ -352,6 +456,59 @@ pub fn compare_binding(
         return Err("host_binding");
     }
     Ok(())
+}
+
+/// Host-only classification evidence for the background/startup sweeper. It never reads a PCS or
+/// currentness bundle and is only used to mark already-bound collections historical.
+#[derive(Debug)]
+pub enum HostLifecycleObservation {
+    /// Signed lifecycle is still active.
+    Active,
+    /// Signed lifecycle proves a non-active claim or non-active/missing HIA.
+    Terminal {
+        /// Signed state version.
+        state_version: u64,
+        /// Signed audit id.
+        audit_id: u64,
+        /// Stable classification reason.
+        reason: &'static str,
+    },
+    /// No usable signed lifecycle was obtained; state must not change.
+    UnavailableOrInvalid,
+}
+
+/// Read and verify a fresh Host-only signed lifecycle with no Person/PCS read.
+pub async fn observe_host_lifecycle(
+    chain: Option<&ProfileHostClient>,
+    host_id: &str,
+) -> HostLifecycleObservation {
+    let Some(chain) = chain else {
+        return HostLifecycleObservation::UnavailableOrInvalid;
+    };
+    let Ok(nonce) = fresh_nonce() else {
+        return HostLifecycleObservation::UnavailableOrInvalid;
+    };
+    match chain.host_lifecycle_status_envelope(host_id, &nonce).await {
+        Ok(verified) => {
+            let lifecycle = verified.payload;
+            if lifecycle.host_claim_state == HostClaimState::Active
+                && lifecycle.hia_state == Some(HiaState::Active)
+            {
+                HostLifecycleObservation::Active
+            } else {
+                HostLifecycleObservation::Terminal {
+                    state_version: lifecycle.state_version,
+                    audit_id: lifecycle.audit_id,
+                    reason: if lifecycle.host_claim_state != HostClaimState::Active {
+                        "host_claim_not_active"
+                    } else {
+                        "hia_not_active"
+                    },
+                }
+            }
+        }
+        Err(_) => HostLifecycleObservation::UnavailableOrInvalid,
+    }
 }
 
 /// Exact PCS active collection/head relation to the service's latest accepted L/D.

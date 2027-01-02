@@ -100,9 +100,14 @@ pub struct ChainFixture {
 }
 
 pub fn chain_fixture() -> ChainFixture {
-    let host_binding = host_binding(&HOST_SEED);
-    let a = did(A_SEED);
-    let r = did(R_SEED);
+    chain_fixture_with(HOST_SEED, A_SEED, R_SEED)
+}
+
+pub fn chain_fixture_with(host_seed: [u8; 32], a_seed: [u8; 32], r_seed: [u8; 32]) -> ChainFixture {
+    let host_binding = host_binding(&host_seed);
+    let host_id = did(host_seed);
+    let a = did(a_seed);
+    let r = did(r_seed);
     let authorization = ProviderReservationAuthorization {
         profile: PROVIDER_RESERVATION_AUTHORIZATION_PROFILE.to_string(),
         provider_id: PROVIDER_ID.to_string(),
@@ -112,7 +117,7 @@ pub fn chain_fixture() -> ChainFixture {
         person_id: PERSON_ID.to_string(),
         person_authority: a.clone(),
         recovery_authority: r.clone(),
-        host_id: did(HOST_SEED),
+        host_id: host_id.clone(),
         host_key_binding_hash: host_binding.binding_hash(),
         issued_at: 1000,
         expires_at: 1600,
@@ -123,7 +128,7 @@ pub fn chain_fixture() -> ChainFixture {
     let body = HostReservationBody {
         profile: HOST_RESERVATION_PROFILE.to_string(),
         kind: ReservationKind::Enrollment,
-        host_id: did(HOST_SEED),
+        host_id: host_id.clone(),
         host_key_binding_hash: host_binding.binding_hash(),
         person_id: PERSON_ID.to_string(),
         person_authority: a.clone(),
@@ -138,9 +143,9 @@ pub fn chain_fixture() -> ChainFixture {
     let reservation = HostReservation::sign_enrollment(
         body.clone(),
         host_binding.clone(),
-        &A_SEED,
-        &R_SEED,
-        &HOST_SEED,
+        &a_seed,
+        &r_seed,
+        &host_seed,
     )
     .unwrap();
     let bootstrap = reservation
@@ -152,16 +157,16 @@ pub fn chain_fixture() -> ChainFixture {
         a.clone(),
         r.clone(),
         210,
-        &HOST_SEED,
+        &host_seed,
     )
     .unwrap();
-    let hia = HostIdentityAnchorV3::for_acceptance(&acceptance, &bootstrap, &HOST_SEED).unwrap();
+    let hia = HostIdentityAnchorV3::for_acceptance(&acceptance, &bootstrap, &host_seed).unwrap();
     let initial = InitialRegistrationBody {
         provider_id: PROVIDER_ID.to_string(),
         person_id: PERSON_ID.to_string(),
         canonical_nickname: "alice-backup".to_string(),
         active_host: PersonActiveHost {
-            host_id: did(HOST_SEED),
+            host_id: host_id.clone(),
             host_key_binding_hash: host_binding.binding_hash(),
             hia_id: bootstrap.reserved_hia_id.clone(),
             person_authority: a,
@@ -171,7 +176,7 @@ pub fn chain_fixture() -> ChainFixture {
     let pcs = PersonControlState::initial(&initial).unwrap();
     let claim = HostClaim {
         profile: HOST_LIFECYCLE_STATUS_PROFILE.to_string(),
-        host_id: did(HOST_SEED),
+        host_id: host_id.clone(),
         host_key_binding_hash: host_binding.binding_hash(),
         person_id: PERSON_ID.to_string(),
         reservation_kind: ReservationKind::Enrollment,
@@ -221,8 +226,15 @@ pub fn chain_fixture() -> ChainFixture {
 pub enum ChainMode {
     Current,
     HiaRevoked,
+    HiaExpired,
+    HiaRevokedLifecycleUnavailable,
+    HiaRevokedLifecycleInconsistent,
     HostRetired,
     PersonTombstoned,
+    PersonTombstonedLifecycleUnavailable,
+    PersonTombstonedLifecycleActive,
+    Reserved,
+    LifecycleRaw410,
     Pending,
     Unavailable,
 }
@@ -327,6 +339,13 @@ impl MockChain {
             .clone()
     }
 
+    pub fn set_bundle(&self, bundle: HostCurrentnessBundle) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.bundle = bundle.clone();
+        inner.lifecycle = bundle.host_lifecycle;
+        inner.mode = ChainMode::Current;
+    }
+
     pub fn set_state_version(&self, version: u64, audit: u64) {
         let mut inner = self.inner.lock().unwrap();
         inner.bundle.state_version = version;
@@ -403,17 +422,26 @@ async fn mock_currentness(
     };
     match mode {
         ChainMode::Current => sign_currentness(bundle, &nonce).into_response(),
-        ChainMode::HiaRevoked => {
+        ChainMode::HiaRevoked
+        | ChainMode::HiaRevokedLifecycleUnavailable
+        | ChainMode::HiaRevokedLifecycleInconsistent => {
             let mut revoked = bundle;
             revoked.host_lifecycle.hia_state = Some(HiaState::Revoked);
             sign_currentness(revoked, &nonce).into_response()
         }
-        ChainMode::HostRetired => (
+        ChainMode::HiaExpired => {
+            let mut expired = bundle;
+            expired.host_lifecycle.hia_state = Some(HiaState::Expired);
+            sign_currentness(expired, &nonce).into_response()
+        }
+        ChainMode::HostRetired | ChainMode::Reserved | ChainMode::LifecycleRaw410 => (
             StatusCode::CONFLICT,
-            Json(json!({"code":"CURRENTNESS_INVARIANT_VIOLATION","message":"retired"})),
+            Json(json!({"code":"CURRENTNESS_INVARIANT_VIOLATION","message":"not current"})),
         )
             .into_response(),
-        ChainMode::PersonTombstoned => (
+        ChainMode::PersonTombstoned
+        | ChainMode::PersonTombstonedLifecycleUnavailable
+        | ChainMode::PersonTombstonedLifecycleActive => (
             StatusCode::GONE,
             Json(json!({"code":"PERSON_TOMBSTONED","message":"tombstoned"})),
         )
@@ -473,6 +501,34 @@ async fn mock_lifecycle(
         ChainMode::HiaRevoked => {
             let mut status = lifecycle;
             status.hia_state = Some(HiaState::Revoked);
+            status
+        }
+        ChainMode::HiaExpired => {
+            let mut status = lifecycle;
+            status.hia_state = Some(HiaState::Expired);
+            status
+        }
+        ChainMode::HiaRevokedLifecycleUnavailable
+        | ChainMode::PersonTombstonedLifecycleUnavailable
+        | ChainMode::Unavailable => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"code":"ATTESTATION_UNAVAILABLE","message":"unavailable"})),
+            )
+                .into_response();
+        }
+        ChainMode::LifecycleRaw410 => {
+            return (
+                StatusCode::GONE,
+                Json(json!({"code":"HOST_CLAIM_RETIRED","message":"retired"})),
+            )
+                .into_response();
+        }
+        ChainMode::Reserved => {
+            let mut status = lifecycle;
+            status.host_claim_state = HostClaimState::Reserved;
+            status.hia_state = None;
+            status.retirement_id = None;
             status
         }
         _ => lifecycle,
@@ -595,6 +651,60 @@ impl TestApp {
 
     pub fn binding_body(&self) -> Vec<u8> {
         serde_json::to_vec(&self.binding).unwrap()
+    }
+
+    /// Build a second independently-keyed collection binding for the same Person/Host generation.
+    pub fn extra_binding(&self) -> BackupAuthorization {
+        let nickname = CanonicalNickname::parse("bob-backup").unwrap();
+        let context = PassphraseContext::new(nickname.clone());
+        let passphrase = NewProfilePassphrase::new("wN4@qT8#xR2!vK7$", &context).unwrap();
+        let unlock = KUnlock::generate().unwrap();
+        let salt = [0x5Bu8; CATALOG_SALT_BYTES];
+        let material =
+            CollectionKeyMaterial::derive(&nickname, &passphrase, &unlock, &salt).unwrap();
+        let writer = material.writer_authority();
+        let mut catalog = BackupCatalog::build(
+            &material,
+            salt,
+            PersonId::parse(PERSON_ID).unwrap(),
+            writer.clone(),
+            did(R_SEED),
+            CATALOG_CREATED_AT,
+        )
+        .unwrap();
+        let signature = material.sign_writer_request(&catalog.owner_signing_input().unwrap());
+        catalog.seal(&writer, &signature).unwrap();
+        let initial_digest = catalog.catalog_digest().unwrap();
+        let mut binding = self.binding.clone();
+        binding.nonce = fresh_nonce();
+        binding.issued_at = now_unix();
+        binding.backup_set_id = material.backup_set_id().to_string();
+        binding.owner_authority = Some(writer);
+        binding.backup_access_authority = Some(material.access_authority().to_string());
+        binding.catalog_salt = Some(base64url_encode(&salt));
+        binding.initial_catalog_digest = Some(initial_digest);
+        binding.person_authority_signature = None;
+        binding.host_key_signature = None;
+        binding
+            .sign_person_authority(&A_SEED)
+            .unwrap()
+            .sign_host_key(&HOST_SEED)
+            .unwrap()
+    }
+
+    pub fn rebuild_with_total_limit(&mut self, limit: u64) {
+        self.config.limits.max_v2_collection_total_bytes = limit;
+        self.app = build_router_from_config(self.config.clone()).unwrap();
+    }
+
+    pub fn rebuild_with_identity_object_limit(&mut self, limit: u64) {
+        self.config.limits.max_v2_identity_object_bytes = limit;
+        self.app = build_router_from_config(self.config.clone()).unwrap();
+    }
+
+    pub fn rebuild_with_rate_limit(&mut self, requests_per_window: u64) {
+        self.config.service.rate_limit_v2_requests_per_window = requests_per_window;
+        self.app = build_router_from_config(self.config.clone()).unwrap();
     }
 
     pub fn binding_target(&self) -> String {

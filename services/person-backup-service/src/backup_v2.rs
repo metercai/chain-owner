@@ -34,8 +34,8 @@ use crate::legacy::reject_legacy_headers;
 use crate::store::{
     Collection, advance_catalog, insert_write_authorization, legacy_collection_exists,
     load_catalog_json, load_collection, load_identity, load_nonce, load_private,
-    load_write_authorization, object_count, set_classification, stored_bytes,
-    supersede_object_authorizations,
+    load_write_authorization, mark_host_collections_historical, object_count, set_classification,
+    stored_bytes, supersede_object_authorizations,
 };
 use crate::{BackupState, now_unix, request_target, validate_backup_id};
 
@@ -149,7 +149,7 @@ fn load_collection_for_request(
 
 fn persist_historical(
     state: &Arc<BackupState>,
-    backup_set_id: &str,
+    host_id: &str,
     version: Option<u64>,
     audit: Option<u64>,
     reason: &str,
@@ -158,20 +158,14 @@ fn persist_historical(
         .db
         .lock()
         .map_err(|_| BackupError::internal("backup store lock poisoned"))?;
-    set_classification(
-        &conn,
-        backup_set_id,
-        "historical",
-        version,
-        audit,
-        Some(reason),
-    )
+    mark_host_collections_historical(&conn, host_id, version, audit, reason)?;
+    Ok(())
 }
 
 async fn gate_existing(
     state: &Arc<BackupState>,
     collection: &Collection,
-    backup_set_id: &str,
+    _backup_set_id: &str,
 ) -> Result<HostCurrentnessBundle, BackupError> {
     let authorization = &collection.authorization;
     let observation = observe(
@@ -195,7 +189,7 @@ async fn gate_existing(
             if failure.terminal {
                 persist_historical(
                     state,
-                    backup_set_id,
+                    authorization.host_id.as_deref().unwrap_or_default(),
                     failure.state_version,
                     failure.audit_id,
                     failure.reason,
@@ -213,7 +207,7 @@ async fn gate_existing(
     if compare_binding(authorization, &bundle).is_err() {
         persist_historical(
             state,
-            backup_set_id,
+            authorization.host_id.as_deref().unwrap_or_default(),
             Some(bundle.state_version),
             Some(bundle.audit_id),
             "binding_generation_mismatch",
@@ -767,6 +761,17 @@ async fn put_catalog_inner(
                 return Err(conflict(
                     "catalog_revision_conflict",
                     "same catalog revision has a different digest",
+                ));
+            }
+            // A fresh authorization may confirm an exact existing revision. It mutates only
+            // protocol metadata, but quota is still checked against the durable catalog/object
+            // bytes before that mutation (never double-counting the unchanged catalog).
+            if stored_bytes_in_conn(&conn, &backup_set_id)?
+                > state.config.limits.max_v2_collection_total_bytes
+            {
+                return Err(conflict(
+                    "collection_storage_quota_exceeded",
+                    "stored bytes exceed the per-collection quota",
                 ));
             }
             idempotent = true;
@@ -1667,26 +1672,6 @@ async fn put_identity_snapshot(
         let latest = latest_catalog(&conn, &collection)?
             .ok_or_else(|| BackupError::internal("latest catalog missing"))?;
         let latest_version = latest.identity_latest.get(&host_id).copied().unwrap_or(0);
-        let expected_revision = collection.latest_revision + 1;
-        if snapshot.catalog_revision != expected_revision {
-            return Err(conflict(
-                "object_catalog_revision_conflict",
-                "identity snapshot catalog_revision must equal latest_revision + 1",
-            ));
-        }
-        if snapshot.identity_version != latest_version + 1 {
-            return Err(conflict(
-                "identity_version_conflict",
-                "identity_version must equal the host's current latest + 1",
-            ));
-        }
-        let expected_parent = (latest_version != 0).then_some(latest_version);
-        if snapshot.parent_version != expected_parent {
-            return Err(conflict(
-                "identity_parent_mismatch",
-                "parent_version must name the current latest (absent for version 1)",
-            ));
-        }
         let existing = load_identity(&conn, &backup_set_id, &host_id, identity_version)?;
         if let Some((existing_json, _)) = &existing {
             let existing_snapshot: IdentitySnapshot = serde_json::from_str(existing_json)
@@ -1702,6 +1687,28 @@ async fn put_identity_snapshot(
                 replace_orphan = true;
             }
         }
+        if !idempotent {
+            let expected_revision = collection.latest_revision + 1;
+            if snapshot.catalog_revision != expected_revision {
+                return Err(conflict(
+                    "object_catalog_revision_conflict",
+                    "identity snapshot catalog_revision must equal latest_revision + 1",
+                ));
+            }
+            if snapshot.identity_version != latest_version + 1 {
+                return Err(conflict(
+                    "identity_version_conflict",
+                    "identity_version must equal the host's current latest + 1",
+                ));
+            }
+            let expected_parent = (latest_version != 0).then_some(latest_version);
+            if snapshot.parent_version != expected_parent {
+                return Err(conflict(
+                    "identity_parent_mismatch",
+                    "parent_version must name the current latest (absent for version 1)",
+                ));
+            }
+        }
         if !idempotent && !replace_orphan {
             let count = object_count_in_conn(&conn, "backup_identity_snapshots", &backup_set_id)?;
             if count >= state.config.limits.max_v2_identity_snapshots {
@@ -1713,17 +1720,22 @@ async fn put_identity_snapshot(
         }
         snapshot_json = serde_json::to_string(&snapshot)
             .map_err(|_| BackupError::internal("identity snapshot serialization failed"))?;
-        let old_bytes = if replace_orphan {
-            existing
-                .as_ref()
-                .map(|(json, _)| json.len() as u64)
-                .unwrap_or(0)
+        let stored = stored_bytes_in_conn(&conn, &backup_set_id)?;
+        let projected = if idempotent {
+            stored
         } else {
-            0
+            let old_bytes = if replace_orphan {
+                existing
+                    .as_ref()
+                    .map(|(json, _)| json.len() as u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            stored
+                .saturating_sub(old_bytes)
+                .saturating_add(snapshot_json.len() as u64)
         };
-        let projected = stored_bytes_in_conn(&conn, &backup_set_id)?
-            .saturating_sub(old_bytes)
-            .saturating_add(snapshot_json.len() as u64);
         if projected > state.config.limits.max_v2_collection_total_bytes {
             return Err(conflict(
                 "collection_storage_quota_exceeded",
@@ -2033,36 +2045,6 @@ async fn put_private_block(
             .map_err(|_| BackupError::internal("backup store lock poisoned"))?;
         let latest = latest_catalog(&conn, &collection)?
             .ok_or_else(|| BackupError::internal("latest catalog missing"))?;
-        let expected_revision = collection.latest_revision + 1;
-        if block.catalog_revision != expected_revision {
-            return Err(conflict(
-                "object_catalog_revision_conflict",
-                "private block catalog_revision must equal latest_revision + 1",
-            ));
-        }
-        let max_sequence = latest
-            .private_blocks
-            .iter()
-            .filter(|entry| entry.date == date)
-            .map(|entry| entry.sequence)
-            .max()
-            .unwrap_or(0);
-        if block.sequence <= max_sequence {
-            return Err(conflict(
-                "private_sequence_conflict",
-                "private block sequence must increase monotonically for its date",
-            ));
-        }
-        if latest
-            .private_blocks
-            .iter()
-            .any(|entry| entry.date == date && entry.timezone != block.timezone)
-        {
-            return Err(conflict(
-                "private_timezone_mismatch",
-                "private block timezone does not match the date's existing timezone",
-            ));
-        }
         let existing = load_private(&conn, &backup_set_id, &date, sequence)?;
         if let Some((existing_json, _)) = &existing {
             let existing_block: PrivateDataBlock = serde_json::from_str(existing_json)
@@ -2078,6 +2060,38 @@ async fn put_private_block(
                 replace_orphan = true;
             }
         }
+        if !idempotent {
+            let expected_revision = collection.latest_revision + 1;
+            if block.catalog_revision != expected_revision {
+                return Err(conflict(
+                    "object_catalog_revision_conflict",
+                    "private block catalog_revision must equal latest_revision + 1",
+                ));
+            }
+            let max_sequence = latest
+                .private_blocks
+                .iter()
+                .filter(|entry| entry.date == date)
+                .map(|entry| entry.sequence)
+                .max()
+                .unwrap_or(0);
+            if block.sequence <= max_sequence {
+                return Err(conflict(
+                    "private_sequence_conflict",
+                    "private block sequence must increase monotonically for its date",
+                ));
+            }
+            if latest
+                .private_blocks
+                .iter()
+                .any(|entry| entry.date == date && entry.timezone != block.timezone)
+            {
+                return Err(conflict(
+                    "private_timezone_mismatch",
+                    "private block timezone does not match the date's existing timezone",
+                ));
+            }
+        }
         if !idempotent && !replace_orphan {
             let count = object_count_in_conn(&conn, "backup_private_blocks", &backup_set_id)?;
             if count >= state.config.limits.max_v2_private_blocks {
@@ -2089,17 +2103,22 @@ async fn put_private_block(
         }
         block_json = serde_json::to_string(&block)
             .map_err(|_| BackupError::internal("private block serialization failed"))?;
-        let old_bytes = if replace_orphan {
-            existing
-                .as_ref()
-                .map(|(json, _)| json.len() as u64)
-                .unwrap_or(0)
+        let stored = stored_bytes_in_conn(&conn, &backup_set_id)?;
+        let projected = if idempotent {
+            stored
         } else {
-            0
+            let old_bytes = if replace_orphan {
+                existing
+                    .as_ref()
+                    .map(|(json, _)| json.len() as u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            stored
+                .saturating_sub(old_bytes)
+                .saturating_add(block_json.len() as u64)
         };
-        let projected = stored_bytes_in_conn(&conn, &backup_set_id)?
-            .saturating_sub(old_bytes)
-            .saturating_add(block_json.len() as u64);
         if projected > state.config.limits.max_v2_collection_total_bytes {
             return Err(conflict(
                 "collection_storage_quota_exceeded",

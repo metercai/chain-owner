@@ -16,7 +16,9 @@ use crate::authorization::{
     capability_signer, check_first_acceptance, parse_authorization_header, parse_binding_body,
     require_binding_probe, validate_authorization, validate_binding, verify_with_binding,
 };
-use crate::currentness::{compare_binding, current_gate, enforce_fence, observe};
+use crate::currentness::{
+    HeadGate, compare_binding, current_gate, enforce_fence, head_gate, observe,
+};
 use crate::error::BackupError;
 use crate::http::{
     AUTHORIZATION_HEADER, json_response, no_query, object_headers, require_json_content_type,
@@ -24,7 +26,7 @@ use crate::http::{
 use crate::legacy::reject_legacy_headers;
 use crate::store::{
     Collection, binding_value, insert_binding, legacy_collection_exists, load_collection,
-    load_nonce, set_classification,
+    load_nonce, mark_host_collections_historical, set_classification,
 };
 use crate::{BackupState, now_unix, request_target, validate_backup_id};
 
@@ -76,7 +78,7 @@ fn get_binding_query_error() -> BackupError {
 
 fn mark_historical(
     state: &Arc<BackupState>,
-    backup_set_id: &str,
+    host_id: &str,
     version: Option<u64>,
     audit: Option<u64>,
     reason: &str,
@@ -85,21 +87,8 @@ fn mark_historical(
         .db
         .lock()
         .map_err(|_| BackupError::internal("backup store lock poisoned"))?;
-    set_classification(
-        &conn,
-        backup_set_id,
-        "historical",
-        version,
-        audit,
-        Some(reason),
-    )
-}
-
-fn gate_or_error(
-    observation: crate::currentness::Currentness,
-    existing: bool,
-) -> Result<HostCurrentnessBundle, BackupError> {
-    current_gate(observation, existing).map_err(|failure| failure.error)
+    mark_host_collections_historical(&conn, host_id, version, audit, reason)?;
+    Ok(())
 }
 
 async fn observe_binding(
@@ -289,14 +278,17 @@ async fn post_binding(
                 "collection is historical/archived for writes",
             ));
         }
-        let observation = observe_binding(&state, &collection.authorization).await;
-        let bundle = match current_gate(observation, true) {
+        let replay_host_id = collection.authorization.host_id.clone().unwrap_or_default();
+        let pre = match current_gate(
+            observe_binding(&state, &collection.authorization).await,
+            true,
+        ) {
             Ok(bundle) => bundle,
             Err(failure) => {
                 if failure.terminal {
                     mark_historical(
                         &state,
-                        &backup_set_id,
+                        &replay_host_id,
                         failure.state_version,
                         failure.audit_id,
                         failure.reason,
@@ -308,15 +300,15 @@ async fn post_binding(
         enforce_fence(
             collection.last_verified_state_version,
             collection.last_verified_audit_id,
-            bundle.state_version,
-            bundle.audit_id,
+            pre.state_version,
+            pre.audit_id,
         )?;
-        if compare_binding(&collection.authorization, &bundle).is_err() {
+        if compare_binding(&collection.authorization, &pre).is_err() {
             mark_historical(
                 &state,
-                &backup_set_id,
-                Some(bundle.state_version),
-                Some(bundle.audit_id),
+                &replay_host_id,
+                Some(pre.state_version),
+                Some(pre.audit_id),
                 "binding_generation_mismatch",
             )?;
             return Err(BackupError::new(
@@ -325,10 +317,97 @@ async fn post_binding(
                 "collection authority generation is historical",
             ));
         }
-        let headers = object_headers(&collection.state, None, None, false);
+        // A success replay is still a currentness gate: use a second fresh nonce at the commit
+        // boundary, advance the fence and persist the observed classification without touching
+        // immutable binding fields.
+        let final_bundle = match current_gate(
+            observe_binding(&state, &collection.authorization).await,
+            true,
+        ) {
+            Ok(bundle) => bundle,
+            Err(failure) => {
+                if failure.terminal {
+                    mark_historical(
+                        &state,
+                        &replay_host_id,
+                        failure.state_version,
+                        failure.audit_id,
+                        failure.reason,
+                    )?;
+                }
+                return Err(failure.error);
+            }
+        };
+        enforce_fence(
+            pre.state_version,
+            pre.audit_id,
+            final_bundle.state_version,
+            final_bundle.audit_id,
+        )?;
+        if compare_binding(&collection.authorization, &final_bundle).is_err() {
+            mark_historical(
+                &state,
+                &replay_host_id,
+                Some(final_bundle.state_version),
+                Some(final_bundle.audit_id),
+                "binding_generation_mismatch",
+            )?;
+            return Err(BackupError::new(
+                StatusCode::GONE,
+                "collection_archived",
+                "collection authority generation is historical",
+            ));
+        }
+        let gate = head_gate(
+            &final_bundle,
+            &backup_set_id,
+            collection.latest_revision,
+            collection.latest_digest.as_deref(),
+        );
+        let classification = match gate {
+            HeadGate::Exact => "current",
+            HeadGate::FirstAllowed => "provisional",
+            _ if collection.latest_revision == 0 => "provisional",
+            _ => "inactive",
+        };
+        {
+            let mut conn = state
+                .db
+                .lock()
+                .map_err(|_| BackupError::internal("backup store lock poisoned"))?;
+            let tx = conn
+                .transaction()
+                .map_err(|_| BackupError::internal("transaction failed"))?;
+            set_classification(
+                &tx,
+                &backup_set_id,
+                classification,
+                Some(final_bundle.state_version),
+                Some(final_bundle.audit_id),
+                None,
+            )?;
+            tx.commit()
+                .map_err(|_| BackupError::internal("transaction commit failed"))?;
+        }
+        let refreshed = {
+            let conn = state
+                .db
+                .lock()
+                .map_err(|_| BackupError::internal("backup store lock poisoned"))?;
+            load_collection(&conn, &backup_set_id)?
+        }
+        .ok_or_else(|| BackupError::internal("bound collection disappeared"))?;
+        if refreshed.state == "historical" {
+            return Err(BackupError::new(
+                StatusCode::GONE,
+                "collection_archived",
+                "collection is historical/archived for writes",
+            ));
+        }
+        let headers = object_headers(&refreshed.state, None, None, false);
         return Ok(json_response(
             StatusCode::OK,
-            binding_body(&collection, false)?,
+            binding_body(&refreshed, false)?,
             &headers,
         ));
     }
@@ -347,9 +426,37 @@ async fn post_binding(
         }
     }
     check_first_acceptance(&authorization, now)?;
-    let pre = gate_or_error(observe_binding(&state, &authorization).await, false)?;
+    let pre = match current_gate(observe_binding(&state, &authorization).await, false) {
+        Ok(bundle) => bundle,
+        Err(failure) => {
+            if failure.terminal {
+                mark_historical(
+                    &state,
+                    &host_id,
+                    failure.state_version,
+                    failure.audit_id,
+                    failure.reason,
+                )?;
+            }
+            return Err(failure.error);
+        }
+    };
     compare_new_binding(&authorization, &pre)?;
-    let final_bundle = gate_or_error(observe_binding(&state, &authorization).await, false)?;
+    let final_bundle = match current_gate(observe_binding(&state, &authorization).await, false) {
+        Ok(bundle) => bundle,
+        Err(failure) => {
+            if failure.terminal {
+                mark_historical(
+                    &state,
+                    &host_id,
+                    failure.state_version,
+                    failure.audit_id,
+                    failure.reason,
+                )?;
+            }
+            return Err(failure.error);
+        }
+    };
     enforce_fence(
         pre.state_version,
         pre.audit_id,

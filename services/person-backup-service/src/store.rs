@@ -559,7 +559,12 @@ pub fn supersede_object_authorizations(
     Ok(())
 }
 
-/// Total durable per-collection JSON bytes (catalog, objects, authorization records).
+/// Total durable per-collection JSON bytes.
+///
+/// The documented/config-example quota rule is **catalog + object JSON only**. Authorization
+/// manifests, result bodies, nonces and binding metadata are retained protocol/audit metadata and
+/// are deliberately not counted. The same rule is used for new objects, replacements,
+/// idempotent confirmations and catalog writes; idempotent mutations add no object bytes.
 pub fn stored_bytes(tx: &Transaction<'_>, backup_set_id: &str) -> Result<u64, BackupError> {
     let total: i64 = tx
         .query_row(
@@ -572,15 +577,72 @@ pub fn stored_bytes(tx: &Transaction<'_>, backup_set_id: &str) -> Result<u64, Ba
              UNION ALL \
              SELECT LENGTH(CAST(object_json AS BLOB)) FROM backup_private_blocks \
                WHERE backup_set_id = ?1 \
-             UNION ALL \
-             SELECT LENGTH(CAST(authorization_json AS BLOB)) FROM backup_write_authorizations \
-               WHERE backup_set_id = ?1 \
              )",
             params![backup_set_id],
             |row| row.get(0),
         )
         .map_err(store_error)?;
     Ok(total.max(0) as u64)
+}
+
+/// Distinct stored HostIDs that still have a non-historical collection.
+pub fn host_ids_needing_classification(conn: &Connection) -> Result<Vec<String>, BackupError> {
+    let mut statement = conn
+        .prepare(
+            "SELECT DISTINCT host_id FROM backup_collections \
+             WHERE collection_state <> 'historical' ORDER BY host_id",
+        )
+        .map_err(store_error)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(store_error)?;
+    let mut hosts = Vec::new();
+    for row in rows {
+        hosts.push(row.map_err(store_error)?);
+    }
+    Ok(hosts)
+}
+
+/// Mark every collection bound to one HostID historical in one SQLite transaction. This is used
+/// only after fresh signed HostLifecycleStatus (or signed currentness) evidence proves the Host
+/// generation non-current/terminal. The monotonic `set_classification` guard remains authoritative.
+pub fn mark_host_collections_historical(
+    conn: &Connection,
+    host_id: &str,
+    state_version: Option<u64>,
+    audit_id: Option<u64>,
+    reason: &str,
+) -> Result<usize, BackupError> {
+    let tx = conn.unchecked_transaction().map_err(store_error)?;
+    let ids: Vec<String> = {
+        let mut statement = tx
+            .prepare(
+                "SELECT backup_set_id FROM backup_collections \
+                 WHERE host_id = ?1 AND collection_state <> 'historical' \
+                 ORDER BY backup_set_id",
+            )
+            .map_err(store_error)?;
+        let rows = statement
+            .query_map(params![host_id], |row| row.get::<_, String>(0))
+            .map_err(store_error)?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row.map_err(store_error)?);
+        }
+        ids
+    };
+    for backup_set_id in &ids {
+        set_classification(
+            &tx,
+            backup_set_id,
+            "historical",
+            state_version,
+            audit_id,
+            Some(reason),
+        )?;
+    }
+    tx.commit().map_err(store_error)?;
+    Ok(ids.len())
 }
 
 /// Load one catalog JSON at an exact revision.

@@ -36,6 +36,11 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use rate_limit::V2RateLimiter;
 
+/// Host-only retirement reconciliation period. The first sweep runs immediately on startup and
+/// then every 60 seconds. Sweeps never read PCS/currentness bundles and never change state from
+/// an unavailable, unsigned or invalid lifecycle read.
+const HOST_CLASSIFICATION_INTERVAL: Duration = Duration::from_secs(60);
+
 pub(crate) struct BackupState {
     pub(crate) config: PersonBackupConfig,
     pub(crate) db: Mutex<Connection>,
@@ -113,8 +118,9 @@ fn build_state(config: PersonBackupConfig) -> Result<Arc<BackupState>, BackupErr
     }))
 }
 
-/// Build the HTTP router for tests or the binary. `service.enabled` is checked by `serve`.
-pub fn build_router_from_config(config: PersonBackupConfig) -> Result<Router, BackupError> {
+fn build_router_with_state(
+    config: PersonBackupConfig,
+) -> Result<(Router, Arc<BackupState>), BackupError> {
     let state = build_state(config)?;
     let body_limit = usize::try_from(state.config.body_limit()).unwrap_or(usize::MAX);
     let router = Router::new()
@@ -125,8 +131,63 @@ pub fn build_router_from_config(config: PersonBackupConfig) -> Result<Router, Ba
         .method_not_allowed_fallback(http::method_not_allowed)
         .layer(middleware::from_fn(http::no_store))
         .layer(DefaultBodyLimit::max(body_limit))
-        .with_state(state);
-    Ok(router)
+        .with_state(state.clone());
+    Ok((router, state))
+}
+
+/// Build the HTTP router for tests or the binary. `service.enabled` is checked by `serve`.
+pub fn build_router_from_config(config: PersonBackupConfig) -> Result<Router, BackupError> {
+    build_router_with_state(config).map(|(router, _)| router)
+}
+
+/// Perform one Host-only reconciliation sweep over all distinct stored HostIDs.
+///
+/// Each Host is read with a fresh signed `HostLifecycleStatus`; no PCS or currentness bundle is
+/// requested. All non-historical collections bound to a Host proven non-active are marked
+/// historical atomically under the service's monotonic classification guard. A transient or
+/// invalid read changes nothing. `serve` runs this once at startup and then every 60 seconds.
+pub async fn classify_stored_hosts_once(config: PersonBackupConfig) -> Result<usize, BackupError> {
+    let state = build_state(config)?;
+    sweep_stored_hosts_once(&state).await
+}
+
+async fn sweep_stored_hosts_once(state: &Arc<BackupState>) -> Result<usize, BackupError> {
+    let hosts = {
+        let conn = state
+            .db
+            .lock()
+            .map_err(|_| BackupError::internal("backup store lock poisoned"))?;
+        store::host_ids_needing_classification(&conn)?
+    };
+    let mut marked = 0usize;
+    for host_id in hosts {
+        if let currentness::HostLifecycleObservation::Terminal {
+            state_version,
+            audit_id,
+            reason,
+        } = currentness::observe_host_lifecycle(state.chain.as_ref(), &host_id).await
+        {
+            let conn = state
+                .db
+                .lock()
+                .map_err(|_| BackupError::internal("backup store lock poisoned"))?;
+            marked += store::mark_host_collections_historical(
+                &conn,
+                &host_id,
+                Some(state_version),
+                Some(audit_id),
+                reason,
+            )?;
+        }
+    }
+    Ok(marked)
+}
+
+async fn host_classification_loop(state: Arc<BackupState>) {
+    loop {
+        let _ = sweep_stored_hosts_once(&state).await;
+        tokio::time::sleep(HOST_CLASSIFICATION_INTERVAL).await;
+    }
 }
 
 /// Run the independent service until cancelled.
@@ -146,7 +207,8 @@ pub async fn serve(config: PersonBackupConfig) -> Result<(), BackupError> {
         )
     })?;
     let listen = config.service.listen.clone();
-    let app = build_router_from_config(config)?;
+    let (app, state) = build_router_with_state(config)?;
+    tokio::spawn(host_classification_loop(state));
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .map_err(|_| BackupError::internal("bind the configured backup listen address"))?;
