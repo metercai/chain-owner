@@ -30,11 +30,11 @@ max_v2_private_block_bytes = 16777216
 max_v2_collection_total_bytes = 268435456
 
 # Every write requires an online current-Host check against chain-owner.
-# When service.enabled=true, both endpoint and attestation_trust_root are
+# When service.enabled=true, both endpoint and attestation_signer_dids are
 # required and must be valid. Pin the Ed25519 did:key trust root here from
 # trusted configuration; the service never accepts a trust root from a request,
 # response, or header. timeout_ms bounds each verification call.
 [chain_owner]
 endpoint = "http://127.0.0.1:18091"
-attestation_trust_root = "did:key:z6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S"
+attestation_signer_dids = ["did:key:z6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S"]
 timeout_ms = 5000

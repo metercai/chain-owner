@@ -1,23 +1,21 @@
 //! HTTP error mapping for the Person Backup Service.
 
 use axum::Json;
-use axum::http::HeaderValue;
-use axum::http::StatusCode;
 use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
-/// A stable error code, HTTP status and message. No envelope content or key
-/// material is ever included in an error response.
+/// A stable error code, HTTP status and message. No secret or plaintext is included.
 #[derive(Debug, Clone)]
 pub struct BackupError {
     /// HTTP status code.
     pub status: StatusCode,
     /// Stable snake_case error code.
     pub code: &'static str,
-    /// Human-readable message.
+    /// Bounded human-readable message.
     pub message: String,
-    /// Optional Retry-After seconds for a 429 rate-limit response.
+    /// Optional Retry-After seconds for a 429 response.
     pub retry_after_secs: Option<u64>,
 }
 
@@ -32,21 +30,25 @@ impl BackupError {
         }
     }
 
-    /// Attach a Retry-After header value (seconds) to a rate-limited response.
+    /// Attach a Retry-After header value.
     #[must_use]
     pub fn with_retry_after(mut self, seconds: u64) -> Self {
         self.retry_after_secs = Some(seconds);
         self
     }
 
-    /// Internal storage/configuration failure.
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "storage_error", message)
+    /// Durable storage or invariant failure. The raw database error is not returned.
+    pub fn internal(_message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            "durable backup storage operation failed",
+        )
     }
 
     /// Invalid caller input.
     pub fn invalid(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::BAD_REQUEST, "invalid_request", message)
+        Self::new(StatusCode::BAD_REQUEST, "invalid_argument", message)
     }
 }
 
@@ -69,10 +71,13 @@ impl IntoResponse for BackupError {
             })),
         )
             .into_response();
-        if let Some(seconds) = retry_after {
-            if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
-                response.headers_mut().insert(RETRY_AFTER, value);
-            }
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Some(seconds) = retry_after
+            && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
+        {
+            response.headers_mut().insert(RETRY_AFTER, value);
         }
         response
     }
