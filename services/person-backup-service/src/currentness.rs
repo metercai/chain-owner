@@ -1,7 +1,5 @@
 //! Fresh chain-owner currentness reads and fail-closed classification.
 
-use std::time::Duration;
-
 use chain_sdk::ChainSdkError;
 use chain_sdk::profile_host::ProfileHostClient;
 use did_sdk::backup_authorization::BackupAuthorization;
@@ -9,6 +7,7 @@ use did_sdk::host_lifecycle::{
     HiaState, HostClaimState, HostCurrentnessBundle, HostLifecycleStatus,
 };
 
+use crate::config::ChainOwnerSection;
 use crate::error::BackupError;
 
 /// Result of one service-owned fresh currentness observation.
@@ -96,22 +95,21 @@ pub fn fresh_nonce() -> Result<String, BackupError> {
 }
 
 /// Build the pinned Profile Host client with the configured timeout.
-pub fn client(
-    endpoint: &str,
-    roots: &[String],
-    timeout_ms: u64,
-) -> Result<Option<ProfileHostClient>, BackupError> {
-    let endpoint = endpoint.trim();
-    if endpoint.is_empty() && roots.is_empty() {
+pub fn client(section: &ChainOwnerSection) -> Result<Option<ProfileHostClient>, BackupError> {
+    let endpoint = section.endpoint.trim();
+    if endpoint.is_empty() && section.attestation_signer_dids.is_empty() {
         return Ok(None);
     }
-    ProfileHostClient::with_trust_roots_and_timeout(
+    let transport = section.transport_config().map_err(|_| {
+        BackupError::internal("chain_owner strict transport configuration is invalid")
+    })?;
+    ProfileHostClient::with_pinned_transport(
         endpoint,
-        roots.iter().cloned(),
-        Duration::from_millis(timeout_ms),
+        section.attestation_signer_dids.iter().cloned(),
+        transport,
     )
     .map(Some)
-    .map_err(|error| BackupError::internal(format!("build chain-owner client: {error}")))
+    .map_err(|_| BackupError::internal("build chain-owner strict transport client"))
 }
 
 fn network_or_unavailable(error: &ChainSdkError) -> bool {

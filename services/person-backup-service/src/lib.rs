@@ -104,11 +104,7 @@ fn build_state(config: PersonBackupConfig) -> Result<Arc<BackupState>, BackupErr
     conn.busy_timeout(Duration::from_secs(5))
         .map_err(db_error)?;
     store::initialize_schema(&conn)?;
-    let chain = currentness::client(
-        &config.chain_owner.endpoint,
-        &config.chain_owner.attestation_signer_dids,
-        config.chain_owner.timeout_ms,
-    )?;
+    let chain = currentness::client(&config.chain_owner)?;
     Ok(Arc::new(BackupState {
         config: config.clone(),
         db: Mutex::new(conn),

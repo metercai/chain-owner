@@ -380,7 +380,7 @@ dependencies = [
 [[package]]
 name = "chain-sdk"
 version = "0.8.0"
-source = "git+https://github.com/metercai/chain-sdk?branch=aimail-phase1#dafd79676f886e84927db236f0c661d47e6df342"
+source = "git+https://github.com/metercai/chain-sdk?branch=aimail-phase1#e6e6ec8e9422497a66601185c98b55622cc8f35e"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -1482,6 +1482,7 @@ dependencies = [
  "hex",
  "reqwest",
  "rusqlite",
+ "secrecy",
  "serde",
  "serde_json",
  "tempfile",
@@ -1914,6 +1915,7 @@ version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
 dependencies = [
+ "serde",
  "zeroize",
 ]
 

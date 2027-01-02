@@ -29,12 +29,22 @@ max_v2_private_block_bytes = 16777216
 # Total stored bytes (catalog + object JSON) per backup_set_id.
 max_v2_collection_total_bytes = 268435456
 
-# Every write requires an online current-Host check against chain-owner.
-# When service.enabled=true, both endpoint and attestation_signer_dids are
-# required and must be valid. Pin the Ed25519 did:key trust root here from
-# trusted configuration; the service never accepts a trust root from a request,
-# response, or header. timeout_ms bounds each verification call.
+# Every binding/write uses fresh signed chain-owner currentness/lifecycle reads.
+# Strict transport is mandatory when endpoint + attestation_signer_dids are
+# configured. Pin the Ed25519 did:key HostProof signer set here from trusted
+# configuration; the service never accepts a trust root from a request,
+# response, or header.
+#
+# Literal loopback HTTP requires exactly one loopback authentication mode:
+#   - deployment header name + secret (shown below), or
+#   - loopback_auth_bearer_token = "<bearer token>".
+# HTTPS requires at least one explicitly pinned TLS root instead:
+#   tls_root_path = "/etc/person-backup/chain-owner-root.pem"
+#   or tls_root_pem = """-----BEGIN CERTIFICATE-----...-----END CERTIFICATE-----"""
+# Do not combine TLS roots with loopback HTTP or loopback auth with HTTPS.
 [chain_owner]
 endpoint = "http://127.0.0.1:18091"
 attestation_signer_dids = ["did:key:z6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S"]
 timeout_ms = 5000
+loopback_auth_header = "x-chain-owner-auth"
+loopback_auth_secret = "replace-with-deployment-secret"

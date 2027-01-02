@@ -4,8 +4,11 @@
 //! configuration only; no request, response, database row or anchor root can supply them.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
+use chain_sdk::profile_host::{ProfileHostLoopbackAuth, ProfileHostTransportConfig};
 use did_sdk::crypto::decode_did_key_pubkey;
+use secrecy::SecretString;
 use serde::Deserialize;
 
 /// Complete configuration for the Person Backup Service.
@@ -116,6 +119,16 @@ pub struct ChainOwnerSection {
     pub attestation_signer_dids: Vec<String>,
     /// Bound for each outbound chain read, in milliseconds.
     pub timeout_ms: u64,
+    /// Path to the pinned chain-owner TLS root certificate (PEM file or bundle).
+    pub tls_root_path: String,
+    /// Inline pinned chain-owner TLS root certificate (PEM bytes), used instead of or with the path.
+    pub tls_root_pem: String,
+    /// Loopback authentication header name (deployment-header mode).
+    pub loopback_auth_header: String,
+    /// Loopback authentication header value (deployment-header mode, redacted from Debug).
+    pub loopback_auth_secret: Option<SecretString>,
+    /// Loopback bearer token (bearer mode, redacted from Debug).
+    pub loopback_auth_bearer_token: Option<SecretString>,
 }
 
 impl Default for ChainOwnerSection {
@@ -124,7 +137,70 @@ impl Default for ChainOwnerSection {
             endpoint: String::new(),
             attestation_signer_dids: Vec::new(),
             timeout_ms: 5_000,
+            tls_root_path: String::new(),
+            tls_root_pem: String::new(),
+            loopback_auth_header: String::new(),
+            loopback_auth_secret: None,
+            loopback_auth_bearer_token: None,
         }
+    }
+}
+
+impl ChainOwnerSection {
+    fn has_loopback_auth_config(&self) -> bool {
+        self.loopback_auth_bearer_token.is_some()
+            || self.loopback_auth_secret.is_some()
+            || !self.loopback_auth_header.trim().is_empty()
+    }
+
+    fn has_tls_root_config(&self) -> bool {
+        !self.tls_root_path.trim().is_empty() || !self.tls_root_pem.trim().is_empty()
+    }
+
+    /// Build the chain-sdk strict transport config from this trusted service configuration.
+    ///
+    /// PEM roots may come from a file path and/or inline PEM. Secret loopback values stay in
+    /// zeroizing `SecretString`s; no secret value is included in an error message.
+    pub(crate) fn transport_config(&self) -> Result<ProfileHostTransportConfig, String> {
+        let timeout = Duration::from_millis(self.timeout_ms);
+        let mut config = ProfileHostTransportConfig::new(timeout);
+
+        if !self.tls_root_path.trim().is_empty() {
+            let pem = std::fs::read(self.tls_root_path.trim()).map_err(|_| {
+                "chain_owner.tls_root_path cannot be read as a pinned TLS root file".to_string()
+            })?;
+            if pem.is_empty() {
+                return Err("chain_owner.tls_root_path is empty".into());
+            }
+            config = config.with_tls_root_pem(pem);
+        }
+        if !self.tls_root_pem.trim().is_empty() {
+            config = config.with_tls_root_pem(self.tls_root_pem.as_bytes().to_vec());
+        }
+
+        let banner = self.loopback_auth_bearer_token.as_ref();
+        let secret = self.loopback_auth_secret.as_ref();
+        let header = self.loopback_auth_header.trim();
+        match (banner, secret, header.is_empty()) {
+            (Some(token), None, true) => {
+                config =
+                    config.with_loopback_auth(ProfileHostLoopbackAuth::BearerToken(token.clone()));
+            }
+            (None, Some(value), false) => {
+                config = config.with_loopback_auth(ProfileHostLoopbackAuth::DeploymentHeader {
+                    name: header.to_string(),
+                    value: value.clone(),
+                });
+            }
+            (None, None, true) => {}
+            _ => {
+                return Err(
+                    "chain_owner loopback auth must configure exactly one of bearer token or header+secret"
+                        .into(),
+                );
+            }
+        }
+        Ok(config)
     }
 }
 
@@ -216,6 +292,21 @@ impl PersonBackupConfig {
         }
         if endpoint_present {
             validate_endpoint(endpoint)?;
+            if endpoint.starts_with("https://") && self.chain_owner.has_loopback_auth_config() {
+                return Err(
+                    "chain_owner loopback auth must not be configured for an HTTPS endpoint".into(),
+                );
+            }
+            if endpoint.starts_with("http://") && self.chain_owner.has_tls_root_config() {
+                return Err(
+                    "chain_owner TLS roots are only for an HTTPS endpoint, not literal loopback HTTP"
+                        .into(),
+                );
+            }
+            let transport = self.chain_owner.transport_config()?;
+            transport
+                .validate_for_endpoint(endpoint)
+                .map_err(|error| format!("chain_owner strict transport is invalid: {error}"))?;
         }
         for root in &self.chain_owner.attestation_signer_dids {
             decode_did_key_pubkey(root).map_err(|error| {
@@ -243,6 +334,7 @@ mod tests {
     use super::*;
 
     const TEST_TRUST_ROOT: &str = "did:key:z6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S";
+    const TEST_TLS_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIDTDCCAjSgAwIBAgIUV5u91Pox6XaknQZVpgf4IK0qsv8wDQYJKoZIhvcNAQEL\nBQAwGzEZMBcGA1UEAwwQY2hhaW4tb3duZXIudGVzdDAeFw0yNzAxMDIwNDUyNDNa\nFw0zNjEyMzAwNDUyNDNaMBsxGTAXBgNVBAMMEGNoYWluLW93bmVyLnRlc3QwggEi\nMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCrUOdinD0FUaFQjkNcDbxLLSTf\n/oscIUoIiB+vZYaekpaJe4wU4zDVlbMJp8DEV0CdqG9EJoBAzOIu7p3SVH4U+xMx\njbM8zWijEPqCx8QjDOyoK22DrBUlTGM8IOUYIIgaju6yR3/PtreebzSp15hoBjoM\nz4ARPNQzoN1J7MzBhaoFd/v6lJiTmd/4MVvGfJDB8G6w2rahCwMd/pFMpZpn9tDU\n+QaJ9flBXqFKej5ONt0Pq2hm6AwhkDoRAEaa6X0vCSOf3T7k4dehvsS3gTogC3hW\nj6iRekDBNlhCX9yAFFXUnhl8o9XW5oR71lTzvuOabcPMiMfJ71V/KouJxW6/AgMB\nAAGjgYcwgYQwHQYDVR0OBBYEFKXaJbiLpH1LKnaQyxJ1b0xhfpJ3MB8GA1UdIwQY\nMBaAFKXaJbiLpH1LKnaQyxJ1b0xhfpJ3MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0P\nAQH/BAQDAgEGMCEGA1UdEQQaMBiCEGNoYWluLW93bmVyLnRlc3SHBH8AAAEwDQYJ\nKoZIhvcNAQELBQADggEBAKfWnA7dYIHfTA4T6bvoJEo5JOEyvAp1Nu1C7EaYoNFk\nou2TbtE5Nb8V83uJns8ppKdwbPQVzBt3pFjbr1sLYyzEGP/5XGNllJCB/vxPyqVf\nftHFdsRObal9l4lcVnbabBhX7nkvI4XzwRG7XOhwxCle20mn8HtvHrbWhdfTt08I\nBMIFEHhgYSBfPeaTnSXoipYtJZGlSQTGuKr/Haeg6wfDTovexTH//W8SXD+U8fkG\nBinZUbkasXPsBtNnKUMtLw69gBIfseRDFCeSELA/KpWjnTUeVvCpesH7f0xOgLpm\nDKFuhQ2J+hqp70stbSADoy/VH21pSa3BS+3IorjPoKc=\n-----END CERTIFICATE-----\n";
 
     fn enabled_toml(chain_owner: &str) -> String {
         format!(
@@ -302,11 +394,102 @@ mod tests {
             .validate()
             .is_err()
         );
-        PersonBackupConfig::from_toml(&enabled_toml(&format!(
+        let loopback = format!(
             "endpoint = \"http://127.0.0.1:18091\"\nattestation_signer_dids = [\"{TEST_TRUST_ROOT}\"]\ntimeout_ms = 2500"
+        );
+        assert!(
+            PersonBackupConfig::from_toml(&enabled_toml(&loopback))
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        PersonBackupConfig::from_toml(&enabled_toml(&format!(
+            "{loopback}\nloopback_auth_bearer_token = \"test-token\""
         )))
         .unwrap()
         .validate()
         .unwrap();
+        PersonBackupConfig::from_toml(&enabled_toml(&format!(
+            "{loopback}\nloopback_auth_header = \"x-chain-owner-auth\"\nloopback_auth_secret = \"test-secret\""
+        )))
+        .unwrap()
+        .validate()
+        .unwrap();
+        assert!(
+            PersonBackupConfig::from_toml(&enabled_toml(&format!(
+                "{loopback}\nloopback_auth_header = \"x-chain-owner-auth\""
+            )))
+            .unwrap()
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PersonBackupConfig::from_toml(&enabled_toml(&format!(
+                "{loopback}\nloopback_auth_bearer_token = \"test-token\"\nloopback_auth_header = \"x-chain-owner-auth\"\nloopback_auth_secret = \"test-secret\""
+            )))
+            .unwrap()
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PersonBackupConfig::from_toml(&enabled_toml(&format!(
+                "endpoint = \"https://chain-owner.test:443\"\nattestation_signer_dids = [\"{TEST_TRUST_ROOT}\"]"
+            )))
+            .unwrap()
+            .validate()
+            .is_err()
+        );
+        assert!(
+            PersonBackupConfig::from_toml(&enabled_toml(&format!(
+                "endpoint = \"https://chain-owner.test:443\"\nattestation_signer_dids = [\"{TEST_TRUST_ROOT}\"]\nloopback_auth_bearer_token = \"test-token\""
+            )))
+            .unwrap()
+            .validate()
+            .is_err()
+        );
+        PersonBackupConfig::from_toml(&enabled_toml(&format!(
+            "endpoint = \"https://chain-owner.test:443\"\nattestation_signer_dids = [\"{TEST_TRUST_ROOT}\"]\ntls_root_pem = \"\"\"\n{TEST_TLS_PEM}\"\"\""
+        )))
+        .unwrap()
+        .validate()
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("chain-owner-root.pem");
+        std::fs::write(&cert_path, TEST_TLS_PEM).unwrap();
+        PersonBackupConfig::from_toml(&enabled_toml(&format!(
+            "endpoint = \"https://chain-owner.test:443\"\nattestation_signer_dids = [\"{TEST_TRUST_ROOT}\"]\ntls_root_path = \"{}\"",
+            cert_path.display()
+        )))
+        .unwrap()
+        .validate()
+        .unwrap();
+        assert!(
+            PersonBackupConfig::from_toml(&enabled_toml(&format!(
+                "endpoint = \"http://localhost:18091\"\nattestation_signer_dids = [\"{TEST_TRUST_ROOT}\"]\nloopback_auth_bearer_token = \"test-token\""
+            )))
+            .unwrap()
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn loopback_auth_secrets_are_redacted_from_debug() {
+        let secret = "top-secret-loopback-value";
+        let text = format!(
+            "[chain_owner]\nendpoint = \"http://127.0.0.1:18091\"\nattestation_signer_dids = [\"{TEST_TRUST_ROOT}\"]\nloopback_auth_bearer_token = \"{secret}\""
+        );
+        let config = PersonBackupConfig::from_toml(&text).unwrap();
+        let debug = format!("{config:?}");
+        assert!(!debug.contains(secret));
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn checked_in_example_is_valid_and_disabled() {
+        let text = include_str!("../../../configs/person-backup-service.toml.example");
+        let config = PersonBackupConfig::from_toml(text).unwrap();
+        assert!(!config.service.enabled);
+        config.validate().unwrap();
     }
 }

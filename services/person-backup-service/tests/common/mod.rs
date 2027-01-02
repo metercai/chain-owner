@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -397,7 +397,15 @@ async fn mock_currentness(
     State(mock): State<MockChain>,
     Path(_person): Path<String>,
     RawQuery(query): RawQuery,
+    headers: HeaderMap,
 ) -> Response {
+    if !mock_auth_present(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"code":"UNAUTHORIZED","message":"loopback auth missing"})),
+        )
+            .into_response();
+    }
     let hit = mock.currentness_hits.fetch_add(1, Ordering::SeqCst) + 1;
     {
         let mut inner = mock.inner.lock().unwrap();
@@ -475,7 +483,15 @@ async fn mock_lifecycle(
     State(mock): State<MockChain>,
     Path(_host): Path<String>,
     RawQuery(query): RawQuery,
+    headers: HeaderMap,
 ) -> Response {
+    if !mock_auth_present(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"code":"UNAUTHORIZED","message":"loopback auth missing"})),
+        )
+            .into_response();
+    }
     mock.lifecycle_hits.fetch_add(1, Ordering::SeqCst);
     let Ok(nonce) = nonce_from_query(query.as_deref()) else {
         return (
@@ -542,6 +558,13 @@ async fn mock_lifecycle(
     )
     .unwrap();
     Json(proof).into_response()
+}
+
+fn mock_auth_present(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-chain-owner-test")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == "test-loopback-secret")
 }
 
 pub struct TestApp {
@@ -629,7 +652,7 @@ impl TestApp {
         let binding_digest = binding.collection_binding_digest().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let config = PersonBackupConfig::from_toml(&format!(
-            "[service]\nenabled = true\nlisten = \"127.0.0.1:0\"\nrate_limit_v2_requests_per_window = 10000\n[storage]\npath = \"{}\"\n[chain_owner]\nendpoint = \"{}\"\nattestation_signer_dids = [\"{}\"]\ntimeout_ms = 2000\n",
+            "[service]\nenabled = true\nlisten = \"127.0.0.1:0\"\nrate_limit_v2_requests_per_window = 10000\n[storage]\npath = \"{}\"\n[chain_owner]\nendpoint = \"{}\"\nattestation_signer_dids = [\"{}\"]\ntimeout_ms = 2000\nloopback_auth_header = \"x-chain-owner-test\"\nloopback_auth_secret = \"test-loopback-secret\"\n",
             temp.path().join("backup.sqlite").display(),
             chain.endpoint,
             did(CHAIN_SEED)
