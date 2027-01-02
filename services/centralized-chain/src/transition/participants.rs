@@ -99,6 +99,12 @@ pub fn apply_deactivate_participant(
     record.active = false;
     let now = context.block_time;
     let subject_id = command.participant_id.to_string();
+    let affected_hosts: Vec<String> = state
+        .host_bindings
+        .values()
+        .filter(|binding| binding.subject_kind == "participant" && binding.subject_id == subject_id)
+        .map(|binding| binding.host_id.clone())
+        .collect();
     for binding in state.host_bindings.values_mut() {
         if binding.subject_kind == "participant"
             && binding.subject_id == subject_id
@@ -108,6 +114,9 @@ pub fn apply_deactivate_participant(
             binding.revoked_at = Some(now);
             binding.updated_at = now;
         }
+    }
+    for host_id in affected_hosts {
+        crate::key_registry::finalize_nonprofile_host_role(state, &host_id, now);
     }
     Ok(TransitionOutcome::changed(()))
 }

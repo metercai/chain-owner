@@ -304,6 +304,20 @@ fn revoke_service_role_binding_moves_binding_to_history() {
 }
 
 #[test]
+fn legacy_anchor_allocation_rejects_reserved_hia_collision() {
+    let mut state = base_state();
+    let colliding = format!("0x{:064x}", state.next_anchor_seq.saturating_add(1));
+    state.reserved_hia_ids.insert(
+        colliding,
+        "reservation:0000000000000000000000000000000000000000000000000000000000000001".into(),
+    );
+    let before = state.hash();
+    let error = apply_create_anchor(&mut state, &context(), create_command()).unwrap_err();
+    assert_eq!(error.code, "HIA_ID_COLLISION");
+    assert_eq!(state.hash(), before);
+}
+
+#[test]
 fn state_hash_and_round_trip_cover_replay_ledgers() {
     let base = base_state();
     let base_hash = base.hash();
@@ -344,4 +358,78 @@ fn state_hash_fixed_vectors_include_the_replay_ledger_projection() {
         base_state().hash(),
         "sha256:ec07d53d329e4bbe080613d181751e61539066b3b14006ba21833c4a935b3ce7"
     );
+}
+
+fn state_with_service_host_binding() -> (State, String) {
+    let mut state = base_state();
+    let host = chain_sdk::keyvault_core::crypto::encode_did_key(&[0x55u8; 32]);
+    let service_id = "did:web:service.example.com";
+    state.service_identities.insert(
+        service_id.into(),
+        ServiceIdentity {
+            service_id: service_id.into(),
+            service_name: None,
+            service_kind: ServiceKind::BaseGateway,
+            role_bindings: Vec::new(),
+            state: ServiceIdentityState::Active,
+        },
+    );
+    crate::key_registry::bind_key(
+        &mut state,
+        &host,
+        chain_sdk::did_sdk::host_lifecycle::AuthorityKeyRole::Host,
+        chain_sdk::did_sdk::host_lifecycle::AuthorityPrincipalKind::Host,
+        &host,
+        None,
+        BLOCK_TIME - 10,
+        &[],
+    )
+    .unwrap();
+    state.host_bindings.insert(
+        "binding".into(),
+        HostBindingRecord {
+            binding_hash: "binding".into(),
+            subject_kind: "service".into(),
+            subject_id: service_id.into(),
+            host_id: host.clone(),
+            issuer_did: "issuer".into(),
+            claims_json: "{}".into(),
+            valid_until: Some(BLOCK_TIME + 100),
+            state: "active".into(),
+            created_at: BLOCK_TIME - 10,
+            updated_at: BLOCK_TIME - 10,
+            revoked_at: None,
+        },
+    );
+    (state, host)
+}
+
+#[test]
+fn revoking_final_host_binding_persists_host_role_retirement() {
+    let (mut state, host) = state_with_service_host_binding();
+    apply_revoke_service_host_binding(
+        &mut state,
+        &context(),
+        RevokeServiceHostBindingCommand {
+            actor: root_actor(),
+            binding_hash: "binding".into(),
+        },
+    )
+    .unwrap();
+    assert!(state.authority_key_bindings[&host].retired_at.is_some());
+}
+
+#[test]
+fn revoking_service_persists_retirement_of_its_hosts() {
+    let (mut state, host) = state_with_service_host_binding();
+    apply_revoke_service(
+        &mut state,
+        &context(),
+        RevokeServiceCommand {
+            actor: root_actor(),
+            service_id: "did:web:service.example.com".into(),
+        },
+    )
+    .unwrap();
+    assert!(state.authority_key_bindings[&host].retired_at.is_some());
 }

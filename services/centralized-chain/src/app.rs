@@ -246,13 +246,23 @@ impl AppState {
                     "persisted state hash does not match stored state",
                 ));
             }
-            if audit_entries
-                .iter()
-                .find(|entry| entry.id as u64 == audit_id)
-                .is_some_and(|entry| entry.state_hash_after != hash)
-            {
+            if audit_id > 0 {
+                let entry = audit_entries
+                    .iter()
+                    .find(|entry| entry.id as u64 == audit_id)
+                    .ok_or_else(|| {
+                        ApiError::config(format!(
+                            "successful state audit entry {audit_id} is missing from the persisted audit chain"
+                        ))
+                    })?;
+                if entry.state_hash_after != hash {
+                    return Err(ApiError::config(
+                        "persisted state hash does not match the state-producing audit entry",
+                    ));
+                }
+            } else if state_version != 0 {
                 return Err(ApiError::config(
-                    "persisted state hash does not match the state-producing audit entry",
+                    "persisted state_version is non-zero without a successful audit entry",
                 ));
             }
         }
@@ -391,4 +401,127 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    use super::*;
+    use crate::audit::GENESIS_PREV_HASH;
+    use crate::config::GenesisParticipant;
+    use crate::profile_host::test_support::valid_profile_state;
+    use crate::profile_host_state::AuthorityFloor;
+    use chain_sdk::ChainRole;
+    use chain_sdk::keyvault_core::crypto::account_id_to_ss58;
+
+    fn test_config(directory: &tempfile::TempDir) -> (ServiceConfig, String) {
+        let root = account_id_to_ss58(&[8u8; 32], 42);
+        let mut config = ServiceConfig::default();
+        config.service.listen = "127.0.0.1:0".into();
+        config.service.root_controller = root.clone();
+        config.storage.url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("state.db").display()
+        );
+        config.storage.busy_timeout_ms = 5_000;
+        config.genesis.root_controller = root.clone();
+        config.genesis.mode = "if-empty".into();
+        config.genesis.participants = vec![GenesisParticipant {
+            participant_id: 0,
+            controller_did: "did:web:root.example.com".into(),
+            operator: root.clone(),
+            chain_role: ChainRole::ChainOwner,
+            business_types: vec![],
+            authorized_domains: vec![],
+            active: true,
+        }];
+        config.admin_token = Some("test-admin".into());
+        (config, root)
+    }
+
+    fn save_state_with_audit(db: &Db, state: &State, state_version: u64, audit_id: u64) -> String {
+        let hash = state.hash();
+        let floor = AuthorityFloor::from_state(state);
+        let entry = AuditEntry::new(
+            audit_id as i64,
+            "seed".into(),
+            "system".into(),
+            "service:system".into(),
+            json!({}),
+            AuditResult::Success,
+            hash.clone(),
+            hash.clone(),
+            GENESIS_PREV_HASH.into(),
+        );
+        let entry_hash = entry.hash.clone();
+        db.save_commit(
+            state,
+            &hash,
+            &floor,
+            state_version,
+            audit_id,
+            Some(&entry),
+            None,
+        )
+        .unwrap();
+        entry_hash
+    }
+
+    #[test]
+    fn startup_rejects_invalid_profile_invariants() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, root) = test_config(&directory);
+        let mut invalid = valid_profile_state(&root);
+        let active_host = invalid
+            .host_claims
+            .values()
+            .find(|claim| claim.state == chain_sdk::did_sdk::host_lifecycle::HostClaimState::Active)
+            .unwrap()
+            .host_id
+            .clone();
+        invalid.host_claims.remove(&active_host);
+        invalid.host_claim_history.remove(&active_host);
+        {
+            let db = Db::open(&config.storage.url, 5_000).unwrap();
+            save_state_with_audit(&db, &invalid, 1, 1);
+        }
+        let error = AppState::new(config).err().unwrap();
+        assert_eq!(error.code, "CONFIG");
+        assert!(
+            error.message.contains("active Host has no HostClaim"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn startup_rejects_missing_successful_state_audit_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let (config, _) = test_config(&directory);
+        let mut state = State::from_genesis(&config.genesis);
+        state.schema_version = 4;
+        {
+            let db = Db::open(&config.storage.url, 5_000).unwrap();
+            save_state_with_audit(&db, &state, 1, 1);
+        }
+        let path = crate::db::sqlite_path(&config.storage.url);
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection.execute("DELETE FROM audit", []).unwrap();
+        connection
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'audit_head'",
+                [GENESIS_PREV_HASH],
+            )
+            .unwrap();
+        drop(connection);
+        let error = AppState::new(config).err().unwrap();
+        assert_eq!(error.code, "CONFIG");
+        assert!(
+            error
+                .message
+                .contains("successful state audit entry 1 is missing"),
+            "{}",
+            error.message
+        );
+    }
 }

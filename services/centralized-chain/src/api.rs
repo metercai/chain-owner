@@ -823,6 +823,7 @@ async fn finish_commit<T>(
             if !changed {
                 return Ok((value, false));
             }
+            crate::key_registry::sweep_expired_host_roles(&mut candidate, block_time);
             transition::consume_replay_ledgers(
                 &mut candidate,
                 block_time,
@@ -2766,9 +2767,55 @@ async fn create_anchor(
     )
     .await?;
     ensure_issuer(&actor)?;
-    let request: CreateAnchorBody = parse_body(&body)?;
+    let raw: Value = parse_body(&body)?;
+    let mut candidate_host_ids = Vec::new();
+    if let Some(host_id) = raw.get("host_id").and_then(Value::as_str) {
+        candidate_host_ids.push(host_id.to_string());
+    }
+    if let Some(host_id) = raw
+        .pointer("/claim/host_key_binding/host_id")
+        .and_then(Value::as_str)
+    {
+        candidate_host_ids.push(host_id.to_string());
+    }
+    for pointer in ["/subject/value", "/issuer_host/host_id", "/subject_host"] {
+        if let Some(host_id) = raw.pointer(pointer).and_then(Value::as_str) {
+            candidate_host_ids.push(host_id.to_string());
+        }
+    }
+    let candidate_profile = raw.get("profile").and_then(Value::as_str);
+    let hia_candidate = candidate_profile
+        .is_some_and(|profile| profile.starts_with("host.identity-anchor/"))
+        || raw.get("claim").is_some_and(Value::is_object)
+        || raw.pointer("/anchor_type/kind").and_then(Value::as_str) == Some("HostIdentityAnchor");
+    if hia_candidate {
+        let snapshot = state.snapshot().await;
+        transition::ensure_generic_hia_management_allowed(
+            &snapshot,
+            candidate_profile,
+            &candidate_host_ids,
+        )?;
+    }
+    let request: CreateAnchorBody = serde_json::from_value(raw)
+        .map_err(|error| ApiError::invalid(format!("invalid body: {error}")))?;
     transition::ensure_anchor_type_issuable(&request.anchor_type)?;
     if request.anchor_type == AnchorType::HostIdentityAnchor {
+        let mut host_ids = candidate_host_ids;
+        if let Some(AnchorSubject::Host(host_id)) = request.subject.as_ref() {
+            host_ids.push(host_id.clone());
+        }
+        if let Some(host) = request.issuer_host.as_ref() {
+            host_ids.push(host.host_id.clone());
+        }
+        if let Some(host_id) = request.subject_host.as_deref() {
+            host_ids.push(host_id.to_string());
+        }
+        let snapshot = state.snapshot().await;
+        transition::ensure_generic_hia_management_allowed(
+            &snapshot,
+            request.profile.as_deref(),
+            &host_ids,
+        )?;
         return Err(ApiError::invalid(
             "HostIdentityAnchor must use the dedicated Host identity registration endpoint",
         ));
@@ -4284,13 +4331,39 @@ async fn restore(
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
     require_admin(&state, &headers)?;
-    let snapshot: Snapshot = parse_body(&body)?;
-    if snapshot.manifest.version != "chain-owner-snapshot/4" {
+    // Inspect the outer envelope before typed v4 parsing so old/incomplete snapshots get the
+    // protocol's stable version/floor codes instead of a generic malformed-body error.
+    let outer: Value = parse_body(&body)?;
+    let version = outer
+        .get("manifest")
+        .and_then(Value::as_object)
+        .and_then(|manifest| manifest.get("version"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::invalid("snapshot manifest.version is required"))?;
+    if version != "chain-owner-snapshot/4" {
         return Err(ApiError::unprocessable(
             "UNSUPPORTED_SNAPSHOT_VERSION",
             "only chain-owner-snapshot/4 is accepted",
         ));
     }
+    let floor_value = outer
+        .get("authority_floor")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| {
+            ApiError::conflict(
+                "AUTHORITY_FLOOR_INCOMPLETE",
+                "snapshot authority_floor is missing or incomplete",
+            )
+        })?;
+    serde_json::from_value::<crate::profile_host_state::AuthorityFloor>(floor_value.clone())
+        .map_err(|_| {
+            ApiError::conflict(
+                "AUTHORITY_FLOOR_INCOMPLETE",
+                "snapshot authority_floor is missing required v2 facts",
+            )
+        })?;
+    let snapshot: Snapshot = serde_json::from_value(outer)
+        .map_err(|error| ApiError::invalid(format!("invalid snapshot body: {error}")))?;
     let signer = require_attestation(&state)?;
     if snapshot.signer != signer.signer_did() {
         return Err(ApiError::unprocessable(
@@ -4353,24 +4426,51 @@ async fn restore(
             "snapshot state_hash mismatch",
         ));
     }
-    if !snapshot.audit.is_empty() {
+    if snapshot.audit.is_empty() {
+        // `snapshot.include_audit=false` is the only configured format that omits the audit
+        // array. With audit inclusion enabled a silent omission is never accepted.
+        if state.config.snapshot.include_audit {
+            return Err(ApiError::unprocessable(
+                "INVALID_SNAPSHOT_STATE",
+                "snapshot audit array is required when snapshot.include_audit is enabled",
+            ));
+        }
+    } else {
         crate::audit::verify_chain(&snapshot.audit, &snapshot.manifest.audit_head)
             .map_err(|error| ApiError::unprocessable("INVALID_SNAPSHOT_STATE", error))?;
-        let entry = snapshot
+        let head_entry = snapshot
             .audit
             .iter()
-            .find(|entry| entry.id as u64 == snapshot.manifest.audit_id)
+            .find(|entry| entry.hash == snapshot.manifest.audit_head)
             .ok_or_else(|| {
                 ApiError::unprocessable(
                     "INVALID_SNAPSHOT_STATE",
-                    "snapshot audit_id is absent from the audit chain",
+                    "snapshot audit_head does not identify an audit entry",
                 )
             })?;
-        if entry.state_hash_after != snapshot.manifest.state_hash {
-            return Err(ApiError::unprocessable(
-                "INVALID_SNAPSHOT_STATE",
-                "snapshot state_hash does not match the state-producing audit entry",
-            ));
+        if snapshot.manifest.audit_id > 0 {
+            let entry = snapshot
+                .audit
+                .iter()
+                .find(|entry| entry.id as u64 == snapshot.manifest.audit_id)
+                .ok_or_else(|| {
+                    ApiError::unprocessable(
+                        "INVALID_SNAPSHOT_STATE",
+                        "snapshot audit_id is absent from the audit chain",
+                    )
+                })?;
+            if entry.state_hash_after != snapshot.manifest.state_hash {
+                return Err(ApiError::unprocessable(
+                    "INVALID_SNAPSHOT_STATE",
+                    "snapshot state_hash does not match the state-producing audit entry",
+                ));
+            }
+            if head_entry.id < entry.id {
+                return Err(ApiError::unprocessable(
+                    "INVALID_SNAPSHOT_STATE",
+                    "snapshot audit_head precedes the state-producing audit entry",
+                ));
+            }
         }
     }
     let floor = state.db.snapshot_floor()?;
@@ -5653,4 +5753,105 @@ async fn disable_issuance_policy(
         StatusCode::OK,
         Json(json!({"anchor_type": anchor_type, "enabled": false})),
     ))
+}
+
+#[cfg(test)]
+mod review_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    use super::*;
+    use crate::app::StateSnapshot;
+    use crate::config::GenesisParticipant;
+    use crate::config::ServiceConfig;
+    use crate::profile_host::test_support::valid_profile_state;
+    use crate::profile_host_state::AuthorityFloor;
+    use chain_sdk::keyvault_core::crypto::account_id_to_ss58;
+
+    fn review_config(root: &str) -> ServiceConfig {
+        let mut config = ServiceConfig::default();
+        config.service.listen = "127.0.0.1:0".into();
+        config.service.root_controller = root.to_string();
+        config.storage.url = "sqlite://:memory:".into();
+        config.genesis.root_controller = root.to_string();
+        config.genesis.mode = "if-empty".into();
+        config.genesis.participants = vec![GenesisParticipant {
+            participant_id: 0,
+            controller_did: "did:web:root.example.com".into(),
+            operator: root.to_string(),
+            chain_role: ChainRole::ChainOwner,
+            business_types: vec![],
+            authorized_domains: vec![],
+            active: true,
+        }];
+        config.admin_token = Some("test-admin".into());
+        config.attestation.seed_hex = "11".repeat(32);
+        config.snapshot.include_audit = false;
+        config
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_invalid_profile_invariants_without_mutating_state() {
+        let root = account_id_to_ss58(&[8u8; 32], 42);
+        let config = review_config(&root);
+        let state = AppState::new(config).unwrap();
+        let valid = valid_profile_state(&root);
+        valid.validate_invariants(&root).unwrap();
+        let mut invalid = valid;
+        let anchor = invalid
+            .anchors
+            .values_mut()
+            .find(|anchor| anchor.profile.as_deref() == Some("host.identity-anchor/v3"))
+            .unwrap();
+        anchor.payload_hash = format!("blake2b:{}", "00".repeat(32));
+        let floor = AuthorityFloor::from_state(&invalid);
+        let invalid_hash = invalid.hash();
+        let signer = state.attestation.as_ref().unwrap().clone();
+        let manifest = SnapshotManifest {
+            version: "chain-owner-snapshot/4".into(),
+            exported_at: now_unix(),
+            state_hash: invalid_hash.clone(),
+            state_version: 1,
+            audit_head: crate::audit::GENESIS_PREV_HASH.into(),
+            audit_id: 1,
+            authority_floor_version: floor.version,
+            authority_floor_digest: crate::db::floor_digest(&floor).unwrap(),
+        };
+        let signature = signer
+            .sign(&snapshot_signing_input(&manifest).unwrap())
+            .await
+            .unwrap();
+        let snapshot = Snapshot {
+            manifest,
+            state: invalid.clone(),
+            authority_floor: floor,
+            audit: Vec::new(),
+            signer: signer.signer_did().to_string(),
+            signature: hex::encode(signature),
+        };
+        {
+            let mut guard = state.state.write().await;
+            *guard = Arc::new(StateSnapshot::with_metadata(
+                invalid,
+                invalid_hash.clone(),
+                1,
+                1,
+            ));
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer test-admin"),
+        );
+        let error = restore(
+            axum::extract::State(state.clone()),
+            headers,
+            Bytes::from(serde_json::to_vec(&snapshot).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error.code, "INVALID_SNAPSHOT_INVARIANT");
+        let guard = state.state.read().await;
+        assert_eq!(guard.state().person_control_states.len(), 1);
+        assert_eq!(guard.state().hash(), invalid_hash);
+    }
 }

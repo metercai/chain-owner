@@ -428,10 +428,13 @@ pub fn apply_revoke_service_host_binding(
         return Ok(TransitionOutcome::unchanged(record.clone()));
     }
     let now = context.block_time;
+    let host_id = record.host_id.clone();
     record.state = "revoked".into();
     record.revoked_at = Some(now);
     record.updated_at = now;
-    Ok(TransitionOutcome::changed(record.clone()))
+    let revoked = record.clone();
+    crate::key_registry::finalize_nonprofile_host_role(state, &host_id, now);
+    Ok(TransitionOutcome::changed(revoked))
 }
 
 /// Apply a Participant HostBinding revoke command.
@@ -470,8 +473,11 @@ pub fn apply_revoke_participant_host_binding(
         return Ok(TransitionOutcome::unchanged(record.clone()));
     }
     let now = context.block_time;
+    let host_id = record.host_id.clone();
     record.state = "revoked".into();
     record.revoked_at = Some(now);
     record.updated_at = now;
-    Ok(TransitionOutcome::changed(record.clone()))
+    let revoked = record.clone();
+    crate::key_registry::finalize_nonprofile_host_role(state, &host_id, now);
+    Ok(TransitionOutcome::changed(revoked))
 }

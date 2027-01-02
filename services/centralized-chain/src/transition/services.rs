@@ -603,6 +603,14 @@ pub fn apply_revoke_service(
 ) -> Result<TransitionOutcome<()>, TransitionError> {
     ensure_root(&command.actor, context)?;
     let now = context.block_time;
+    let affected_hosts: Vec<String> = state
+        .host_bindings
+        .values()
+        .filter(|binding| {
+            binding.subject_kind == "service" && binding.subject_id == command.service_id
+        })
+        .map(|binding| binding.host_id.clone())
+        .collect();
     let identity = state
         .service_identities
         .get_mut(&command.service_id)
@@ -644,6 +652,9 @@ pub fn apply_revoke_service(
             binding.revoked_at = Some(now);
             binding.updated_at = now;
         }
+    }
+    for host_id in affected_hosts {
+        crate::key_registry::finalize_nonprofile_host_role(state, &host_id, now);
     }
     Ok(TransitionOutcome::changed(()))
 }

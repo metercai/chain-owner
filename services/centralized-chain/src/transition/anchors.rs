@@ -151,6 +151,41 @@ fn ensure_unique_address_owner(
     Ok(())
 }
 
+/// Classify legacy generic HIA management against the Profile Host closure rules.
+pub fn ensure_generic_hia_management_allowed(
+    state: &State,
+    profile: Option<&str>,
+    host_ids: &[String],
+) -> Result<(), TransitionError> {
+    if profile == Some("host.identity-anchor/v3")
+        || host_ids
+            .iter()
+            .any(|host_id| state.host_claims.contains_key(host_id))
+    {
+        return Err(TransitionError::conflict(
+            "PROFILE_HOST_ANCHOR_MANAGEMENT_FORBIDDEN",
+            "generic HIA management is closed for Profile Hosts",
+        ));
+    }
+    Ok(())
+}
+
+fn allocate_sequential_anchor_id(state: &mut State) -> Result<String, TransitionError> {
+    let next = state
+        .next_anchor_seq
+        .checked_add(1)
+        .ok_or_else(|| TransitionError::internal("anchor sequence overflow"))?;
+    let anchor_id = format!("0x{next:064x}");
+    if state.anchors.contains_key(&anchor_id) || state.reserved_hia_ids.contains_key(&anchor_id) {
+        return Err(TransitionError::conflict(
+            "HIA_ID_COLLISION",
+            "sequential anchor namespace collides with an existing or reserved HIA id",
+        ));
+    }
+    state.next_anchor_seq = next;
+    Ok(anchor_id)
+}
+
 /// Typed command for `POST /anchors`.
 #[derive(Debug, Clone)]
 pub struct CreateAnchorCommand {
@@ -356,8 +391,7 @@ pub fn apply_create_anchor(
         None,
         now,
     )?;
-    state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
-    let anchor_id = format!("0x{:064x}", state.next_anchor_seq);
+    let anchor_id = allocate_sequential_anchor_id(state)?;
     let record = AnchorRecord {
         anchor_id: anchor_id.clone(),
         anchor_type: command.anchor_type,
@@ -437,12 +471,35 @@ pub fn apply_revoke_anchor(
             "only submitter or ChainOwner can revoke",
         ));
     }
+    let affected_hosts = {
+        let anchor = state
+            .anchors
+            .get(&command.anchor_id)
+            .cloned()
+            .ok_or_else(|| TransitionError::not_found("ANCHOR_NOT_FOUND", "anchor missing"))?;
+        let mut hosts = std::collections::BTreeSet::new();
+        if let Some(host) = anchor.issuer_host.as_ref() {
+            hosts.insert(host.host_id.clone());
+        }
+        if let Some(host) = anchor.subject_host.as_deref() {
+            hosts.insert(host.to_string());
+        }
+        if anchor.anchor_type == AnchorType::HostIdentityAnchor
+            && let Some(AnchorSubject::Host(host)) = anchor.subject.as_ref()
+        {
+            hosts.insert(host.clone());
+        }
+        hosts
+    };
     if let Some(anchor) = state.anchors.get_mut(&command.anchor_id) {
         anchor.revoked = true;
     }
     state
         .anchor_revocation_times
         .insert(command.anchor_id.clone(), now);
+    for host_id in affected_hosts {
+        crate::key_registry::finalize_nonprofile_host_role(state, &host_id, now);
+    }
     Ok(TransitionOutcome::changed(()))
 }
 
@@ -665,8 +722,7 @@ pub async fn apply_register_host_identity_anchor(
         .host_key_binding
         .valid_until
         .unwrap_or(0);
-    state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
-    let anchor_id = format!("0x{:064x}", state.next_anchor_seq);
+    let anchor_id = allocate_sequential_anchor_id(state)?;
     state.insert_anchor(AnchorRecord {
         anchor_id: anchor_id.clone(),
         anchor_type: AnchorType::HostIdentityAnchor,
@@ -737,8 +793,7 @@ pub fn apply_submit_delegated_anchor(
         other => TransitionError::invalid(other.to_string()),
     })?;
     let actor_id = command.actor.id();
-    state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
-    let anchor_id = format!("0x{:064x}", state.next_anchor_seq);
+    let anchor_id = allocate_sequential_anchor_id(state)?;
     let record = build_delegated_anchor_record(
         anchor_id.clone(),
         actor_id,
@@ -824,8 +879,7 @@ pub fn apply_ensure_own_host_anchor(
         },
     );
     let actor_id = command.actor.id();
-    state.next_anchor_seq = state.next_anchor_seq.saturating_add(1);
-    let anchor_id = format!("0x{:064x}", state.next_anchor_seq);
+    let anchor_id = allocate_sequential_anchor_id(state)?;
     state.insert_anchor(AnchorRecord {
         anchor_id,
         anchor_type: AnchorType::HostIdentityAnchor,

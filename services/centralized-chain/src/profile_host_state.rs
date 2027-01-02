@@ -702,6 +702,7 @@ impl AuthorityFloor {
             || snapshot.consumed_governance_proofs != live.consumed_governance_proofs
             || snapshot.consumed_service_binding_ids != live.consumed_service_binding_ids
             || snapshot.consumed_reservation_nonces != live.consumed_reservation_nonces
+            || snapshot.consumed_operation_nonces != live.consumed_operation_nonces
             || snapshot.next_anchor_seq != live.next_anchor_seq
             || snapshot.next_participant_id != live.next_participant_id
         {
@@ -717,7 +718,6 @@ impl AuthorityFloor {
             || snapshot.hia_lifecycle != live.hia_lifecycle
             || snapshot.reservations != live.reservations
             || snapshot.reserved_hia_ids != live.reserved_hia_ids
-            || snapshot.consumed_operation_nonces != live.consumed_operation_nonces
         {
             Some("AUTHORITY_FLOOR_MISMATCH")
         } else if !snapshot.same_facts(live) {
@@ -725,5 +725,35 @@ impl AuthorityFloor {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operation_nonce_difference_is_a_replay_ledger_regression() {
+        let live = AuthorityFloor::from_state(&State::default());
+        let mut snapshot = live.clone();
+        snapshot.consumed_operation_nonces.insert(
+            "aa".repeat(32),
+            ConsumedOperationNonce::BackupHeadAnchor {
+                signed_anchor_digest: format!("blake2b:{}", "11".repeat(32)),
+                person_id: format!("person:{}", "22".repeat(16)),
+                host_id: "did:key:z6MkmFTQAcaCqUyvehNZtzRetuhE7Q1UBfGRRymhgNwSNUtP".into(),
+                backup_set_id: "A".repeat(43),
+                revision: 1,
+                digest: format!("blake2b:{}", "33".repeat(32)),
+                outcome: "anchored".into(),
+                state_version: 1,
+                audit_id: 1,
+            },
+        );
+        assert_eq!(snapshot.version, live.version);
+        assert_eq!(
+            live.restore_regression(&snapshot),
+            Some("REPLAY_LEDGER_AUTHORITY_REGRESSION")
+        );
     }
 }

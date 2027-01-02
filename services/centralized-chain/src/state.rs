@@ -6,6 +6,7 @@ use chain_owner_sdk::governance::business_type_str;
 use chain_owner_sdk::types::{PersonProviderRecord, PersonProviderState, ServiceAuthorityRecord};
 use chain_sdk::did_sdk::host_lifecycle::{
     AuthorityKeyBinding, AuthorityKeyRole, HostClaim, HostClaimState, PersonTombstone,
+    ReservationKind,
 };
 use chain_sdk::did_sdk::person_control::{
     PersonControlState, PersonDeletion, PersonDeletionReceipt, RecoveryTransitionReceipt,
@@ -675,6 +676,107 @@ impl State {
         Ok(())
     }
 
+    fn validate_hia_v3_evidence(&self, claim: &HostClaim, hia_id: &str) -> Result<(), String> {
+        let anchor = self
+            .anchors
+            .get(hia_id)
+            .ok_or_else(|| format!("HIA {hia_id} has no anchor"))?;
+        if anchor.anchor_type != AnchorType::HostIdentityAnchor
+            || anchor.profile.as_deref() != Some("host.identity-anchor/v3")
+            || anchor.valid_until != 0
+            || anchor.issuer_did != claim.host_id
+            || anchor.service_id.is_some()
+            || anchor.issuer_host.is_some()
+            || anchor.issuer_host_proof.is_some()
+            || anchor.subject_host.is_some()
+            || !matches!(anchor.subject.as_ref(), Some(AnchorSubject::Host(host)) if host == &claim.host_id)
+        {
+            return Err(format!(
+                "HIA {hia_id} anchor is not an exact Host-level HIA v3 record"
+            ));
+        }
+        let payload = anchor
+            .public_payload
+            .as_ref()
+            .ok_or_else(|| format!("HIA {hia_id} anchor has no public payload"))?;
+        let hia: chain_sdk::did_sdk::host_lifecycle::HostIdentityAnchorV3 =
+            serde_json::from_value(payload.clone())
+                .map_err(|error| format!("HIA {hia_id} public payload: {error}"))?;
+        hia.validate()
+            .map_err(|error| format!("HIA {hia_id} validation: {error}"))?;
+        hia.verify_host_signature()
+            .map_err(|error| format!("HIA {hia_id} Host signature: {error}"))?;
+        if hia.anchor_id != claim.hia_id
+            || hia.host_id != claim.host_id
+            || hia.host_key_binding_hash != claim.host_key_binding_hash
+            || hia.reservation_id != claim.reservation_id
+            || hia.reservation_kind != claim.reservation_kind
+        {
+            return Err(format!("HIA {hia_id} does not match its HostClaim"));
+        }
+        if hia
+            .host_identity_anchor_hash()
+            .map_err(|error| format!("HIA {hia_id} digest: {error}"))?
+            != anchor.payload_hash
+        {
+            return Err(format!(
+                "HIA {hia_id} anchor payload_hash does not match the signed HIA"
+            ));
+        }
+        let record = self
+            .host_reservations
+            .get(&claim.reservation_id)
+            .ok_or_else(|| format!("HIA {hia_id} HostClaim has no reservation evidence"))?;
+        if record.host_bootstrap_binding != hia.host_bootstrap_binding {
+            return Err(format!(
+                "HIA {hia_id} embedded bootstrap binding differs from stored binding"
+            ));
+        }
+        let signer = record.host_bootstrap_binding.signer.clone();
+        record
+            .host_bootstrap_binding
+            .verify_signature(&[signer])
+            .map_err(|error| format!("HIA {hia_id} bootstrap binding signature: {error}"))?;
+        let (stored_hia, acceptance) =
+            match claim.reservation_kind {
+                ReservationKind::Enrollment => {
+                    let activation = record.provider_host_activation.as_ref().ok_or_else(|| {
+                        format!("HIA {hia_id} has no enrollment activation evidence")
+                    })?;
+                    (
+                        &activation.host_identity_anchor,
+                        &activation.host_bootstrap_acceptance,
+                    )
+                }
+                ReservationKind::Migration => {
+                    let transition = record.recovery_transition.as_ref().ok_or_else(|| {
+                        format!("HIA {hia_id} has no migration activation evidence")
+                    })?;
+                    (
+                        &transition.host_identity_anchor,
+                        &transition.host_bootstrap_acceptance,
+                    )
+                }
+            };
+        if stored_hia != &hia {
+            return Err(format!(
+                "HIA {hia_id} differs from its accepted activation evidence"
+            ));
+        }
+        acceptance
+            .validate()
+            .map_err(|error| format!("HIA {hia_id} acceptance validation: {error}"))?;
+        acceptance
+            .verify_host_signature()
+            .map_err(|error| format!("HIA {hia_id} acceptance Host signature: {error}"))?;
+        acceptance
+            .validate_against_binding(&record.host_bootstrap_binding)
+            .map_err(|error| format!("HIA {hia_id} acceptance/bootstrap linkage: {error}"))?;
+        hia.verify_against_acceptance(acceptance)
+            .map_err(|error| format!("HIA {hia_id} HIA/acceptance linkage: {error}"))?;
+        Ok(())
+    }
+
     fn validate_profile_host_invariants(&self) -> Result<(), String> {
         // HostClaims and their append-only event histories.
         for (host_id, claim) in &self.host_claims {
@@ -769,10 +871,97 @@ impl State {
             }
         }
         for (person_id, pcs) in &self.person_control_states {
-            if let Some(claim) = self.host_claims.get(&pcs.active_host.host_id) {
-                if claim.person_id != *person_id || claim.state != HostClaimState::Active {
+            let claim = self
+                .host_claims
+                .get(&pcs.active_host.host_id)
+                .ok_or_else(|| format!("PCS {person_id} active Host has no HostClaim"))?;
+            if claim.person_id != *person_id
+                || claim.state != HostClaimState::Active
+                || claim.host_key_binding_hash != pcs.active_host.host_key_binding_hash
+                || claim.hia_id != pcs.active_host.hia_id
+                || claim.person_authority != pcs.active_host.person_authority
+                || claim.recovery_authority != pcs.recovery_authority
+            {
+                return Err(format!(
+                    "PCS {person_id} does not point to an Active matching HostClaim/HIA"
+                ));
+            }
+        }
+        // One unresolved reservation per Person and no enrollment/migration coexistence.
+        let people: BTreeSet<&str> = self
+            .person_control_states
+            .keys()
+            .chain(self.host_claims.values().map(|claim| &claim.person_id))
+            .chain(self.person_tombstones.keys())
+            .map(String::as_str)
+            .collect();
+        for person_id in people {
+            let claims: Vec<&HostClaim> = self
+                .host_claims
+                .values()
+                .filter(|claim| claim.person_id == person_id)
+                .collect();
+            let active = claims
+                .iter()
+                .filter(|claim| claim.state == HostClaimState::Active)
+                .count();
+            let reserved: Vec<&&HostClaim> = claims
+                .iter()
+                .filter(|claim| claim.state == HostClaimState::Reserved)
+                .collect();
+            let reserved_enrollment = reserved
+                .iter()
+                .filter(|claim| claim.reservation_kind == ReservationKind::Enrollment)
+                .count();
+            let reserved_migration = reserved
+                .iter()
+                .filter(|claim| claim.reservation_kind == ReservationKind::Migration)
+                .count();
+            let pcs = self.person_control_states.get(person_id);
+            let tombstoned = self.person_tombstones.contains_key(person_id);
+            if tombstoned {
+                if pcs.is_some() || active > 0 || !reserved.is_empty() {
                     return Err(format!(
-                        "PCS {person_id} does not point to an Active matching HostClaim"
+                        "tombstoned Person {person_id} retains a PCS or non-terminal reservation"
+                    ));
+                }
+                continue;
+            }
+            if reserved_enrollment > 0 && reserved_migration > 0 {
+                return Err(format!(
+                    "Person {person_id} has coexisting enrollment and migration reservations"
+                ));
+            }
+            if pcs.is_some() {
+                if active != 1 {
+                    return Err(format!(
+                        "Person {person_id} with active PCS does not have exactly one Active HostClaim"
+                    ));
+                }
+                if reserved_enrollment > 0 {
+                    return Err(format!(
+                        "Person {person_id} has an enrollment reservation coexisting with an active PCS"
+                    ));
+                }
+                if reserved_migration > 1 {
+                    return Err(format!(
+                        "Person {person_id} has more than one unresolved migration reservation"
+                    ));
+                }
+            } else {
+                if active > 0 || reserved_migration > 0 {
+                    return Err(format!(
+                        "Person {person_id} has an Active/migration claim without a current PCS"
+                    ));
+                }
+                if reserved_enrollment > 1 {
+                    return Err(format!(
+                        "Person {person_id} has more than one unresolved enrollment reservation"
+                    ));
+                }
+                if active == 0 && reserved.is_empty() && !claims.is_empty() {
+                    return Err(format!(
+                        "Person {person_id} has only retired HostClaims and no PCS/tombstone"
                     ));
                 }
             }
@@ -830,6 +1019,7 @@ impl State {
                     "HIA lifecycle {hia_id} anchor is not matching HIA v3"
                 ));
             }
+            self.validate_hia_v3_evidence(claim, hia_id)?;
             if lifecycle.state == chain_sdk::did_sdk::host_lifecycle::HiaState::Active
                 && (anchor.revoked || claim.state != HostClaimState::Active)
             {
@@ -850,6 +1040,16 @@ impl State {
                 return Err(format!(
                     "activated HostClaim {} has no HIA lifecycle",
                     claim.host_id
+                ));
+            }
+        }
+        for anchor in self.anchors.values() {
+            if anchor.profile.as_deref() == Some("host.identity-anchor/v3")
+                && !self.hia_lifecycle.contains_key(&anchor.anchor_id)
+            {
+                return Err(format!(
+                    "HIA v3 anchor {} has no permanent lifecycle record",
+                    anchor.anchor_id
                 ));
             }
         }
@@ -1047,5 +1247,92 @@ impl State {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    use super::*;
+    use crate::profile_host::test_support::valid_profile_state;
+
+    #[test]
+    fn profile_invariants_require_pcs_host_claim_and_hia_v3_linkage() {
+        let valid = valid_profile_state("root");
+        valid.validate_invariants("root").unwrap();
+
+        let mut missing_claim = valid.clone();
+        let claim = missing_claim
+            .host_claims
+            .values()
+            .find(|claim| claim.state == HostClaimState::Active)
+            .cloned()
+            .unwrap();
+        missing_claim.host_claims.remove(&claim.host_id);
+        missing_claim.host_claim_history.remove(&claim.host_id);
+        let error = missing_claim.validate_invariants("root").unwrap_err();
+        assert!(error.contains("active Host has no HostClaim"), "{error}");
+
+        let mut altered_anchor = valid.clone();
+        let anchor = altered_anchor
+            .anchors
+            .values_mut()
+            .find(|anchor| anchor.profile.as_deref() == Some("host.identity-anchor/v3"))
+            .unwrap();
+        anchor.payload_hash = format!("blake2b:{}", "00".repeat(32));
+        let error = altered_anchor.validate_invariants("root").unwrap_err();
+        assert!(error.contains("payload_hash"), "{error}");
+    }
+
+    #[test]
+    fn profile_invariants_reject_second_unresolved_reservation() {
+        let mut state = valid_profile_state("root");
+        let active = state
+            .host_claims
+            .values()
+            .find(|claim| claim.state == HostClaimState::Active)
+            .cloned()
+            .unwrap();
+        let new_host = chain_sdk::did_sdk::keyvault_core::crypto::encode_did_key(&[0x71; 32]);
+        let extra = HostClaim {
+            host_id: new_host.clone(),
+            hia_id: format!("0x{}", "71".repeat(32)),
+            reservation_id: format!("reservation:{}", "71".repeat(32)),
+            state: HostClaimState::Reserved,
+            activated_at: None,
+            retired_at: None,
+            retirement_reason: None,
+            retirement_id: None,
+            ..active
+        };
+        state.host_claims.insert(new_host.clone(), extra.clone());
+        state.host_claim_history.insert(
+            new_host.clone(),
+            vec![crate::profile_host_state::HostClaimEvent {
+                host_id: new_host.clone(),
+                sequence: 1,
+                event: "reserved".into(),
+                at: 1_700_000_001,
+                state_version: 3,
+                audit_id: 3,
+                reservation_id: extra.reservation_id.clone(),
+                retirement_reason: None,
+                retirement_id: None,
+            }],
+        );
+        state.authority_key_bindings.insert(
+            new_host.clone(),
+            AuthorityKeyBinding {
+                key_did: new_host.clone(),
+                role: AuthorityKeyRole::Host,
+                principal_kind: chain_sdk::did_sdk::host_lifecycle::AuthorityPrincipalKind::Host,
+                principal_id: new_host,
+                verification_method: None,
+                bound_at: 1_700_000_001,
+                retired_at: None,
+            },
+        );
+        let error = state.validate_invariants("root").unwrap_err();
+        assert!(error.contains("coexisting"), "{error}");
     }
 }

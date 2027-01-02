@@ -279,6 +279,42 @@ pub fn register_anchor_host_use(
     register_host_use(state, host_id, now, trust_keys)
 }
 
+/// Persist the end of a non-Profile Host-role lifetime once no current host-use authority
+/// remains. HostClaim Hosts are governed by their claim transition, not this cleanup.
+pub fn finalize_nonprofile_host_role(state: &mut State, host_id: &str, now: u64) -> bool {
+    if state.host_claims.contains_key(host_id) {
+        return false;
+    }
+    let Some(binding) = state.authority_key_bindings.get(host_id) else {
+        return false;
+    };
+    if binding.role != AuthorityKeyRole::Host || binding.retired_at.is_some() {
+        return false;
+    }
+    if nonprofile_host_use_current(state, host_id, now) {
+        return false;
+    }
+    retire_key(state, host_id, now)
+}
+
+/// Lazy cleanup for Host roles whose final host-use authority expired by time. Persisting the
+/// retirement is cleanup only: currentness already ended at the validity boundary.
+pub fn sweep_expired_host_roles(state: &mut State, now: u64) {
+    let candidates: Vec<String> = state
+        .authority_key_bindings
+        .values()
+        .filter(|binding| {
+            binding.role == AuthorityKeyRole::Host
+                && binding.retired_at.is_none()
+                && !state.host_claims.contains_key(&binding.key_did)
+        })
+        .map(|binding| binding.key_did.clone())
+        .collect();
+    for host_id in candidates {
+        finalize_nonprofile_host_role(state, &host_id, now);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]

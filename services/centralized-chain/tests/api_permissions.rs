@@ -2431,6 +2431,23 @@ async fn ensure_sib_host_support(fixture: &Fixture, service_id: &str) {
         .unwrap_or_else(|| HostRef::from_binding(&issuer_host_hkb));
     let mut state_guard = fixture.state.state.write().await;
     let state = Arc::make_mut(&mut *state_guard);
+    if !state
+        .authority_key_bindings
+        .contains_key(&issuer_host_hkb.host_id)
+    {
+        state.authority_key_bindings.insert(
+            issuer_host_hkb.host_id.clone(),
+            chain_sdk::did_sdk::host_lifecycle::AuthorityKeyBinding {
+                key_did: issuer_host_hkb.host_id.clone(),
+                role: chain_sdk::did_sdk::host_lifecycle::AuthorityKeyRole::Host,
+                principal_kind: chain_sdk::did_sdk::host_lifecycle::AuthorityPrincipalKind::Host,
+                principal_id: issuer_host_hkb.host_id.clone(),
+                verification_method: None,
+                bound_at: now.saturating_sub(60).max(1),
+                retired_at: None,
+            },
+        );
+    }
     let has_service_binding = state.host_bindings.values().any(|record| {
         if record.state != "active"
             || record.subject_kind != "service"
@@ -4097,10 +4114,9 @@ async fn service_host_binding_survives_snapshot_and_restore() {
         .await
         .unwrap();
     let restore_status = restore.status();
-    if !restore_status.is_success() {
-        let restore_body = restore.text().await.unwrap();
-        panic!("restore failed: {restore_status}: {restore_body}");
-    }
+    assert_eq!(restore_status, reqwest::StatusCode::CONFLICT);
+    let restore_error: Value = restore.json().await.unwrap();
+    assert_eq!(restore_error["code"], "HOST_ROLE_AUTHORITY_REGRESSION");
     let status: Value = reqwest::get(format!(
         "{}/service-host-bindings/{binding_hash}/status",
         fixture.base
@@ -4110,7 +4126,7 @@ async fn service_host_binding_survives_snapshot_and_restore() {
     .json()
     .await
     .unwrap();
-    assert_eq!(status["state"], "active");
+    assert_eq!(status["state"], "revoked");
 
     let mut tampered = snapshot.clone();
     tampered["state"]["host_bindings"][binding_hash.as_str()]["state"] = json!("revoked");
@@ -4121,7 +4137,9 @@ async fn service_host_binding_survives_snapshot_and_restore() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "INVALID_SNAPSHOT_STATE");
 }
 
 #[cfg(feature = "test-host-provider")]
@@ -4162,6 +4180,35 @@ async fn revoking_service_revokes_its_active_service_host_bindings() {
     let record = &snapshot["state"]["host_bindings"][binding_hash.as_str()];
     assert_eq!(record["state"], "revoked");
     assert!(record["revoked_at"].as_u64().is_some());
+    assert_host_role_retired(&fixture, &target_hkb.host_id, &"a1".repeat(32)).await;
+}
+
+#[cfg(feature = "test-host-provider")]
+async fn assert_host_role_retired(fixture: &Fixture, host_id: &str, nonce: &str) {
+    let proof: chain_sdk::did_sdk::host_lifecycle::HostProof = reqwest::get(format!(
+        "{}/authority-key-bindings/{host_id}?nonce={nonce}",
+        fixture.base
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let status = chain_sdk::did_sdk::host_lifecycle::AuthorityKeyBindingStatus::verify_proof(
+        &proof,
+        &[signer_did(0x11)],
+        nonce,
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(
+        status.status,
+        chain_sdk::did_sdk::host_lifecycle::AuthorityKeyBindingStatusKind::Bound
+    );
+    assert!(
+        status.binding.unwrap().retired_at.is_some(),
+        "Host role lifetime must be persisted as retired"
+    );
 }
 
 #[cfg(feature = "test-host-provider")]
@@ -4231,6 +4278,7 @@ async fn revoked_service_host_binding_cannot_anchor_a_new_host() {
     )
     .await;
     assert_eq!(revoke.status(), reqwest::StatusCode::OK);
+    assert_host_role_retired(&fixture, &target_hkb.host_id, &"a2".repeat(32)).await;
 
     let anchor = test_initial_host_identity_anchor(&target_hkb, &target_seed, binding);
     let registration = post(
@@ -4241,12 +4289,9 @@ async fn revoked_service_host_binding_cannot_anchor_a_new_host() {
         serde_json::to_value(&anchor).unwrap(),
     )
     .await;
-    assert_eq!(
-        registration.status(),
-        reqwest::StatusCode::UNPROCESSABLE_ENTITY
-    );
+    assert_eq!(registration.status(), reqwest::StatusCode::CONFLICT);
     let error: Value = registration.json().await.unwrap();
-    assert_eq!(error["code"], "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE");
+    assert_eq!(error["code"], "HOST_ROLE_HISTORY_FORBIDDEN");
 }
 
 #[cfg(feature = "test-host-provider")]
@@ -4397,6 +4442,7 @@ async fn participant_host_binding_requires_root_for_offer_issue_and_revoke() {
     assert_eq!(revoke.status(), reqwest::StatusCode::OK);
     let revoked: Value = revoke.json().await.unwrap();
     assert_eq!(revoked["state"], "revoked");
+    assert_host_role_retired(&fixture, &target_hkb.host_id, &"a3".repeat(32)).await;
     let status: Value = reqwest::get(format!(
         "{}/participant-host-bindings/{binding_hash}/status",
         fixture.base
@@ -4490,12 +4536,9 @@ async fn revoked_participant_host_binding_cannot_anchor_a_new_host() {
         serde_json::to_value(&anchor).unwrap(),
     )
     .await;
-    assert_eq!(
-        registration.status(),
-        reqwest::StatusCode::UNPROCESSABLE_ENTITY
-    );
+    assert_eq!(registration.status(), reqwest::StatusCode::CONFLICT);
     let error: Value = registration.json().await.unwrap();
-    assert_eq!(error["code"], "HOST_IDENTITY_AUTHORITY_NOT_ACTIVE");
+    assert_eq!(error["code"], "HOST_ROLE_HISTORY_FORBIDDEN");
 }
 
 #[cfg(feature = "test-host-provider")]
@@ -7831,7 +7874,7 @@ async fn profile_host_enrollment_currentness_backup_snapshot_and_deletion() {
         .unwrap();
     assert_eq!(restore.status(), StatusCode::CONFLICT);
     let error: Value = restore.json().await.unwrap();
-    assert_eq!(error["code"], "BACKUP_COLLECTION_HIGH_WATER_REGRESSION");
+    assert_eq!(error["code"], "REPLAY_LEDGER_AUTHORITY_REGRESSION");
 
     // Exact replay and a fresh no-op both retain the existing write receipt shape.
     let replay_response = reqwest::Client::new()
@@ -8247,8 +8290,166 @@ async fn profile_host_migration_retires_source_and_keeps_person_current() {
     assert_eq!(bundle.host_claim.host_id, target_host);
     assert_eq!(bundle.person_control_state.recovery_authority, r1);
 
-    // Deleting a migrated Person preserves the historical source retirement and includes both
-    // Host identities in the deletion evidence.
+    // A second migration must be allowed even though the first source HIA is now historically
+    // Retired: only the current PCS Host's HIA governs source eligibility.
+    let a2_seed = [0xa2u8; 32];
+    let r2_seed = [0xb2u8; 32];
+    let target2_seed = [0x39u8; 32];
+    let a2 = did_key_for_seed(&a2_seed);
+    let r2 = did_key_for_seed(&r2_seed);
+    let target2_host = did_key_for_seed(&target2_seed);
+    let target2_hkb = test_host_key_binding(
+        &target2_seed,
+        [0x43; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        None,
+    );
+    let target2_hkb_hash = target2_hkb.binding_hash();
+    let nonce2 = "8b".repeat(32);
+    let migration2_body = chain_sdk::did_sdk::host_lifecycle::HostReservationBody {
+        profile: "aimail.host-reservation/v1".into(),
+        kind: chain_sdk::did_sdk::host_lifecycle::ReservationKind::Migration,
+        host_id: target2_host.clone(),
+        host_key_binding_hash: target2_hkb_hash.clone(),
+        person_id: profile.person_id.clone(),
+        person_authority: a2.clone(),
+        recovery_authority: r2.clone(),
+        reservation_nonce: nonce2.clone(),
+        provider_id: None,
+        provider_authorization: None,
+        provider_authorization_digest: None,
+        previous_epoch: Some(bundle.person_control_state.epoch),
+        previous_state_digest: Some(bundle.person_control_state.state_digest.clone()),
+    };
+    let migration2_reservation =
+        chain_sdk::did_sdk::host_lifecycle::HostReservation::sign_migration(
+            migration2_body,
+            target2_hkb,
+            &a2_seed,
+            &r2_seed,
+            &r1_seed,
+            &target2_seed,
+        )
+        .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("{}/host-reservations", fixture.base))
+        .json(&migration2_reservation)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "second migration reservation failed: {text}"
+    );
+    let proof: chain_sdk::did_sdk::host_lifecycle::HostProof = serde_json::from_str(&text).unwrap();
+    let migration2_receipt = chain_sdk::did_sdk::host_lifecycle::HostReservationReceiptPayload::verify_proof_with_current_recovery_authority(
+        &proof,
+        &[signer_did(0x11)],
+        &nonce2,
+        &r1,
+    )
+    .unwrap();
+    let bootstrap2 = migration2_receipt.host_bootstrap_binding;
+    let target2_claim = migration2_receipt.host_claim;
+    let acceptance2 = chain_sdk::did_sdk::host_lifecycle::HostBootstrapAcceptance::for_binding(
+        &bootstrap2,
+        profile.person_id.clone(),
+        a2.clone(),
+        r2.clone(),
+        now_unix().max(bootstrap2.issued_at),
+        &target2_seed,
+    )
+    .unwrap();
+    let hia2 = chain_sdk::did_sdk::host_lifecycle::HostIdentityAnchorV3::for_acceptance(
+        &acceptance2,
+        &bootstrap2,
+        &target2_seed,
+    )
+    .unwrap();
+    let transition2_nonce = "8c".repeat(32);
+    let transition2_body = chain_sdk::did_sdk::host_lifecycle::RecoveryTransitionV2Body {
+        person_id: profile.person_id.clone(),
+        previous_epoch: bundle.person_control_state.epoch,
+        previous_state_digest: bundle.person_control_state.state_digest.clone(),
+        new_active_host: PersonActiveHost {
+            host_id: target2_host.clone(),
+            host_key_binding_hash: target2_hkb_hash,
+            hia_id: target2_claim.hia_id.clone(),
+            person_authority: a2.clone(),
+        },
+        new_recovery_authority: r2.clone(),
+        reservation_id: migration2_reservation.reservation_id().unwrap(),
+        host_identity_anchor_hash: hia2.host_identity_anchor_hash().unwrap(),
+        host_bootstrap_acceptance_hash: acceptance2.host_bootstrap_acceptance_hash().unwrap(),
+        nonce: transition2_nonce.clone(),
+        issued_at: now_unix(),
+    };
+    let transition2 = chain_sdk::did_sdk::host_lifecycle::RecoveryTransitionV2::sign(
+        transition2_body,
+        hia2,
+        acceptance2,
+        &r1_seed,
+        &target2_seed,
+        &a2_seed,
+        &r2_seed,
+    )
+    .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/host-reservations/{}/migration-activation",
+            fixture.base,
+            migration2_reservation.reservation_id().unwrap()
+        ))
+        .json(&transition2)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "second migration activation failed: {text}"
+    );
+    let proof: chain_sdk::did_sdk::host_lifecycle::HostProof = serde_json::from_str(&text).unwrap();
+    let migration2_receipt =
+        chain_sdk::did_sdk::host_lifecycle::HostMigrationActivationReceiptPayload::verify_proof(
+            &proof,
+            &[signer_did(0x11)],
+            &transition2_nonce,
+        )
+        .unwrap();
+    assert_eq!(migration2_receipt.person_control_state.epoch, 3);
+    assert_eq!(
+        migration2_receipt.person_control_state.active_host.host_id,
+        target2_host
+    );
+    let bundle2: chain_sdk::did_sdk::host_lifecycle::HostProof = reqwest::get(format!(
+        "{}/person-control-states/{}/host-currentness?nonce={}",
+        fixture.base,
+        profile.person_id,
+        "14".repeat(32)
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let bundle = chain_sdk::did_sdk::host_lifecycle::HostCurrentnessBundle::verify_proof(
+        &bundle2,
+        &[signer_did(0x11)],
+        &"14".repeat(32),
+        now_unix(),
+    )
+    .unwrap();
+
+    // Deleting a twice-migrated Person preserves both historical source retirements and includes
+    // all three Host identities and leaves in the deletion evidence.
     let deletion_nonce = "ac".repeat(16);
     let deletion_body = PersonDeletionBody {
         person_id: profile.person_id.clone(),
@@ -8257,7 +8458,7 @@ async fn profile_host_migration_retires_source_and_keeps_person_current() {
         nonce: deletion_nonce.clone(),
         issued_at: now,
     };
-    let deletion = PersonDeletion::sign(deletion_body, &target_seed, &r1_seed).unwrap();
+    let deletion = PersonDeletion::sign(deletion_body, &target2_seed, &r2_seed).unwrap();
     let response = reqwest::Client::new()
         .post(format!(
             "{}/person-control-states/{}/deletions",
@@ -8279,11 +8480,11 @@ async fn profile_host_migration_retires_source_and_keeps_person_current() {
         &proof,
         &[signer_did(0x11)],
         &deletion_nonce,
-        &r1,
+        &r2,
     )
     .unwrap();
-    assert_eq!(result.retired_host_claims.len(), 2);
-    assert_eq!(result.host_retirement_attestations.len(), 2);
+    assert_eq!(result.retired_host_claims.len(), 3);
+    assert_eq!(result.host_retirement_attestations.len(), 3);
 }
 
 #[tokio::test]
@@ -8357,6 +8558,41 @@ async fn profile_host_legacy_currentness_and_hia_management_are_refused() {
     )
     .await;
     assert_eq!(renew.status(), StatusCode::GONE);
+
+    // A raw HIA v3 object and a generic HostIdentityAnchor create body for a claimed Host both
+    // reach the transition-level Profile guard and return the stable 409, not a parse 400.
+    let raw_hia = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        serde_json::to_value(&profile.activation.host_identity_anchor).unwrap(),
+    )
+    .await;
+    assert_eq!(raw_hia.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        raw_hia.json::<Value>().await.unwrap()["code"],
+        "PROFILE_HOST_ANCHOR_MANAGEMENT_FORBIDDEN"
+    );
+    let claimed_hia_body = json!({
+        "anchor_type": {"kind": "HostIdentityAnchor"},
+        "payload_hash": "blake2b:aa",
+        "valid_until": 0,
+        "subject": {"kind": "Host", "value": profile.host_id}
+    });
+    let claimed_hia = post(
+        &fixture,
+        &fixture.issuer,
+        "create_anchor",
+        "/anchors",
+        claimed_hia_body,
+    )
+    .await;
+    assert_eq!(claimed_hia.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        claimed_hia.json::<Value>().await.unwrap()["code"],
+        "PROFILE_HOST_ANCHOR_MANAGEMENT_FORBIDDEN"
+    );
 }
 
 #[tokio::test]
@@ -8412,7 +8648,66 @@ async fn profile_host_migration_cancel_preserves_person_and_retires_target_keys(
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "migration reservation failed: {text}"
+    );
+    let proof: chain_sdk::did_sdk::host_lifecycle::HostProof = serde_json::from_str(&text).unwrap();
+    let migration_receipt = chain_sdk::did_sdk::host_lifecycle::HostReservationReceiptPayload::verify_proof_with_current_recovery_authority(
+        &proof,
+        &[signer_did(0x11)],
+        &nonce,
+        &did_key_for_seed(&profile.r0_seed),
+    )
+    .unwrap();
+    let bootstrap = migration_receipt.host_bootstrap_binding;
+    let target_claim = migration_receipt.host_claim;
+    let acceptance = chain_sdk::did_sdk::host_lifecycle::HostBootstrapAcceptance::for_binding(
+        &bootstrap,
+        profile.person_id.clone(),
+        a1.clone(),
+        r1.clone(),
+        now_unix().max(bootstrap.issued_at),
+        &target_seed,
+    )
+    .unwrap();
+    let hia = chain_sdk::did_sdk::host_lifecycle::HostIdentityAnchorV3::for_acceptance(
+        &acceptance,
+        &bootstrap,
+        &target_seed,
+    )
+    .unwrap();
+    let transition_nonce = "8b".repeat(32);
+    let transition_body = chain_sdk::did_sdk::host_lifecycle::RecoveryTransitionV2Body {
+        person_id: profile.person_id.clone(),
+        previous_epoch: source_pcs.epoch,
+        previous_state_digest: source_pcs.state_digest.clone(),
+        new_active_host: PersonActiveHost {
+            host_id: target_host.clone(),
+            host_key_binding_hash: target_hkb_hash.clone(),
+            hia_id: target_claim.hia_id.clone(),
+            person_authority: a1.clone(),
+        },
+        new_recovery_authority: r1.clone(),
+        reservation_id: reservation.reservation_id().unwrap(),
+        host_identity_anchor_hash: hia.host_identity_anchor_hash().unwrap(),
+        host_bootstrap_acceptance_hash: acceptance.host_bootstrap_acceptance_hash().unwrap(),
+        nonce: transition_nonce.clone(),
+        issued_at: now_unix(),
+    };
+    let transition = chain_sdk::did_sdk::host_lifecycle::RecoveryTransitionV2::sign(
+        transition_body,
+        hia,
+        acceptance,
+        &profile.r0_seed,
+        &target_seed,
+        &a1_seed,
+        &r1_seed,
+    )
+    .unwrap();
     let cancel_nonce = "8c".repeat(32);
     let cancel = chain_sdk::did_sdk::host_lifecycle::HostReservationCancel {
         profile: "aimail.host-reservation-cancel/v1".into(),
@@ -8516,4 +8811,266 @@ async fn profile_host_migration_cancel_preserves_person_and_retires_target_keys(
         lifecycle.host_claim_state,
         chain_sdk::did_sdk::host_lifecycle::HostClaimState::Retired
     );
+
+    let activation_url = format!(
+        "{}/host-reservations/{}/migration-activation",
+        fixture.base,
+        reservation.reservation_id().unwrap()
+    );
+    let retired_attempt = reqwest::Client::new()
+        .post(&activation_url)
+        .json(&transition)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retired_attempt.status(), StatusCode::GONE);
+    assert_eq!(
+        retired_attempt.json::<Value>().await.unwrap()["code"],
+        "HOST_CLAIM_RETIRED"
+    );
+
+    let deletion_nonce = "91".repeat(16);
+    let deletion = PersonDeletion::sign(
+        PersonDeletionBody {
+            person_id: profile.person_id.clone(),
+            previous_epoch: source_pcs.epoch,
+            previous_state_digest: source_pcs.state_digest.clone(),
+            nonce: deletion_nonce,
+            issued_at: now,
+        },
+        &profile.host_seed,
+        &profile.r0_seed,
+    )
+    .unwrap();
+    let deleted = reqwest::Client::new()
+        .post(format!(
+            "{}/person-control-states/{}/deletions",
+            fixture.base, profile.person_id
+        ))
+        .json(&deletion)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+    let tombstoned_attempt = reqwest::Client::new()
+        .post(&activation_url)
+        .json(&transition)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tombstoned_attempt.status(), StatusCode::GONE);
+    assert_eq!(
+        tombstoned_attempt.json::<Value>().await.unwrap()["code"],
+        "PERSON_TOMBSTONED"
+    );
+}
+
+fn enrollment_reservation_with_provider_fields(
+    provider_id: &str,
+    provider_seed: &[u8; 32],
+    provider_service_id: &str,
+    verification_method: &str,
+    person_byte: u8,
+    host_byte: u8,
+    nonce_byte: u8,
+) -> chain_sdk::did_sdk::host_lifecycle::HostReservation {
+    let now = now_unix();
+    let a0_seed = [0xa7u8; 32];
+    let r0_seed = [0xb7u8; 32];
+    let host_seed = [host_byte; 32];
+    let a0 = did_key_for_seed(&a0_seed);
+    let r0 = did_key_for_seed(&r0_seed);
+    let host_id = did_key_for_seed(&host_seed);
+    let person_id = format!("person:{}", format!("{person_byte:02x}").repeat(16));
+    let reserve_nonce = format!("{nonce_byte:02x}").repeat(32);
+    let hkb = test_host_key_binding(
+        &host_seed,
+        [0x45; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        None,
+    );
+    let hkb_hash = hkb.binding_hash();
+    let authorization = chain_sdk::did_sdk::host_lifecycle::ProviderReservationAuthorization {
+        profile: "aimail.provider-reservation-authorization/v1".into(),
+        provider_id: provider_id.to_string(),
+        provider_service_id: provider_service_id.to_string(),
+        verification_method: verification_method.to_string(),
+        reservation_nonce: reserve_nonce.clone(),
+        person_id: person_id.clone(),
+        person_authority: a0.clone(),
+        recovery_authority: r0.clone(),
+        host_id,
+        host_key_binding_hash: hkb_hash.clone(),
+        issued_at: now,
+        expires_at: now + 600,
+        provider_signature: String::new(),
+    }
+    .sign(provider_seed)
+    .unwrap();
+    let authorization_digest = authorization.provider_authorization_digest().unwrap();
+    let body = chain_sdk::did_sdk::host_lifecycle::HostReservationBody {
+        profile: "aimail.host-reservation/v1".into(),
+        kind: chain_sdk::did_sdk::host_lifecycle::ReservationKind::Enrollment,
+        host_id: did_key_for_seed(&host_seed),
+        host_key_binding_hash: hkb_hash,
+        person_id,
+        person_authority: a0,
+        recovery_authority: r0,
+        reservation_nonce: reserve_nonce,
+        provider_id: Some(provider_id.to_string()),
+        provider_authorization: Some(authorization),
+        provider_authorization_digest: Some(authorization_digest),
+        previous_epoch: None,
+        previous_state_digest: None,
+    };
+    chain_sdk::did_sdk::host_lifecycle::HostReservation::sign_enrollment(
+        body, hkb, &a0_seed, &r0_seed, &host_seed,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn enrollment_reservation_rejects_provider_service_and_method_mismatch() {
+    let fixture = fixture().await;
+    let profile = make_profile_reservation(&fixture, 0x51, 0x46, 0x94).await;
+    let method = format!("{}#person-issuer", profile.provider_id);
+    let cases = [
+        (
+            profile.provider_id.as_str(),
+            "did:web:other-provider.example.com",
+            method.as_str(),
+        ),
+        (
+            profile.provider_id.as_str(),
+            profile.provider_id.as_str(),
+            "did:web:profile-provider.example.com#wrong-issuer",
+        ),
+    ];
+    for (index, (provider_id, service_id, verification_method)) in cases.into_iter().enumerate() {
+        let reservation = enrollment_reservation_with_provider_fields(
+            provider_id,
+            &profile.provider_seed,
+            service_id,
+            verification_method,
+            0x52 + index as u8,
+            0x47 + index as u8,
+            0x95 + index as u8,
+        );
+        let response = reqwest::Client::new()
+            .post(format!("{}/host-reservations", fixture.base))
+            .json(&reservation)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["code"], "INVALID_PROVIDER_AUTHORIZATION");
+    }
+}
+
+#[tokio::test]
+async fn snapshot_v4_envelope_floor_and_audit_regressions() {
+    let fixture = fixture().await;
+    register_anchor_type(&fixture, "IssuedVc").await;
+    let client = reqwest::Client::new();
+    let snapshot: Value = client
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snapshot["manifest"]["version"], "chain-owner-snapshot/4");
+    assert!(!snapshot["audit"].as_array().unwrap().is_empty());
+
+    // A realistic old v3 snapshot lacks the v4 floor and must still map to the version code.
+    let legacy_v3 = json!({
+        "manifest": {
+            "version": "chain-owner-snapshot/3",
+            "exported_at": snapshot["manifest"]["exported_at"],
+            "state_hash": snapshot["manifest"]["state_hash"],
+            "audit_head": snapshot["manifest"]["audit_head"],
+            "audit_id": snapshot["manifest"]["audit_id"]
+        },
+        "state": {},
+        "audit": [],
+        "signer": snapshot["signer"],
+        "signature": snapshot["signature"]
+    });
+    let response = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&legacy_v3)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["code"],
+        "UNSUPPORTED_SNAPSHOT_VERSION"
+    );
+
+    let mut missing_floor = snapshot.clone();
+    missing_floor
+        .as_object_mut()
+        .unwrap()
+        .remove("authority_floor");
+    let response = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&missing_floor)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["code"],
+        "AUTHORITY_FLOOR_INCOMPLETE"
+    );
+
+    let mut partial_floor = snapshot.clone();
+    partial_floor["authority_floor"]
+        .as_object_mut()
+        .unwrap()
+        .remove("host_claims");
+    let response = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&partial_floor)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["code"],
+        "AUTHORITY_FLOOR_INCOMPLETE"
+    );
+
+    let mut omitted_audit = snapshot.clone();
+    omitted_audit["audit"] = json!([]);
+    let response = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&omitted_audit)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["code"],
+        "INVALID_SNAPSHOT_STATE"
+    );
+
+    let accepted = client
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&snapshot)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
 }

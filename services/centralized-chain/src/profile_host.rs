@@ -562,6 +562,20 @@ pub fn create_reservation(
             }
             let (key, _) =
                 ensure_provider(state, provider_id, ctx.block_time, provider_public_key)?;
+            let provider = state.person_providers.get(provider_id).ok_or_else(|| {
+                invalid(
+                    "INVALID_PROVIDER_AUTHORIZATION",
+                    "Provider disappeared during authorization validation",
+                )
+            })?;
+            if auth.provider_service_id != provider.service_id
+                || auth.verification_method != provider.verification_method
+            {
+                return Err(invalid(
+                    "INVALID_PROVIDER_AUTHORIZATION",
+                    "Provider authorization service identity or verification method does not match the active Provider record",
+                ));
+            }
             auth.validate_at(ctx.block_time)
                 .map_err(|error| invalid("INVALID_PROVIDER_AUTHORIZATION", error.to_string()))?;
             auth.verify_provider_signature(&key)
@@ -618,10 +632,17 @@ pub fn create_reservation(
                     "source HostClaim does not match current PCS",
                 ));
             }
-            if state.hia_lifecycle.values().any(|record| {
-                record.person_id == current.person_id && record.state == HiaState::Retired
-            }) {
-                return Err(conflict("PCS_EPOCH_STALE", "source HIA is retired"));
+            match state.hia_lifecycle.get(&current.active_host.hia_id) {
+                Some(record) if record.state == HiaState::Retired => {
+                    return Err(conflict("PCS_EPOCH_STALE", "source HIA is retired"));
+                }
+                Some(_) => {}
+                None => {
+                    return Err(conflict(
+                        "PCS_EPOCH_STALE",
+                        "source HIA lifecycle is missing",
+                    ));
+                }
             }
             reservation
                 .verify_migration_for_state(&current)
@@ -1174,6 +1195,12 @@ fn migration_replay(
     let Some(stored) = record.recovery_transition.as_ref() else {
         return Ok(None);
     };
+    if state.person_tombstones.contains_key(&record.person_id) {
+        return Err(gone(
+            "PERSON_TOMBSTONED",
+            "PersonID was permanently tombstoned",
+        ));
+    }
     if stored != transition {
         return Err(conflict(
             "ACTIVATION_CONFLICT",
@@ -1291,11 +1318,23 @@ pub fn begin_migration_activation(
             MigrationActivationOutcome::Replay(payload),
         ));
     }
+    if state.person_tombstones.contains_key(&record.person_id) {
+        return Err(gone(
+            "PERSON_TOMBSTONED",
+            "PersonID was permanently tombstoned",
+        ));
+    }
     let target_claim = state
         .host_claims
         .get(&record.host_id)
         .cloned()
         .ok_or_else(|| conflict("HOST_CLAIM_NOT_FOUND", "reservation has no HostClaim"))?;
+    if target_claim.state == HostClaimState::Retired {
+        return Err(gone(
+            "HOST_CLAIM_RETIRED",
+            "migration target HostClaim is retired",
+        ));
+    }
     if target_claim.state != HostClaimState::Reserved {
         return Err(conflict(
             "ACTIVATION_CONFLICT",
@@ -2798,4 +2837,239 @@ pub fn apply_backup_head(
 
 fn internal_pcs(message: String) -> TransitionError {
     TransitionError::internal(message)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    use super::*;
+    use chain_owner_sdk::types::{PersonProviderRecord, PersonProviderState};
+    use chain_sdk::did_sdk::host::{HOST_KEY_BINDING_PROFILE, HOST_ROOT_SCHEME, HostKeyBinding};
+    use chain_sdk::did_sdk::person_control::{InitialRegistrationBody, PersonActiveHost};
+    use chain_sdk::keyvault_core::crypto::ed25519::sign_with_seed;
+    use chain_sdk::keyvault_core::crypto::encode_did_key;
+    use chain_sdk::{ChainRole, ParticipantRecord};
+
+    const TIME: u64 = 1_700_000_000;
+
+    fn seed_key(seed: &[u8; 32]) -> [u8; 32] {
+        chain_sdk::did_sdk::keyvault_core::crypto::ed25519_dalek::SigningKey::from_bytes(seed)
+            .verifying_key()
+            .to_bytes()
+    }
+
+    fn did(seed: &[u8; 32]) -> String {
+        encode_did_key(&seed_key(seed))
+    }
+
+    fn hkb(seed: &[u8; 32]) -> HostKeyBinding {
+        let mut binding = HostKeyBinding {
+            profile: HOST_KEY_BINDING_PROFILE.into(),
+            host_id: did(seed),
+            issued_at: TIME - 60,
+            valid_from: Some(TIME - 60),
+            valid_until: None,
+            host_root_scheme: HOST_ROOT_SCHEME,
+            host_fingerprint_provider: "test.provider".into(),
+            signature: Vec::new(),
+        };
+        binding.signature = sign_with_seed(seed, &binding.signing_input());
+        binding
+    }
+
+    /// Build a fully activated enrollment Profile state using only state transitions.
+    pub(crate) fn valid_profile_state(root: &str) -> State {
+        let signer_seed = [0x11u8; 32];
+        let signer_did = did(&signer_seed);
+        let provider_seed = [0x61u8; 32];
+        let provider_service = "did:web:provider.example.com";
+        let provider_id = "provider-a";
+        let a0_seed = [0xa0u8; 32];
+        let r0_seed = [0xb0u8; 32];
+        let host_seed = [0x32u8; 32];
+        let person_id = format!("person:{}", "11".repeat(16));
+        let reserve_nonce = "77".repeat(32);
+        let host_key = did(&host_seed);
+        let hkb = hkb(&host_seed);
+
+        let mut state = State {
+            schema_version: 4,
+            ..State::default()
+        };
+        state.participants.insert(
+            0,
+            ParticipantRecord {
+                participant_id: 0,
+                controller_did: "did:web:root.example.com".into(),
+                operator: root.to_string(),
+                chain_role: ChainRole::ChainOwner,
+                business_types: vec![],
+                authorized_domains: vec![],
+                active: true,
+            },
+        );
+        state.account_participant.insert(root.to_string(), 0);
+        state
+            .did_participant
+            .insert("did:web:root.example.com".into(), 0);
+        state.next_participant_id = 1;
+        state.person_providers.insert(
+            provider_id.to_string(),
+            PersonProviderRecord {
+                provider_id: provider_id.to_string(),
+                display_name: "Profile Provider".into(),
+                service_id: provider_service.to_string(),
+                verification_method: format!("{provider_service}#issuer"),
+                assurance: vec!["phase1-simple".into()],
+                auth_endpoint: "https://provider.example.com/enroll".into(),
+                auth_metadata: None,
+                state: PersonProviderState::Active,
+                is_default: false,
+                revision: 1,
+                valid_from: 1,
+                valid_until: None,
+                created_at: 1,
+                updated_at: 1,
+            },
+        );
+        let context = TransitionContext {
+            block_time: TIME,
+            root_controller: root.to_string(),
+            host_bindings_enabled: false,
+            issuer_policy: Default::default(),
+            trusted_signer_dids: vec![signer_did.clone()],
+        };
+        let provider_public = seed_key(&provider_seed);
+        key_registry::bind_key(
+            &mut state,
+            &encode_did_key(&provider_public),
+            AuthorityKeyRole::ProviderIssuer,
+            AuthorityPrincipalKind::Provider,
+            provider_id,
+            Some(&format!("{provider_service}#issuer")),
+            TIME,
+            &[signer_did.clone()],
+        )
+        .unwrap();
+        let authorization = hl::ProviderReservationAuthorization {
+            profile: hl::PROVIDER_RESERVATION_AUTHORIZATION_PROFILE.into(),
+            provider_id: provider_id.into(),
+            provider_service_id: provider_service.into(),
+            verification_method: format!("{provider_service}#issuer"),
+            reservation_nonce: reserve_nonce.clone(),
+            person_id: person_id.clone(),
+            person_authority: did(&a0_seed),
+            recovery_authority: did(&r0_seed),
+            host_id: host_key.clone(),
+            host_key_binding_hash: hkb.binding_hash(),
+            issued_at: TIME,
+            expires_at: TIME + 600,
+            provider_signature: String::new(),
+        }
+        .sign(&provider_seed)
+        .unwrap();
+        let body = hl::HostReservationBody {
+            profile: hl::HOST_RESERVATION_PROFILE.into(),
+            kind: hl::ReservationKind::Enrollment,
+            host_id: host_key.clone(),
+            host_key_binding_hash: hkb.binding_hash(),
+            person_id: person_id.clone(),
+            person_authority: did(&a0_seed),
+            recovery_authority: did(&r0_seed),
+            reservation_nonce: reserve_nonce.clone(),
+            provider_id: Some(provider_id.into()),
+            provider_authorization_digest: Some(
+                authorization.provider_authorization_digest().unwrap(),
+            ),
+            provider_authorization: Some(authorization),
+            previous_epoch: None,
+            previous_state_digest: None,
+        };
+        let reservation =
+            hl::HostReservation::sign_enrollment(body, hkb, &a0_seed, &r0_seed, &host_seed)
+                .unwrap();
+        let reservation_id = reservation.reservation_id().unwrap();
+        let outcome = create_reservation(
+            &mut state,
+            &context,
+            reservation,
+            Some(provider_public),
+            1,
+            1,
+        )
+        .unwrap();
+        let signing_input = match outcome.value {
+            ReservationCreateOutcome::Pending {
+                reservation_id: pending,
+                signing_input,
+            } => {
+                assert_eq!(pending, reservation_id);
+                signing_input
+            }
+            ReservationCreateOutcome::Replay(_) => panic!("unexpected reservation replay"),
+        };
+        let signature = hex::encode(sign_with_seed(&signer_seed, &signing_input));
+        finish_bootstrap(&mut state, &reservation_id, &signature).unwrap();
+        let record = state
+            .host_reservations
+            .get(&reservation_id)
+            .unwrap()
+            .clone();
+        let bootstrap = record.host_bootstrap_binding;
+        let claim = state.host_claims.get(&host_key).unwrap().clone();
+        let acceptance = hl::HostBootstrapAcceptance::for_binding(
+            &bootstrap,
+            person_id.clone(),
+            did(&a0_seed),
+            did(&r0_seed),
+            TIME,
+            &host_seed,
+        )
+        .unwrap();
+        let hia =
+            hl::HostIdentityAnchorV3::for_acceptance(&acceptance, &bootstrap, &host_seed).unwrap();
+        let initial = hl::HostInitialRegistration::sign(
+            InitialRegistrationBody {
+                provider_id: provider_id.into(),
+                person_id,
+                canonical_nickname: "profile person".into(),
+                active_host: PersonActiveHost {
+                    host_id: host_key.clone(),
+                    host_key_binding_hash: claim.host_key_binding_hash.clone(),
+                    hia_id: claim.hia_id.clone(),
+                    person_authority: did(&a0_seed),
+                },
+                recovery_authority: did(&r0_seed),
+            },
+            &host_seed,
+        )
+        .unwrap();
+        let activation = hl::ProviderHostActivation {
+            profile: hl::PROVIDER_HOST_ACTIVATION_PROFILE.into(),
+            provider_id: provider_id.into(),
+            provider_service_id: provider_service.into(),
+            verification_method: format!("{provider_service}#issuer"),
+            reservation_id: reservation_id.clone(),
+            reserved_hia_id: record.reserved_hia_id.clone(),
+            host_id: host_key,
+            host_key_binding_hash: claim.host_key_binding_hash.clone(),
+            host_identity_anchor: hia,
+            host_bootstrap_acceptance: acceptance,
+            initial_registration: initial,
+            provider_signature: String::new(),
+        }
+        .sign(&provider_seed)
+        .unwrap();
+        apply_enrollment_activation(
+            &mut state,
+            &context,
+            &reservation_id,
+            activation,
+            Some(provider_public),
+            2,
+            2,
+        )
+        .unwrap();
+        state
+    }
 }
