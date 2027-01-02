@@ -8046,6 +8046,247 @@ async fn activate_profile_enrollment(
 }
 
 #[tokio::test]
+async fn profile_host_enrollment_activation_replay_preserves_original_receipt() {
+    let fixture = fixture().await;
+    let profile = make_profile_reservation(&fixture, 0x2a, 0x3b, 0x7a).await;
+    let reservation_id = profile.reservation.reservation_id().unwrap();
+    let activation_nonce = profile.reservation.body.reservation_nonce.clone();
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!(
+            "{}/host-reservations/{reservation_id}/enrollment-activation",
+            fixture.base
+        ))
+        .json(&profile.activation)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "activation failed: {text}");
+    let first_raw: Value = serde_json::from_str(&text).unwrap();
+    let first_proof: chain_sdk::did_sdk::host_lifecycle::HostProof =
+        serde_json::from_str(&text).unwrap();
+    let first_receipt =
+        chain_sdk::did_sdk::host_lifecycle::HostEnrollmentActivationReceiptPayload::verify_proof(
+            &first_proof,
+            &[signer_did(0x11)],
+            &activation_nonce,
+        )
+        .unwrap();
+    assert_eq!(
+        first_raw["payload"]["state_version"].as_u64(),
+        Some(first_receipt.state_version)
+    );
+    assert_eq!(
+        first_raw["payload"]["audit_id"].as_u64(),
+        Some(first_receipt.audit_id)
+    );
+    assert!(first_receipt.state_version > 0);
+    assert!(first_receipt.audit_id > 0);
+
+    let activation_snapshot: Value = client
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let activation_state_version = activation_snapshot["manifest"]["state_version"]
+        .as_u64()
+        .unwrap();
+    let activation_audit_id = activation_snapshot["manifest"]["audit_id"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(first_receipt.state_version, activation_state_version);
+    assert_eq!(first_receipt.audit_id, activation_audit_id);
+    let events = activation_snapshot["state"]["host_claim_history"][profile.host_id.as_str()]
+        .as_array()
+        .unwrap();
+    let activated_events: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["event"] == "activated")
+        .collect();
+    assert_eq!(activated_events.len(), 1);
+    assert_eq!(
+        activated_events[0]["state_version"].as_u64(),
+        Some(first_receipt.state_version)
+    );
+    assert_eq!(
+        activated_events[0]["audit_id"].as_u64(),
+        Some(first_receipt.audit_id)
+    );
+
+    // Advance the PCS and global state version through unrelated backup-head commits.
+    let backup_set = pc_backup_set(0xc1);
+    for (revision, digest_byte, nonce_byte) in [(1u64, 0x11u8, 0x81u8), (2, 0x12, 0x82)] {
+        let body = chain_sdk::did_sdk::person_control::BackupHeadAnchorBody {
+            person_id: profile.person_id.clone(),
+            backup_set_id: backup_set.clone(),
+            revision,
+            digest: pc_digest(digest_byte),
+            nonce: format!("{nonce_byte:02x}").repeat(32),
+            issued_at: now_unix(),
+        };
+        let signature = sign_object(
+            chain_sdk::did_sdk::person_control::BACKUP_HEAD_ANCHOR_DOMAIN,
+            &body,
+            &profile.host_seed,
+        )
+        .unwrap();
+        let response = client
+            .put(format!("{}/backup-heads/{backup_set}", fixture.base))
+            .json(&BackupHeadAnchor {
+                body,
+                host_signature: signature,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let later_snapshot: Value = client
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let later_state_version = later_snapshot["manifest"]["state_version"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(later_state_version, activation_state_version + 2);
+    let current_pcs = &later_snapshot["state"]["person_control_states"][profile.person_id.as_str()];
+    assert_eq!(current_pcs["active_backup_set_id"], json!(backup_set));
+    assert!(current_pcs["backup_head"].is_object());
+    assert_ne!(
+        current_pcs,
+        &serde_json::to_value(&first_receipt.person_control_state).unwrap()
+    );
+
+    // Re-sign the original activation payload with fresh proof metadata.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let replay = client
+        .post(format!(
+            "{}/host-reservations/{reservation_id}/enrollment-activation",
+            fixture.base
+        ))
+        .json(&profile.activation)
+        .send()
+        .await
+        .unwrap();
+    let replay_status = replay.status();
+    let replay_text = replay.text().await.unwrap();
+    assert_eq!(
+        replay_status,
+        StatusCode::OK,
+        "replay failed: {replay_text}"
+    );
+    let replay_raw: Value = serde_json::from_str(&replay_text).unwrap();
+    let replay_proof: chain_sdk::did_sdk::host_lifecycle::HostProof =
+        serde_json::from_str(&replay_text).unwrap();
+    let replay_receipt =
+        chain_sdk::did_sdk::host_lifecycle::HostEnrollmentActivationReceiptPayload::verify_proof(
+            &replay_proof,
+            &[signer_did(0x11)],
+            &activation_nonce,
+        )
+        .unwrap();
+    assert_eq!(replay_receipt, first_receipt);
+    assert_eq!(replay_receipt.state_version, activation_state_version);
+    assert_eq!(replay_receipt.audit_id, activation_audit_id);
+    assert_eq!(replay_raw["payload"], first_raw["payload"]);
+    assert_eq!(replay_raw["proof"]["domain"], first_raw["proof"]["domain"]);
+    assert_eq!(replay_raw["proof"]["nonce"], json!(activation_nonce));
+    assert!(
+        replay_raw["proof"]["attested_at"].as_u64().unwrap()
+            > first_raw["proof"]["attested_at"].as_u64().unwrap()
+    );
+    assert_ne!(
+        replay_raw["proof"]["signature"],
+        first_raw["proof"]["signature"]
+    );
+    let unchanged_snapshot: Value = client
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        unchanged_snapshot["manifest"]["state_version"].as_u64(),
+        Some(later_state_version)
+    );
+    assert_eq!(
+        unchanged_snapshot["state"]["person_control_states"][profile.person_id.as_str()],
+        current_pcs.clone()
+    );
+
+    // The new provenance fields are part of the signed payload; changing either invalidates it.
+    for (field, replacement) in [
+        ("state_version", first_receipt.state_version + 1),
+        ("audit_id", first_receipt.audit_id + 1),
+    ] {
+        let mut tampered = first_raw.clone();
+        tampered["payload"][field] = json!(replacement);
+        let tampered_proof: chain_sdk::did_sdk::host_lifecycle::HostProof =
+            serde_json::from_value(tampered).unwrap();
+        assert!(
+            chain_sdk::did_sdk::host_lifecycle::HostEnrollmentActivationReceiptPayload::verify_proof(
+                &tampered_proof,
+                &[signer_did(0x11)],
+                &activation_nonce,
+            )
+            .is_err(),
+            "tampered {field} must fail proof verification"
+        );
+    }
+}
+
+#[tokio::test]
+async fn profile_host_enrollment_activation_replay_fails_closed_without_original_event() {
+    let fixture = fixture().await;
+    let profile = make_profile_reservation(&fixture, 0x2b, 0x3c, 0x7b).await;
+    let first = activate_profile_enrollment(&fixture, &profile).await;
+    assert!(first.state_version > 0);
+    {
+        let mut guard = fixture.state.state.write().await;
+        let state = Arc::make_mut(&mut *guard);
+        let events = state.host_claim_history.get_mut(&profile.host_id).unwrap();
+        let before = events.len();
+        events.retain(|event| event.event != "activated");
+        assert_eq!(events.len(), before - 1);
+        state.refresh_hash();
+    }
+    let reservation_id = profile.reservation.reservation_id().unwrap();
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/host-reservations/{reservation_id}/enrollment-activation",
+            fixture.base
+        ))
+        .json(&profile.activation)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "missing original activation metadata must fail closed: {body}"
+    );
+    let error: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(error["code"], "INTERNAL");
+    assert!(error.get("payload").is_none());
+}
+
+#[tokio::test]
 async fn profile_host_enrollment_cancel_tombstones_and_replays() {
     let fixture = fixture().await;
     let profile = make_profile_reservation(&fixture, 0x21, 0x34, 0x78).await;

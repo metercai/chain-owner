@@ -1179,13 +1179,7 @@ async fn activate_host_reservation_enrollment(
     let replay = record
         .provider_host_activation
         .as_ref()
-        .is_some_and(|stored| stored == &activation)
-        && snapshot
-            .host_claims
-            .get(&record.host_id)
-            .is_some_and(|claim| {
-                claim.state == chain_sdk::did_sdk::host_lifecycle::HostClaimState::Active
-            });
+        .is_some_and(|stored| stored == &activation);
     let provider_key = if replay {
         None
     } else {

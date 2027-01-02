@@ -945,38 +945,94 @@ fn activation_replay(
         .host_claims
         .get(&record.host_id)
         .cloned()
-        .ok_or_else(|| conflict("HOST_CLAIM_NOT_FOUND", "reservation has no HostClaim"))?;
+        .ok_or_else(|| {
+            TransitionError::internal("original enrollment activation HostClaim is unavailable")
+        })?;
     match claim.state {
         HostClaimState::Retired => Err(gone("HOST_CLAIM_RETIRED", "HostClaim is retired")),
-        HostClaimState::Reserved => Err(conflict(
-            "ACTIVATION_CONFLICT",
-            "activation evidence exists but HostClaim is still reserved",
+        HostClaimState::Reserved => Err(TransitionError::internal(
+            "original enrollment activation HostClaim is still reserved",
         )),
         HostClaimState::Active => {
-            let pcs = state
-                .person_control_states
-                .get(&record.person_id)
-                .cloned()
-                .ok_or_else(|| {
-                    conflict(
-                        "ACTIVATION_CONFLICT",
-                        "active HostClaim has no PersonControlState",
-                    )
-                })?;
-            if pcs.active_host.host_id != record.host_id
-                || pcs.active_host.hia_id != record.reserved_hia_id
-            {
-                return Err(conflict(
-                    "ACTIVATION_CONFLICT",
-                    "stored activation does not describe the current PCS",
+            let activated = state
+                .host_claim_history
+                .get(&record.host_id)
+                .into_iter()
+                .flatten()
+                .filter(|event| {
+                    event.event == "activated"
+                        && event.host_id == record.host_id
+                        && event.reservation_id == record.reservation_id
+                })
+                .collect::<Vec<_>>();
+            let [activated] = activated.as_slice() else {
+                return Err(TransitionError::internal(
+                    "original enrollment activation event metadata is unavailable",
+                ));
+            };
+            if activated.sequence != 2 {
+                return Err(TransitionError::internal(
+                    "original enrollment activation event sequence is invalid",
                 ));
             }
-            let hia = activation.host_identity_anchor.clone();
-            Ok(Some(hl::HostEnrollmentActivationReceiptPayload {
+            let pcs = PersonControlState::initial(&activation.initial_registration.body).map_err(
+                |error| {
+                    TransitionError::internal(format!(
+                        "original enrollment activation PCS is unavailable: {error}"
+                    ))
+                },
+            )?;
+            let reservation = &record.host_reservation;
+            let hia_id = reservation.reserved_hia_id().map_err(|error| {
+                TransitionError::internal(format!(
+                    "original enrollment reservation HIA ID is unavailable: {error}"
+                ))
+            })?;
+            let original_claim = HostClaim {
+                profile: hl::HOST_LIFECYCLE_STATUS_PROFILE.to_string(),
+                host_id: reservation.body.host_id.clone(),
+                host_key_binding_hash: reservation.body.host_key_binding_hash.clone(),
+                person_id: reservation.body.person_id.clone(),
+                reservation_kind: reservation.body.kind,
+                provider_id: reservation.body.provider_id.clone(),
+                provider_authorization_digest: reservation
+                    .body
+                    .provider_authorization_digest
+                    .clone(),
+                person_authority: reservation.body.person_authority.clone(),
+                recovery_authority: reservation.body.recovery_authority.clone(),
+                hia_id,
+                reservation_id: record.reservation_id.clone(),
+                state: HostClaimState::Active,
+                reserved_at: record.host_bootstrap_binding.issued_at,
+                activated_at: Some(activated.at),
+                retired_at: None,
+                retirement_reason: None,
+                retirement_id: None,
+            };
+            original_claim.validate().map_err(|error| {
+                TransitionError::internal(format!(
+                    "original enrollment activation HostClaim is invalid: {error}"
+                ))
+            })?;
+            if claim != original_claim {
+                return Err(TransitionError::internal(
+                    "current HostClaim does not match the original enrollment activation",
+                ));
+            }
+            let payload = hl::HostEnrollmentActivationReceiptPayload {
                 person_control_state: pcs,
-                host_claim: claim,
-                host_identity_anchor: hia,
-            }))
+                host_claim: original_claim,
+                host_identity_anchor: activation.host_identity_anchor.clone(),
+                state_version: activated.state_version,
+                audit_id: activated.audit_id,
+            };
+            payload.validate().map_err(|error| {
+                TransitionError::internal(format!(
+                    "original enrollment activation receipt is invalid: {error}"
+                ))
+            })?;
+            Ok(Some(payload))
         }
     }
 }
@@ -1182,6 +1238,8 @@ pub fn apply_enrollment_activation(
         person_control_state: pcs,
         host_claim: activated_claim,
         host_identity_anchor: activation.host_identity_anchor,
+        state_version,
+        audit_id,
     };
     payload.validate().map_err(map_activation_shape)?;
     Ok(TransitionOutcome::changed(payload))
