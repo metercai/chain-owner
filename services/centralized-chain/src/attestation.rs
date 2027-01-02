@@ -13,6 +13,7 @@ use secrecy::SecretString;
 
 use crate::config::AttestationSection;
 use crate::error::ApiError;
+use chain_sdk::did_sdk::host_lifecycle::{HostProof, HostProofMetadata};
 
 #[derive(Clone)]
 enum SigningKeyBackend {
@@ -136,6 +137,36 @@ impl AttestationSigner {
     /// Signer DID (`did:key`) embedded in proofs.
     pub fn signer_did(&self) -> &str {
         &self.signer_did
+    }
+
+    /// Sign a Profile Host proof over the parsed payload using the configured signer.
+    pub async fn sign_host_proof(
+        &self,
+        payload: serde_json::Value,
+        domain: &str,
+        nonce: &str,
+        attested_at: u64,
+    ) -> Result<HostProof, ApiError> {
+        let mut proof = HostProof {
+            payload,
+            proof: HostProofMetadata {
+                version: 1,
+                domain: domain.to_string(),
+                nonce: nonce.to_string(),
+                attested_at,
+                signer: self.signer_did.to_string(),
+                signature: String::new(),
+            },
+        };
+        let input = proof
+            .signing_input()
+            .map_err(|error| ApiError::internal(format!("HostProof signing input: {error}")))?;
+        let signature = self.sign(&input).await?;
+        proof.proof.signature = hex::encode(signature);
+        proof
+            .validate()
+            .map_err(|error| ApiError::internal(format!("HostProof validation: {error}")))?;
+        Ok(proof)
     }
 
     /// Sign an anchor attestation input.

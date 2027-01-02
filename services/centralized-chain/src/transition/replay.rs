@@ -132,6 +132,7 @@ mod tests {
             root_controller: "root".into(),
             host_bindings_enabled: false,
             issuer_policy: super::super::IssuerPolicy::default(),
+            trusted_signer_dids: Vec::new(),
         }
     }
 

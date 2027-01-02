@@ -206,6 +206,20 @@ pub fn apply_create_anchor(
     context: &TransitionContext,
     mut command: CreateAnchorCommand,
 ) -> Result<TransitionOutcome<String>, TransitionError> {
+    if command.profile.as_deref() == Some("host.identity-anchor/v3")
+        || (command.anchor_type == AnchorType::HostIdentityAnchor
+            && command
+                .public_payload
+                .as_ref()
+                .and_then(|payload| payload.get("profile"))
+                .and_then(Value::as_str)
+                == Some("host.identity-anchor/v3"))
+    {
+        return Err(TransitionError::conflict(
+            "PROFILE_HOST_ANCHOR_MANAGEMENT_FORBIDDEN",
+            "HIA v3 is created only by Profile Host activation",
+        ));
+    }
     ensure_issuer(&command.actor)?;
     let actor_id = command.actor.id();
     let live_actor = state
@@ -306,6 +320,34 @@ pub fn apply_create_anchor(
             command.valid_until = max_valid_until;
         }
     }
+    let mut host_uses = std::collections::BTreeSet::new();
+    if let Some(host) = command.issuer_host.as_ref() {
+        host_uses.insert(host.host_id.clone());
+    }
+    if let Some(host_id) = command.subject_host.as_deref() {
+        host_uses.insert(host_id.to_string());
+    }
+    if command.anchor_type == AnchorType::HostIdentityAnchor
+        && let Some(AnchorSubject::Host(host_id)) = command.subject.as_ref()
+    {
+        host_uses.insert(host_id.clone());
+    }
+    for host_id in host_uses {
+        if command.anchor_type == AnchorType::HostIdentityAnchor
+            && state.host_claims.contains_key(&host_id)
+        {
+            return Err(TransitionError::conflict(
+                "PROFILE_HOST_ANCHOR_MANAGEMENT_FORBIDDEN",
+                "generic HIA management is closed for Profile Hosts",
+            ));
+        }
+        crate::key_registry::register_anchor_host_use(
+            state,
+            &host_id,
+            now,
+            &context.trusted_signer_dids,
+        )?;
+    }
     ensure_unique_address_owner(
         &state.anchors,
         &command.anchor_type,
@@ -363,12 +405,13 @@ pub struct RevokeAnchorCommand {
 /// Apply a revoke-anchor command.
 pub fn apply_revoke_anchor(
     state: &mut State,
-    _context: &TransitionContext,
+    context: &TransitionContext,
     command: RevokeAnchorCommand,
 ) -> Result<TransitionOutcome<()>, TransitionError> {
     ensure_issuer(&command.actor)?;
     let is_root = command.actor.role() == ChainRole::ChainOwner;
-    let anchor = state.anchors.get_mut(&command.anchor_id).ok_or_else(|| {
+    let now = context.block_time;
+    let anchor = state.anchors.get(&command.anchor_id).ok_or_else(|| {
         TransitionError::not_found(
             "ANCHOR_NOT_FOUND",
             format!("anchor {} not found", command.anchor_id),
@@ -380,12 +423,26 @@ pub fn apply_revoke_anchor(
             format!("anchor {} already revoked", command.anchor_id),
         ));
     }
+    let profile_hia = anchor.profile.as_deref() == Some("host.identity-anchor/v3")
+        || (anchor.anchor_type == AnchorType::HostIdentityAnchor
+            && state.host_claims.contains_key(&anchor.issuer_did));
+    if profile_hia {
+        return Err(TransitionError::conflict(
+            "PROFILE_HOST_ANCHOR_MANAGEMENT_FORBIDDEN",
+            "Profile Host HIA anchors are managed only by Host lifecycle transitions",
+        ));
+    }
     if anchor.submitter_id != command.actor.id() && !is_root {
         return Err(TransitionError::forbidden(
             "only submitter or ChainOwner can revoke",
         ));
     }
-    anchor.revoked = true;
+    if let Some(anchor) = state.anchors.get_mut(&command.anchor_id) {
+        anchor.revoked = true;
+    }
+    state
+        .anchor_revocation_times
+        .insert(command.anchor_id.clone(), now);
     Ok(TransitionOutcome::changed(()))
 }
 
@@ -402,55 +459,15 @@ pub struct RenewAnchorCommand {
 
 /// Apply a renew-anchor command.
 pub fn apply_renew_anchor(
-    state: &mut State,
-    context: &TransitionContext,
-    command: RenewAnchorCommand,
+    _state: &mut State,
+    _context: &TransitionContext,
+    _command: RenewAnchorCommand,
 ) -> Result<TransitionOutcome<()>, TransitionError> {
-    ensure_issuer(&command.actor)?;
-    let is_root = command.actor.role() == ChainRole::ChainOwner;
-    let anchor = state.anchors.get(&command.anchor_id).ok_or_else(|| {
-        TransitionError::not_found(
-            "ANCHOR_NOT_FOUND",
-            format!("anchor {} not found", command.anchor_id),
-        )
-    })?;
-    if anchor.revoked {
-        return Err(TransitionError::conflict(
-            "ANCHOR_REVOKED",
-            "anchor is revoked",
-        ));
-    }
-    ensure_anchor_type_issuable(&anchor.anchor_type)?;
-    if anchor.valid_until == 0 {
-        return Err(TransitionError::conflict(
-            "ANCHOR_PERMANENT",
-            "anchor is permanent",
-        ));
-    }
-    if anchor.submitter_id != command.actor.id() && !is_root {
-        return Err(TransitionError::forbidden(
-            "only submitter or ChainOwner can renew",
-        ));
-    }
-    if command.valid_until == 0 {
-        return Err(TransitionError::invalid("new valid_until must be > 0"));
-    }
-    ensure_unique_address_owner(
-        &state.anchors,
-        &anchor.anchor_type,
-        anchor.subject.as_ref(),
-        anchor.service_id.as_deref(),
-        Some(&command.anchor_id),
-        context.block_time,
-    )?;
-    let Some(anchor) = state.anchors.get_mut(&command.anchor_id) else {
-        return Err(TransitionError::not_found(
-            "ANCHOR_NOT_FOUND",
-            format!("anchor {} not found", command.anchor_id),
-        ));
-    };
-    anchor.valid_until = command.valid_until;
-    Ok(TransitionOutcome::changed(()))
+    Err(TransitionError::new(
+        410,
+        "ANCHOR_RENEWAL_RETIRED",
+        "anchors are immutable; renewal requires a new anchor",
+    ))
 }
 
 /// Observed did:web-derived authority facts for HostIdentityAnchor registration.
@@ -522,6 +539,24 @@ pub async fn apply_register_host_identity_anchor(
         .with_details(json!({"anchor_type": &AnchorType::HostIdentityAnchor})));
     }
     let host_id = command.anchor.claim.host_key_binding.host_id.clone();
+    if state.host_claims.contains_key(&host_id)
+        || state.anchors.values().any(|anchor| {
+            anchor.profile.as_deref() == Some("host.identity-anchor/v3")
+                && (anchor.issuer_did == host_id
+                    || matches!(anchor.subject.as_ref(), Some(AnchorSubject::Host(value)) if value == &host_id))
+        })
+    {
+        return Err(TransitionError::conflict(
+            "PROFILE_HOST_ANCHOR_MANAGEMENT_FORBIDDEN",
+            "a Profile Host cannot use the legacy HostIdentityAnchor route",
+        ));
+    }
+    crate::key_registry::register_host_use(
+        state,
+        &host_id,
+        context.block_time,
+        &context.trusted_signer_dids,
+    )?;
     if current_host_anchor(state, &host_id)
         .map_err(TransitionError::internal)?
         .is_some()
@@ -758,6 +793,12 @@ pub fn apply_ensure_own_host_anchor(
     {
         return Ok(TransitionOutcome::unchanged(()));
     }
+    crate::key_registry::register_host_use(
+        state,
+        &command.host_id,
+        context.block_time,
+        &context.trusted_signer_dids,
+    )?;
     let binding_hash = command
         .binding
         .binding_hash()

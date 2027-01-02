@@ -265,11 +265,14 @@ async fn full_centralized_governance_and_anchor_flow() {
         )
         .await
         .unwrap();
-    owner
-        .chain_sdk()
-        .renew_anchor(&finite_id, now_unix() + 7_200)
-        .await
-        .unwrap();
+    assert!(
+        owner
+            .chain_sdk()
+            .renew_anchor(&finite_id, now_unix() + 7_200)
+            .await
+            .is_err(),
+        "anchor renewal is permanently retired"
+    );
     owner.chain_sdk().revoke_anchor(&finite_id).await.unwrap();
     assert!(
         owner
@@ -306,7 +309,7 @@ async fn full_centralized_governance_and_anchor_flow() {
         .unwrap_err();
     assert!(matches!(
         renew_error,
-        chain_sdk::ChainSdkError::AnchorPermanent(_)
+        chain_sdk::ChainSdkError::NetworkError(_)
     ));
 
     // Register participant 1.
@@ -585,7 +588,7 @@ async fn full_centralized_governance_and_anchor_flow() {
         .json()
         .await
         .unwrap();
-    assert_eq!(snapshot["manifest"]["version"], "chain-owner-snapshot/3");
+    assert_eq!(snapshot["manifest"]["version"], "chain-owner-snapshot/4");
     assert_eq!(snapshot["signer"], service_signer_did);
     assert!(snapshot["state"]["anchors"].as_object().unwrap().len() >= 2);
 
@@ -616,12 +619,28 @@ async fn full_centralized_governance_and_anchor_flow() {
         .send()
         .await
         .unwrap();
-    assert!(restore.status().is_success());
-    let missing = owner.chain_sdk().get_anchor(&after_snapshot).await;
-    assert!(matches!(
-        missing,
-        Err(chain_sdk::ChainSdkError::AnchorNotFound(_))
-    ));
+    assert_eq!(restore.status(), reqwest::StatusCode::CONFLICT);
+    let error: serde_json::Value = restore.json().await.unwrap();
+    assert_eq!(error["code"], "ANCHOR_AUTHORITY_REGRESSION");
+    // The permanent anchor created after the snapshot cannot be rolled back.
+    assert!(owner.chain_sdk().get_anchor(&after_snapshot).await.is_ok());
+    let current_snapshot: serde_json::Value = client
+        .post(format!("http://{address}/snapshot"))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let accepted_restore = client
+        .post(format!("http://{address}/restore"))
+        .bearer_auth("test-admin")
+        .json(&current_snapshot)
+        .send()
+        .await
+        .unwrap();
+    assert!(accepted_restore.status().is_success());
 
     let audit_after: serde_json::Value = client
         .get(format!("http://{address}/audit-log?limit=200"))

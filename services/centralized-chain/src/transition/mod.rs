@@ -53,6 +53,8 @@ pub struct TransitionContext {
     pub host_bindings_enabled: bool,
     /// Delegated-anchor issuer allow policy.
     pub issuer_policy: IssuerPolicy,
+    /// Configured chain-owner attestation/HostBinding-authority trust signer DIDs.
+    pub trusted_signer_dids: Vec<String>,
 }
 
 impl TransitionContext {

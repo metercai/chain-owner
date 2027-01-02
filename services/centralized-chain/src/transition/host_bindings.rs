@@ -322,6 +322,12 @@ fn store_issued_host_binding(
         return Ok(TransitionOutcome::unchanged(()));
     }
     let now = context.block_time;
+    crate::key_registry::register_host_use(
+        state,
+        &binding.claims.host_id,
+        now,
+        &context.trusted_signer_dids,
+    )?;
     state.host_bindings.insert(
         binding_hash.clone(),
         HostBindingRecord {

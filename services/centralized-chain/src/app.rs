@@ -24,18 +24,57 @@ use crate::state::State;
 pub struct StateSnapshot {
     state: State,
     hash: String,
+    state_version: u64,
+    audit_id: u64,
 }
 
 impl StateSnapshot {
     /// Build a snapshot and compute its state hash once.
     pub fn new(state: State) -> Self {
         let hash = state.hash();
-        Self { state, hash }
+        Self {
+            state,
+            hash,
+            state_version: 0,
+            audit_id: 0,
+        }
     }
 
-    /// Build a snapshot with an already-computed hash.
+    /// Build a snapshot with an already-computed hash and zero metadata.
     pub(crate) fn with_hash(state: State, hash: String) -> Self {
-        Self { state, hash }
+        Self {
+            state,
+            hash,
+            state_version: 0,
+            audit_id: 0,
+        }
+    }
+
+    /// Build a snapshot carrying the successful-commit state version and audit id.
+    pub(crate) fn with_metadata(
+        state: State,
+        hash: String,
+        state_version: u64,
+        audit_id: u64,
+    ) -> Self {
+        Self {
+            state,
+            hash,
+            state_version,
+            audit_id,
+        }
+    }
+
+    /// State version of the committed state exposed by this snapshot.
+    #[must_use]
+    pub fn state_version(&self) -> u64 {
+        self.state_version
+    }
+
+    /// Audit id of the successful commit that produced this snapshot.
+    #[must_use]
+    pub fn audit_id(&self) -> u64 {
+        self.audit_id
     }
 
     /// Cached canonical state hash.
@@ -162,7 +201,7 @@ impl AppState {
             &config.storage.url,
             config.storage.busy_timeout_ms,
         )?);
-        let loaded = db.load_state()?;
+        let loaded = db.load_commit()?;
         let mut audit_head = db.audit_head()?;
         let audit_entries = db.list_all_audit()?;
         verify_chain(&audit_entries, &audit_head)
@@ -172,21 +211,48 @@ impl AppState {
                 "persisted state is missing while audit history exists",
             ));
         }
-        let (mut state, existed, stored_hash) = match loaded {
-            Some((state, hash)) => (state, true, Some(hash)),
-            None => (State::from_genesis(&config.genesis), false, None),
-        };
+        let (mut state, existed, stored_hash, mut state_version, mut audit_id, loaded_floor) =
+            match loaded {
+                Some(loaded) => {
+                    let projected =
+                        crate::profile_host_state::AuthorityFloor::from_state(&loaded.state);
+                    if projected != loaded.floor || projected.version != loaded.floor.version {
+                        return Err(ApiError::config(
+                            "persisted state projection does not equal the authoritative authority floor",
+                        ));
+                    }
+                    (
+                        loaded.state,
+                        true,
+                        Some(loaded.state_hash),
+                        loaded.state_version,
+                        loaded.audit_id,
+                        Some(loaded.floor),
+                    )
+                }
+                None => (
+                    State::from_genesis(&config.genesis),
+                    false,
+                    None,
+                    0,
+                    0,
+                    None,
+                ),
+            };
+        state.schema_version = 4;
         if let Some(hash) = stored_hash.as_deref() {
             if state.hash() != hash {
                 return Err(ApiError::config(
                     "persisted state hash does not match stored state",
                 ));
             }
-            if let Some(last) = audit_entries.last()
-                && last.state_hash_after != hash
+            if audit_entries
+                .iter()
+                .find(|entry| entry.id as u64 == audit_id)
+                .is_some_and(|entry| entry.state_hash_after != hash)
             {
                 return Err(ApiError::config(
-                    "persisted state hash does not match the audit chain head",
+                    "persisted state hash does not match the state-producing audit entry",
                 ));
             }
         }
@@ -196,12 +262,15 @@ impl AppState {
             ));
         }
         if config.genesis.mode == "always" {
-            let reset_state = State::from_genesis(&config.genesis);
+            let mut reset_state = State::from_genesis(&config.genesis);
+            reset_state.schema_version = 4;
+            reset_state.authority_floor_version = 0;
             reset_state
                 .validate_invariants(&config.service.root_controller)
                 .map_err(ApiError::config)?;
             let reset_hash = reset_state.hash();
-            if existed {
+            let floor = crate::profile_host_state::AuthorityFloor::from_state(&reset_state);
+            let (new_state_version, new_audit_id, entry) = if existed {
                 let before_hash = stored_hash
                     .clone()
                     .ok_or_else(|| ApiError::config("persisted state hash missing"))?;
@@ -217,26 +286,49 @@ impl AppState {
                     reset_hash.clone(),
                     audit_head.clone(),
                 );
-                db.save(&reset_state, &reset_hash, Some(&entry))?;
-                audit_head = entry.hash;
+                (state_version.saturating_add(1), id as u64, Some(entry))
             } else {
-                db.save_state_only(&reset_state, &reset_hash)?;
+                (0, 0, None)
+            };
+            db.save_commit(
+                &reset_state,
+                &reset_hash,
+                &floor,
+                new_state_version,
+                new_audit_id,
+                entry.as_ref(),
+                None,
+            )?;
+            if let Some(entry) = entry {
+                audit_head = entry.hash;
             }
+            audit_id = new_audit_id;
+            state_version = new_state_version;
             state = reset_state;
         } else {
+            if loaded_floor.is_none() {
+                state.authority_floor_version = 0;
+            }
             state
                 .validate_invariants(&config.service.root_controller)
                 .map_err(ApiError::config)?;
             if !existed {
+                let floor = crate::profile_host_state::AuthorityFloor::from_state(&state);
                 let state_hash = state.hash();
-                db.save_state_only(&state, &state_hash)?;
+                db.save_commit(&state, &state_hash, &floor, 0, 0, None, None)?;
             }
         }
+        let state_hash = state.hash();
         state.rebuild_anchor_subject_index();
         let (events, _) = broadcast::channel(config.events.buffer.max(16));
         Ok(Arc::new(Self {
             config: Arc::new(config),
-            state: RwLock::new(Arc::new(StateSnapshot::new(state))),
+            state: RwLock::new(Arc::new(StateSnapshot::with_metadata(
+                state,
+                state_hash,
+                state_version,
+                audit_id,
+            ))),
             db,
             events,
             audit_head: RwLock::new(audit_head),

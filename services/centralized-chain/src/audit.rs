@@ -20,6 +20,7 @@ pub enum AuditResult {
 
 /// One audit entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditEntry {
     /// Monotonic id.
     pub id: i64,

@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, OriginalUri, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chain_owner_sdk::governance::{build_participant_record, validate_delegated_anchor};
@@ -30,6 +30,15 @@ use chain_sdk::did_sdk::host::{
     AttestedHostIdentityStatus, HostBindingAuthoritySigner, HostBindingClaims, HostBindingState,
     HostExecutionProof, HostIdentityAnchor, HostIdentityStatusKind, HostIdentityStatusProof,
     HostRef, PrincipalHostBinding, accept_principal_host_binding, issue_principal_host_binding,
+};
+use chain_sdk::did_sdk::host_lifecycle::{
+    AUTHORITY_KEY_BINDING_STATUS_PROOF_DOMAIN, AuthorityKeyBindingStatus,
+    AuthorityKeyBindingStatusKind, HOST_ENROLLMENT_ACTIVATION_RECEIPT_PROOF_DOMAIN,
+    HOST_LIFECYCLE_STATUS_PROOF_DOMAIN, HOST_MIGRATION_ACTIVATION_RECEIPT_PROOF_DOMAIN,
+    HOST_RESERVATION_CANCEL_RECEIPT_PROOF_DOMAIN, HOST_RESERVATION_RECEIPT_PROOF_DOMAIN,
+    HOST_RETIREMENT_ATTESTATION_READ_PROOF_DOMAIN, HostProof, HostReservation,
+    HostReservationCancel, PERSON_DELETION_RESULT_PROOF_DOMAIN,
+    PERSON_HOST_CURRENTNESS_PROOF_DOMAIN, ProviderHostActivation, RecoveryTransitionV2,
 };
 use chain_sdk::did_sdk::person_control::{
     AttestedHostCurrentCredential, AttestedHostOperationVerification, AttestedPersonControlState,
@@ -80,6 +89,35 @@ pub fn router(state: Arc<AppState>) -> Router {
     let max_body_bytes = state.config.service.max_body_bytes;
     Router::new()
         .route("/health", get(health))
+        .route("/host-reservations", post(create_host_reservation))
+        .route(
+            "/host-reservations/{reservation_id}/enrollment-activation",
+            post(activate_host_reservation_enrollment),
+        )
+        .route(
+            "/host-reservations/{reservation_id}/migration-activation",
+            post(activate_host_reservation_migration),
+        )
+        .route(
+            "/host-reservations/{reservation_id}/cancel",
+            post(cancel_host_reservation),
+        )
+        .route(
+            "/hosts/{host_id}/lifecycle-status",
+            get(get_host_lifecycle_status),
+        )
+        .route(
+            "/hosts/{host_id}/retirement-attestation",
+            get(get_host_retirement_attestation),
+        )
+        .route(
+            "/person-control-states/{person_id}/host-currentness",
+            get(get_person_host_currentness),
+        )
+        .route(
+            "/authority-key-bindings/{key_did}",
+            get(get_authority_key_binding_status),
+        )
         .route("/host-authority", get(get_host_authority))
         .route(
             "/service-host-bindings/offer",
@@ -247,15 +285,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/person-control-states",
-            post(register_person_control_state),
+            post(legacy_pcs_registration_retired),
         )
         .route(
             "/person-control-states/{person_id}",
-            get(get_person_control_state),
+            get(legacy_pcs_read_retired),
         )
         .route(
             "/person-control-states/{person_id}/recovery-transitions",
-            post(submit_recovery_transition),
+            post(legacy_recovery_transition_retired),
         )
         .route(
             "/person-control-states/{person_id}/deletions",
@@ -264,9 +302,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/backup-heads/{backup_set_id}", put(anchor_backup_head))
         .route(
             "/host-current-credentials",
-            post(issue_host_current_credential),
+            post(legacy_host_credential_retired),
         )
-        .route("/host-operations/verify", post(verify_host_operation))
+        .route(
+            "/host-operations/verify",
+            post(legacy_host_operation_retired),
+        )
         .route("/dids/{did}", get(get_did))
         .route("/dids", post(create_did))
         .route("/dids/{did}/update", post(update_did))
@@ -307,6 +348,11 @@ fn transition_context(state: &AppState, block_time: u64) -> TransitionContext {
             allow_all_issuers: state.config.policy.allow_all_issuers,
             allowed_vc_types: state.config.policy.allowed_vc_types.clone(),
         },
+        trusted_signer_dids: state
+            .attestation
+            .as_ref()
+            .map(|signer| vec![signer.signer_did().to_string()])
+            .unwrap_or_default(),
     }
 }
 
@@ -364,6 +410,94 @@ struct AttestedParticipant {
 struct AttestedService {
     service_json: String,
     proof: AnchorProof,
+}
+
+fn strict_nonce_query(uri: &axum::http::Uri) -> Result<String, ApiError> {
+    let Some(query) = uri.query() else {
+        return Err(ApiError::invalid("nonce query parameter is required"));
+    };
+    let mut parts = query.split('&');
+    let first = parts.next().unwrap_or_default();
+    if parts.next().is_some() {
+        return Err(ApiError::invalid(
+            "only one nonce query parameter is allowed",
+        ));
+    }
+    let Some(value) = first.strip_prefix("nonce=") else {
+        return Err(ApiError::invalid(
+            "query must contain exactly one nonce parameter",
+        ));
+    };
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(ApiError::invalid(
+            "nonce must be 64 lowercase hex characters",
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn reject_query(uri: &axum::http::Uri) -> Result<(), ApiError> {
+    if uri.query().is_some() {
+        return Err(ApiError::invalid("this route accepts no query parameters"));
+    }
+    Ok(())
+}
+
+fn require_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
+    let value = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !value
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("application/json")
+    {
+        return Err(ApiError::invalid("Content-Type must be application/json"));
+    }
+    Ok(())
+}
+
+fn proof_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    headers
+}
+
+fn proof_response(
+    status: StatusCode,
+    proof: HostProof,
+) -> (StatusCode, HeaderMap, Json<HostProof>) {
+    (status, proof_headers(), Json(proof))
+}
+
+fn profile_record(
+    state: &ServiceState,
+    reservation_id: &str,
+) -> Result<crate::profile_host_state::HostReservationIndexRecord, ApiError> {
+    state
+        .host_reservations
+        .get(reservation_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::not_found(
+                "HOST_RESERVATION_NOT_FOUND",
+                "Host reservation does not exist",
+            )
+        })
+}
+
+fn map_profile_error(error: transition::TransitionError) -> ApiError {
+    ApiError::from(error)
 }
 
 fn attestation_nonce(query: &HashMap<String, String>) -> Result<String, ApiError> {
@@ -613,6 +747,54 @@ where
     .await
 }
 
+/// Commit a Profile Host mutation and expose the next version/audit metadata to signing code.
+async fn commit_host_state<F, T>(
+    state: &Arc<AppState>,
+    actor: &Actor,
+    block_time: u64,
+    operation: &str,
+    params: Value,
+    mutate: F,
+) -> Result<(T, bool), ApiError>
+where
+    F: std::ops::AsyncFnOnce(
+            &mut ServiceState,
+            &TransitionContext,
+            u64,
+            u64,
+        ) -> Result<(T, bool), ApiError>,
+{
+    let mut guard = state.state.write().await;
+    let before_state = guard.clone();
+    let before_hash = before_state.hash().to_string();
+    let head = state.audit_head.read().await.clone();
+    let id = state.db.next_audit_id()?;
+    let next_state_version = before_state
+        .state_version()
+        .checked_add(1)
+        .ok_or_else(|| ApiError::internal("state version overflow"))?;
+    let context = transition_context(state, block_time);
+    let mut candidate = before_state.state().clone();
+    let result = mutate(&mut candidate, &context, next_state_version, id as u64).await;
+    finish_commit(
+        state,
+        &mut guard,
+        &before_state,
+        before_hash,
+        head,
+        id,
+        actor,
+        block_time,
+        operation,
+        params,
+        None,
+        None,
+        candidate,
+        result,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finish_commit<T>(
     state: &Arc<AppState>,
@@ -649,7 +831,33 @@ async fn finish_commit<T>(
                 consumed_binding_id,
             )
             .map_err(ApiError::from)?;
+            candidate
+                .validate_invariants(&state.config.service.root_controller)
+                .map_err(|error| ApiError::conflict("AUTHORITY_FLOOR_MISMATCH", error))?;
+            let prior_floor =
+                crate::profile_host_state::AuthorityFloor::from_state(before_state.state());
+            let mut candidate_floor =
+                crate::profile_host_state::AuthorityFloor::from_state(&candidate);
+            prior_floor
+                .validate_transition(&candidate_floor, block_time)
+                .map_err(|error| ApiError::conflict("AUTHORITY_FLOOR_ROLLBACK", error))?;
+            if !candidate_floor.same_facts(&prior_floor) {
+                candidate.authority_floor_version = before_state
+                    .state()
+                    .authority_floor_version
+                    .checked_add(1)
+                    .ok_or_else(|| ApiError::internal("authority floor version overflow"))?;
+                candidate_floor.version = candidate.authority_floor_version;
+            } else {
+                candidate.authority_floor_version = before_state.state().authority_floor_version;
+                candidate_floor.version = candidate.authority_floor_version;
+            }
+            candidate.schema_version = 4;
             let after_hash = candidate.hash();
+            let new_state_version = before_state
+                .state_version()
+                .checked_add(1)
+                .ok_or_else(|| ApiError::internal("state version overflow"))?;
             let entry = AuditEntry::new(
                 id,
                 operation.to_string(),
@@ -661,8 +869,21 @@ async fn finish_commit<T>(
                 after_hash.clone(),
                 head,
             );
-            state.db.save(&candidate, &after_hash, Some(&entry))?;
-            *guard = Arc::new(crate::app::StateSnapshot::with_hash(candidate, after_hash));
+            state.db.save_commit(
+                &candidate,
+                &after_hash,
+                &candidate_floor,
+                new_state_version,
+                id as u64,
+                Some(&entry),
+                None,
+            )?;
+            *guard = Arc::new(crate::app::StateSnapshot::with_metadata(
+                candidate,
+                after_hash,
+                new_state_version,
+                id as u64,
+            ));
             *state.audit_head.write().await = entry.hash.clone();
             Ok((value, true))
         }
@@ -682,11 +903,7 @@ async fn finish_commit<T>(
                     before_hash.clone(),
                     head,
                 );
-                if state
-                    .db
-                    .save(before_state, &before_hash, Some(&entry))
-                    .is_ok()
-                {
+                if state.db.save_audit_only(&entry).is_ok() {
                     *state.audit_head.write().await = entry.hash;
                 }
             }
@@ -738,6 +955,39 @@ async fn synthetic_chain_owner_actor(state: &Arc<AppState>) -> Result<Actor, Api
     })
 }
 
+async fn resolve_provider_method_public_key(
+    state: &Arc<AppState>,
+    service_id: &str,
+    verification_method: &str,
+) -> Result<[u8; 32], ApiError> {
+    let document = state
+        .controller_resolver
+        .resolve_document(service_id)
+        .await
+        .map_err(|error| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "DID_WEB_RESOLUTION_FAILED",
+                format!("could not resolve provider signing identity: {error}"),
+            )
+        })?;
+    let method = verify_service_did_web_method(
+        &document,
+        service_id,
+        verification_method,
+        ServiceRole::Issuer,
+    )
+    .map_err(|error| {
+        ApiError::unprocessable("INVALID_PERSON_PROVIDER_SIGNING_KEY", error.to_string())
+    })?;
+    method.public_key_bytes.as_slice().try_into().map_err(|_| {
+        ApiError::unprocessable(
+            "INVALID_PERSON_PROVIDER_SIGNING_KEY",
+            "provider verification method is not a 32-byte Ed25519 key",
+        )
+    })
+}
+
 async fn resolve_active_provider_public_key(
     state: &Arc<AppState>,
     provider_id: &str,
@@ -763,32 +1013,497 @@ async fn resolve_active_provider_public_key(
         }
         provider
     };
-    let document = state
-        .controller_resolver
-        .resolve_document(&provider.service_id)
+    resolve_provider_method_public_key(state, &provider.service_id, &provider.verification_method)
+        .await
+}
+
+async fn legacy_pcs_registration_retired() -> ApiError {
+    legacy_profile_registration_retired()
+}
+
+async fn legacy_pcs_read_retired() -> ApiError {
+    legacy_profile_currentness_retired()
+}
+
+async fn legacy_recovery_transition_retired() -> ApiError {
+    ApiError::new(
+        StatusCode::GONE,
+        "LEGACY_RECOVERY_TRANSITION_RETIRED",
+        "legacy recovery transitions are retired for Profile Hosts",
+    )
+}
+
+async fn legacy_host_credential_retired() -> ApiError {
+    ApiError::new(
+        StatusCode::GONE,
+        "LEGACY_HOST_CREDENTIAL_RETIRED",
+        "HostCurrentCredential is retired for Profile Hosts",
+    )
+}
+
+async fn legacy_host_operation_retired() -> ApiError {
+    ApiError::new(
+        StatusCode::GONE,
+        "LEGACY_HOST_CREDENTIAL_RETIRED",
+        "HostOperation verification is retired for Profile Hosts",
+    )
+}
+
+async fn provider_key_for_new_lifecycle(
+    state: &Arc<AppState>,
+    provider_id: &str,
+    now: u64,
+) -> Result<[u8; 32], ApiError> {
+    resolve_active_provider_public_key(state, provider_id, now)
         .await
         .map_err(|error| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "PERSON_PROVIDER_RESOLUTION_FAILED",
-                format!("could not resolve provider signing identity: {error}"),
-            )
-        })?;
-    let method = verify_service_did_web_method(
-        &document,
-        &provider.service_id,
-        &provider.verification_method,
-        ServiceRole::Issuer,
-    )
-    .map_err(|error| {
-        ApiError::unprocessable("INVALID_PERSON_PROVIDER_SIGNING_KEY", error.to_string())
+            if error.status == StatusCode::NOT_FOUND {
+                ApiError::conflict(
+                    "PERSON_PROVIDER_NOT_ACTIVE",
+                    "Provider is not active and current",
+                )
+            } else {
+                error
+            }
+        })
+}
+
+async fn create_host_reservation(
+    State(state): ApiState,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    reject_query(&uri)?;
+    require_json_content_type(&headers)?;
+    let reservation: HostReservation = parse_body(&body)?;
+    let signer = require_attestation(&state)?.clone();
+    let actor = synthetic_chain_owner_actor(&state).await?;
+    let context = transition_context(&state, now_unix());
+    let snapshot = state.snapshot().await;
+    let reservation_id = reservation.reservation_id().map_err(|error| {
+        map_profile_error(transition::TransitionError::unprocessable(
+            "INVALID_HOST_RESERVATION",
+            error.to_string(),
+        ))
     })?;
-    method.public_key_bytes.as_slice().try_into().map_err(|_| {
-        ApiError::unprocessable(
-            "INVALID_PERSON_PROVIDER_SIGNING_KEY",
-            "provider verification method is not a 32-byte Ed25519 key",
+    let replay_exists = snapshot.host_reservations.contains_key(&reservation_id);
+    let provider_key = if reservation.body.kind
+        == chain_sdk::did_sdk::host_lifecycle::ReservationKind::Enrollment
+        && !replay_exists
+    {
+        let provider_id = reservation.body.provider_id.clone().ok_or_else(|| {
+            ApiError::unprocessable("INVALID_PROVIDER_AUTHORIZATION", "missing provider_id")
+        })?;
+        Some(provider_key_for_new_lifecycle(&state, &provider_id, context.block_time).await?)
+    } else {
+        None
+    };
+    drop(snapshot);
+    let reservation_nonce = reservation.body.reservation_nonce.clone();
+    let signing_signer = signer.clone();
+    let (payload, changed) = commit_host_state(
+        &state,
+        &actor,
+        context.block_time,
+        "create_host_reservation",
+        json!({"reservation_id": reservation_id, "kind": reservation.body.kind}),
+        async move |candidate, context, state_version, audit_id| {
+            let outcome = crate::profile_host::create_reservation(
+                candidate,
+                context,
+                reservation,
+                provider_key,
+                state_version,
+                audit_id,
+            )
+            .map_err(map_profile_error)?;
+            match outcome.value {
+                crate::profile_host::ReservationCreateOutcome::Replay(payload) => {
+                    Ok((payload, false))
+                }
+                crate::profile_host::ReservationCreateOutcome::Pending {
+                    reservation_id,
+                    signing_input,
+                } => {
+                    let signature = signing_signer.sign(&signing_input).await?;
+                    let payload = crate::profile_host::finish_bootstrap(
+                        candidate,
+                        &reservation_id,
+                        &hex::encode(signature),
+                    )
+                    .map_err(map_profile_error)?;
+                    Ok((payload, true))
+                }
+            }
+        },
+    )
+    .await?;
+    let value = serde_json::to_value(&payload).map_err(|error| {
+        ApiError::internal(format!("reservation receipt serialization: {error}"))
+    })?;
+    let proof = signer
+        .sign_host_proof(
+            value,
+            HOST_RESERVATION_RECEIPT_PROOF_DOMAIN,
+            &reservation_nonce,
+            now_unix(),
         )
-    })
+        .await?;
+    Ok(proof_response(
+        if changed {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        proof,
+    ))
+}
+
+async fn activate_host_reservation_enrollment(
+    State(state): ApiState,
+    Path(reservation_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    reject_query(&uri)?;
+    require_json_content_type(&headers)?;
+    let activation: ProviderHostActivation = parse_body(&body)?;
+    let signer = require_attestation(&state)?.clone();
+    let actor = synthetic_chain_owner_actor(&state).await?;
+    let context = transition_context(&state, now_unix());
+    let snapshot = state.snapshot().await;
+    let record = profile_record(&snapshot, &reservation_id)?;
+    let replay = record
+        .provider_host_activation
+        .as_ref()
+        .is_some_and(|stored| stored == &activation)
+        && snapshot
+            .host_claims
+            .get(&record.host_id)
+            .is_some_and(|claim| {
+                claim.state == chain_sdk::did_sdk::host_lifecycle::HostClaimState::Active
+            });
+    let provider_key = if replay {
+        None
+    } else {
+        let provider_id = record
+            .host_reservation
+            .body
+            .provider_id
+            .clone()
+            .ok_or_else(|| {
+                ApiError::unprocessable(
+                    "INVALID_PROVIDER_HOST_ACTIVATION",
+                    "reservation has no Provider",
+                )
+            })?;
+        Some(provider_key_for_new_lifecycle(&state, &provider_id, context.block_time).await?)
+    };
+    let nonce = record.host_reservation.body.reservation_nonce.clone();
+    drop(snapshot);
+    let command = activation.clone();
+    let (payload, changed) = commit_host_state(
+        &state,
+        &actor,
+        context.block_time,
+        "activate_host_reservation_enrollment",
+        json!({"reservation_id": reservation_id, "host_id": activation.host_id}),
+        async move |candidate, context, state_version, audit_id| {
+            let outcome = crate::profile_host::apply_enrollment_activation(
+                candidate,
+                context,
+                &reservation_id,
+                command,
+                provider_key,
+                state_version,
+                audit_id,
+            )
+            .map_err(map_profile_error)?;
+            Ok((outcome.value, outcome.changed))
+        },
+    )
+    .await?;
+    let value = serde_json::to_value(&payload).map_err(|error| {
+        ApiError::internal(format!("enrollment receipt serialization: {error}"))
+    })?;
+    let proof = signer
+        .sign_host_proof(
+            value,
+            HOST_ENROLLMENT_ACTIVATION_RECEIPT_PROOF_DOMAIN,
+            &nonce,
+            now_unix(),
+        )
+        .await?;
+    Ok(proof_response(
+        if changed {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        proof,
+    ))
+}
+
+async fn activate_host_reservation_migration(
+    State(state): ApiState,
+    Path(reservation_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    reject_query(&uri)?;
+    require_json_content_type(&headers)?;
+    let transition: RecoveryTransitionV2 = parse_body(&body)?;
+    let signer = require_attestation(&state)?.clone();
+    let actor = synthetic_chain_owner_actor(&state).await?;
+    let context = transition_context(&state, now_unix());
+    let nonce = transition.body.nonce.clone();
+    let host_id = transition.body.new_active_host.host_id.clone();
+    let signing_signer = signer.clone();
+    let (payload, changed) = commit_host_state(
+        &state,
+        &actor,
+        context.block_time,
+        "activate_host_reservation_migration",
+        json!({"reservation_id": reservation_id, "host_id": host_id}),
+        async move |candidate, context, state_version, audit_id| {
+            let outcome = crate::profile_host::begin_migration_activation(
+                candidate,
+                context,
+                &reservation_id,
+                transition,
+                state_version,
+                audit_id,
+            )
+            .map_err(map_profile_error)?;
+            match outcome.value {
+                crate::profile_host::MigrationActivationOutcome::Replay(payload) => {
+                    Ok((payload, false))
+                }
+                crate::profile_host::MigrationActivationOutcome::Pending {
+                    reservation_id,
+                    signing_input,
+                } => {
+                    let signature = signing_signer.sign(&signing_input).await?;
+                    let payload = crate::profile_host::finish_migration_leaf(
+                        candidate,
+                        &reservation_id,
+                        &hex::encode(signature),
+                    )
+                    .map_err(map_profile_error)?;
+                    Ok((payload, true))
+                }
+            }
+        },
+    )
+    .await?;
+    let value = serde_json::to_value(&payload)
+        .map_err(|error| ApiError::internal(format!("migration receipt serialization: {error}")))?;
+    let proof = signer
+        .sign_host_proof(
+            value,
+            HOST_MIGRATION_ACTIVATION_RECEIPT_PROOF_DOMAIN,
+            &nonce,
+            now_unix(),
+        )
+        .await?;
+    Ok(proof_response(
+        if changed {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        proof,
+    ))
+}
+
+async fn cancel_host_reservation(
+    State(state): ApiState,
+    Path(reservation_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    reject_query(&uri)?;
+    require_json_content_type(&headers)?;
+    let cancel: HostReservationCancel = parse_body(&body)?;
+    let signer = require_attestation(&state)?.clone();
+    let actor = synthetic_chain_owner_actor(&state).await?;
+    let context = transition_context(&state, now_unix());
+    let nonce = cancel.nonce.clone();
+    let (payload, changed) = commit_host_state(
+        &state,
+        &actor,
+        context.block_time,
+        "cancel_host_reservation",
+        json!({"reservation_id": reservation_id}),
+        async move |candidate, context, state_version, audit_id| {
+            let outcome = crate::profile_host::apply_cancel_reservation(
+                candidate,
+                context,
+                &reservation_id,
+                cancel,
+                state_version,
+                audit_id,
+            )
+            .map_err(map_profile_error)?;
+            Ok((outcome.value, outcome.changed))
+        },
+    )
+    .await?;
+    let _ = changed;
+    let value = serde_json::to_value(&payload)
+        .map_err(|error| ApiError::internal(format!("cancel receipt serialization: {error}")))?;
+    let proof = signer
+        .sign_host_proof(
+            value,
+            HOST_RESERVATION_CANCEL_RECEIPT_PROOF_DOMAIN,
+            &nonce,
+            now_unix(),
+        )
+        .await?;
+    Ok(proof_response(StatusCode::OK, proof))
+}
+
+async fn get_host_lifecycle_status(
+    State(state): ApiState,
+    Path(host_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+) -> Result<impl IntoResponse, ApiError> {
+    let nonce = strict_nonce_query(&uri)?;
+    let signer = require_attestation(&state)?;
+    let snapshot = state.snapshot().await;
+    let status = crate::profile_host::lifecycle_status(
+        &snapshot,
+        &host_id,
+        snapshot.state_version(),
+        snapshot.audit_id(),
+    )
+    .map_err(map_profile_error)?;
+    status.validate().map_err(|error| {
+        ApiError::conflict("CURRENTNESS_INVARIANT_VIOLATION", error.to_string())
+    })?;
+    let value = serde_json::to_value(&status)
+        .map_err(|error| ApiError::internal(format!("lifecycle serialization: {error}")))?;
+    let proof = signer
+        .sign_host_proof(
+            value,
+            HOST_LIFECYCLE_STATUS_PROOF_DOMAIN,
+            &nonce,
+            now_unix(),
+        )
+        .await?;
+    Ok(proof_response(StatusCode::OK, proof))
+}
+
+async fn get_person_host_currentness(
+    State(state): ApiState,
+    Path(person_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+) -> Result<impl IntoResponse, ApiError> {
+    let nonce = strict_nonce_query(&uri)?;
+    let signer = require_attestation(&state)?;
+    let snapshot = state.snapshot().await;
+    let bundle = crate::profile_host::host_currentness_bundle(
+        &snapshot,
+        &person_id,
+        snapshot.state_version(),
+        snapshot.audit_id(),
+    )
+    .map_err(map_profile_error)?;
+    let value = serde_json::to_value(&bundle)
+        .map_err(|error| ApiError::internal(format!("bundle serialization: {error}")))?;
+    let proof = signer
+        .sign_host_proof(
+            value,
+            PERSON_HOST_CURRENTNESS_PROOF_DOMAIN,
+            &nonce,
+            now_unix(),
+        )
+        .await?;
+    Ok(proof_response(StatusCode::OK, proof))
+}
+
+async fn get_host_retirement_attestation(
+    State(state): ApiState,
+    Path(host_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+) -> Result<impl IntoResponse, ApiError> {
+    let nonce = strict_nonce_query(&uri)?;
+    let signer = require_attestation(&state)?;
+    let snapshot = state.snapshot().await;
+    let leaf = crate::profile_host::retirement_attestation(&snapshot, &host_id)
+        .map_err(map_profile_error)?;
+    let value = serde_json::to_value(&leaf).map_err(|error| {
+        ApiError::internal(format!("retirement attestation serialization: {error}"))
+    })?;
+    let proof = signer
+        .sign_host_proof(
+            value,
+            HOST_RETIREMENT_ATTESTATION_READ_PROOF_DOMAIN,
+            &nonce,
+            now_unix(),
+        )
+        .await?;
+    Ok(proof_response(StatusCode::OK, proof))
+}
+
+async fn get_authority_key_binding_status(
+    State(state): ApiState,
+    Path(key_did): Path<String>,
+    OriginalUri(uri): OriginalUri,
+) -> Result<impl IntoResponse, ApiError> {
+    let nonce = strict_nonce_query(&uri)?;
+    if chain_sdk::keyvault_core::crypto::decode_did_key_pubkey(&key_did).is_err() {
+        return Err(ApiError::invalid("key_did must be an Ed25519 did:key"));
+    }
+    let signer = require_attestation(&state)?;
+    let snapshot = state.snapshot().await;
+    let binding = snapshot.authority_key_bindings.get(&key_did).cloned();
+    let status = AuthorityKeyBindingStatus {
+        key_did: key_did.clone(),
+        status: if binding.is_some() {
+            AuthorityKeyBindingStatusKind::Bound
+        } else {
+            AuthorityKeyBindingStatusKind::Unbound
+        },
+        binding,
+        state_version: snapshot.state_version(),
+        audit_id: snapshot.audit_id(),
+    };
+    status.validate().map_err(|error| {
+        ApiError::conflict("CURRENTNESS_INVARIANT_VIOLATION", error.to_string())
+    })?;
+    let value = serde_json::to_value(&status).map_err(|error| {
+        ApiError::internal(format!("authority-key status serialization: {error}"))
+    })?;
+    let proof = signer
+        .sign_host_proof(
+            value,
+            AUTHORITY_KEY_BINDING_STATUS_PROOF_DOMAIN,
+            &nonce,
+            now_unix(),
+        )
+        .await?;
+    Ok(proof_response(StatusCode::OK, proof))
+}
+
+fn legacy_profile_currentness_retired() -> ApiError {
+    ApiError::new(
+        StatusCode::GONE,
+        "LEGACY_CURRENTNESS_READ_RETIRED",
+        "legacy Person/current-Host currentness is retired for Profile Hosts",
+    )
+}
+
+fn legacy_profile_registration_retired() -> ApiError {
+    ApiError::new(
+        StatusCode::GONE,
+        "LEGACY_PCS_REGISTRATION_RETIRED",
+        "standalone PCS registration is retired for Profile Hosts",
+    )
 }
 
 /// `GET /person-control-states/{person_id}?nonce=...` — attested authority/head read.
@@ -800,6 +1515,9 @@ async fn get_person_control_state(
     let nonce = attestation_nonce(&query)?;
     let signer = require_attestation(&state)?;
     let snapshot = state.snapshot().await;
+    if is_profile_person(&snapshot, &person_id) {
+        return Err(legacy_profile_currentness_retired());
+    }
     if snapshot.person_deletion_tombstones.contains_key(&person_id) {
         return Err(deleted_person_error(&person_id));
     }
@@ -831,7 +1549,24 @@ async fn register_person_control_state(
 ) -> Result<impl IntoResponse, ApiError> {
     let nonce = attestation_nonce(&query)?;
     let signer = require_attestation(&state)?.clone();
-    let registration: InitialRegistration = parse_body(&body)?;
+    let raw_value: Value = parse_body(&body)?;
+    if raw_value.get("profile").and_then(Value::as_str)
+        == Some("aimail.provider-host-activation/v1")
+    {
+        return Err(legacy_profile_registration_retired());
+    }
+    let registration: InitialRegistration = serde_json::from_value(raw_value)
+        .map_err(|error| ApiError::invalid(format!("invalid body: {error}")))?;
+    {
+        let snapshot = state.snapshot().await;
+        if snapshot
+            .host_claims
+            .contains_key(&registration.body.active_host.host_id)
+            || is_profile_person(&snapshot, &registration.body.person_id)
+        {
+            return Err(legacy_profile_registration_retired());
+        }
+    }
     let actor = synthetic_chain_owner_actor(&state).await?;
     let context = transition_context(&state, now_unix());
     let provider_public_key = resolve_active_provider_public_key(
@@ -893,6 +1628,16 @@ async fn submit_recovery_transition(
     Path(person_id): Path<String>,
     body: Bytes,
 ) -> Result<Json<AttestedRecoveryTransitionReceipt>, ApiError> {
+    {
+        let snapshot = state.snapshot().await;
+        if is_profile_person(&snapshot, &person_id) {
+            return Err(ApiError::new(
+                StatusCode::GONE,
+                "LEGACY_RECOVERY_TRANSITION_RETIRED",
+                "legacy recovery transitions are retired for Profile Hosts",
+            ));
+        }
+    }
     let transition: RecoveryTransition = parse_body(&body)?;
     if transition.body.person_id != person_id {
         return Err(ApiError::invalid(
@@ -951,7 +1696,7 @@ async fn submit_recovery_transition(
 /// The response receipt is attested under the query nonce. An exact replay of the accepted signed
 /// deletion returns the stored receipt and is not subject to the first-acceptance freshness
 /// window; a different deletion for the same Person conflicts.
-async fn delete_person_control_state(
+async fn delete_person_control_state_legacy(
     State(state): ApiState,
     Path(person_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
@@ -1016,17 +1761,210 @@ async fn delete_person_control_state(
     }))
 }
 
+fn is_profile_person(state: &ServiceState, person_id: &str) -> bool {
+    state.person_tombstones.contains_key(person_id)
+        || state
+            .host_claims
+            .values()
+            .any(|claim| claim.person_id == person_id)
+        || state
+            .person_control_states
+            .get(person_id)
+            .is_some_and(|pcs| state.host_claims.contains_key(&pcs.active_host.host_id))
+}
+
+/// `POST /person-control-states/{person_id}/deletions` — Profile Host Person deletion.
+async fn delete_profile_person_control_state(
+    state: &Arc<AppState>,
+    person_id: &str,
+    query: &HashMap<String, String>,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<Response, ApiError> {
+    if !query.is_empty() {
+        return Err(ApiError::invalid(
+            "Profile Person deletion accepts no query parameters",
+        ));
+    }
+    require_json_content_type(headers)?;
+    let deletion: PersonDeletion = parse_body(body)?;
+    if deletion.body.person_id != person_id {
+        return Err(ApiError::invalid(
+            "deletion body person_id does not match the path",
+        ));
+    }
+    let signer = require_attestation(state)?.clone();
+    let actor = synthetic_chain_owner_actor(state).await?;
+    let context = transition_context(state, now_unix());
+    let nonce = deletion.body.nonce.clone();
+    let signing_signer = signer.clone();
+    let deletion_command = deletion.clone();
+    let (payload, changed) = commit_host_state(
+        state,
+        &actor,
+        context.block_time,
+        "delete_profile_person_control_state",
+        json!({"person_id": person_id}),
+        async move |candidate, context, state_version, audit_id| {
+            let outcome = crate::profile_host::begin_profile_person_deletion(
+                candidate,
+                context,
+                deletion_command,
+                state_version,
+                audit_id,
+            )
+            .map_err(map_profile_error)?;
+            match outcome.value {
+                crate::profile_host::PersonDeletionOutcome::Replay(payload) => Ok((payload, false)),
+                crate::profile_host::PersonDeletionOutcome::Pending {
+                    nonce,
+                    signing_input,
+                } => {
+                    let signature = signing_signer.sign(&signing_input).await?;
+                    let payload = crate::profile_host::finish_person_deletion(
+                        candidate,
+                        &nonce,
+                        &hex::encode(signature),
+                    )
+                    .map_err(map_profile_error)?;
+                    Ok((payload, true))
+                }
+            }
+        },
+    )
+    .await?;
+    let _ = changed;
+    let value = serde_json::to_value(&payload)
+        .map_err(|error| ApiError::internal(format!("deletion result serialization: {error}")))?;
+    let proof = signer
+        .sign_host_proof(
+            value,
+            PERSON_DELETION_RESULT_PROOF_DOMAIN,
+            &nonce,
+            now_unix(),
+        )
+        .await?;
+    Ok(proof_response(StatusCode::OK, proof).into_response())
+}
+
+async fn delete_person_control_state(
+    State(state): ApiState,
+    Path(person_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    delete_profile_person_control_state(&state, &person_id, &query, &headers, &body).await
+}
+
+async fn anchor_profile_backup_head(
+    state: &Arc<AppState>,
+    backup_set_id: &str,
+    anchor: BackupHeadAnchor,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    reject_query(uri)?;
+    require_json_content_type(headers)?;
+    let signer = require_attestation(state)?.clone();
+    let actor = synthetic_chain_owner_actor(state).await?;
+    let context = transition_context(state, now_unix());
+    let nonce = anchor.body.nonce.clone();
+    let person_id = anchor.body.person_id.clone();
+    let revision = anchor.body.revision;
+    let backup_set = backup_set_id.to_string();
+    let (record, changed) = commit_host_state(
+        state,
+        &actor,
+        context.block_time,
+        "anchor_backup_head",
+        json!({
+            "person_id": person_id,
+            "backup_set_id": backup_set_id,
+            "revision": revision,
+        }),
+        async move |candidate, context, state_version, audit_id| {
+            let outcome = crate::profile_host::apply_backup_head(
+                candidate,
+                context,
+                &backup_set,
+                anchor,
+                state_version,
+                audit_id,
+            )
+            .map_err(map_profile_error)?;
+            Ok((outcome.value, outcome.changed))
+        },
+    )
+    .await?;
+    if changed {
+        state.emit(event(
+            "BackupHeadAnchored",
+            None,
+            None,
+            json!({
+                "person_id": record.person_id,
+                "backup_set_id": backup_set_id,
+                "revision": revision,
+            }),
+        ));
+    }
+    let (state_json, proof) = attest_record(
+        &signer,
+        PERSON_CONTROL_STATE_ATTESTATION_DOMAIN,
+        &nonce,
+        &record,
+    )
+    .await?;
+    Ok((
+        proof_headers(),
+        Json(AttestedPersonControlState { state_json, proof }),
+    )
+        .into_response())
+}
+
 /// `PUT /backup-heads/{backup_set_id}` — current-Host-signed catalog head anchor.
 async fn anchor_backup_head(
     State(state): ApiState,
     Path(backup_set_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<AttestedPersonControlState>, ApiError> {
+) -> Result<Response, ApiError> {
     let anchor: BackupHeadAnchor = parse_body(&body)?;
     if anchor.body.backup_set_id != backup_set_id {
         return Err(ApiError::invalid(
             "backup head body backup_set_id does not match the path",
         ));
+    }
+    anchor_profile_backup_head(&state, &backup_set_id, anchor, &uri, &headers).await
+}
+
+async fn anchor_backup_head_legacy(
+    State(state): ApiState,
+    Path(backup_set_id): Path<String>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let anchor: BackupHeadAnchor = parse_body(&body)?;
+    if anchor.body.backup_set_id != backup_set_id {
+        return Err(ApiError::invalid(
+            "backup head body backup_set_id does not match the path",
+        ));
+    }
+    {
+        let snapshot = state.snapshot().await;
+        if is_profile_person(&snapshot, &anchor.body.person_id)
+            || snapshot
+                .person_control_states
+                .get(&anchor.body.person_id)
+                .is_some_and(|pcs| snapshot.host_claims.contains_key(&pcs.active_host.host_id))
+        {
+            drop(snapshot);
+            return anchor_profile_backup_head(&state, &backup_set_id, anchor, &uri, &headers)
+                .await;
+        }
     }
     let signer = require_attestation(&state)?.clone();
     let actor = synthetic_chain_owner_actor(&state).await?;
@@ -1072,7 +2010,7 @@ async fn anchor_backup_head(
         &record,
     )
     .await?;
-    Ok(Json(AttestedPersonControlState { state_json, proof }))
+    Ok(Json(AttestedPersonControlState { state_json, proof }).into_response())
 }
 
 /// `POST /host-current-credentials` — short-lived credential for ordinary Person operations only.
@@ -1084,6 +2022,13 @@ async fn issue_host_current_credential(
     let signer = require_attestation(&state)?.clone();
     let now = now_unix();
     let snapshot = state.snapshot().await;
+    if is_profile_person(&snapshot, &request.body.person_id) {
+        return Err(ApiError::new(
+            StatusCode::GONE,
+            "LEGACY_HOST_CREDENTIAL_RETIRED",
+            "HostCurrentCredential is retired for Profile Hosts",
+        ));
+    }
     if snapshot
         .person_deletion_tombstones
         .contains_key(&request.body.person_id)
@@ -1129,6 +2074,13 @@ async fn verify_host_operation(
     let signer = require_attestation(&state)?.clone();
     let now = now_unix();
     let snapshot = state.snapshot().await;
+    if is_profile_person(&snapshot, &operation.body.person_id) {
+        return Err(ApiError::new(
+            StatusCode::GONE,
+            "LEGACY_HOST_CREDENTIAL_RETIRED",
+            "HostOperation verification is retired for Profile Hosts",
+        ));
+    }
     if snapshot
         .person_deletion_tombstones
         .contains_key(&operation.body.person_id)
@@ -1731,6 +2683,15 @@ async fn get_anchor_attested(
     let anchor = snapshot.anchors.get(&anchor_id).ok_or_else(|| {
         ApiError::not_found("ANCHOR_NOT_FOUND", format!("anchor not found: {anchor_id}"))
     })?;
+    if anchor.profile.as_deref() == Some("host.identity-anchor/v3")
+        || (anchor.anchor_type == AnchorType::HostIdentityAnchor
+            && snapshot.host_claims.contains_key(&anchor.issuer_did))
+    {
+        return Err(ApiError::conflict(
+            "PROFILE_HOST_ANCHOR_MANAGEMENT_FORBIDDEN",
+            "legacy anchor attestation is closed for Profile Host HIA v3",
+        ));
+    }
     let (anchor_json, proof) =
         attest_record(signer, ANCHOR_ATTESTATION_DOMAIN, &nonce, anchor).await?;
     Ok(Json(AttestedAnchor { anchor_json, proof }))
@@ -2112,6 +3073,31 @@ async fn register_host_identity_anchor(
         .host_bindings
         .enabled
         .then(|| signer.signer_did().to_string());
+    {
+        let raw: Value = parse_body(&body)?;
+        if raw.get("profile").and_then(Value::as_str) == Some("host.identity-anchor/v3") {
+            return Err(ApiError::conflict(
+                "PROFILE_HOST_ANCHOR_MANAGEMENT_FORBIDDEN",
+                "HIA v3 is accepted only by Profile Host activation",
+            ));
+        }
+        let host_id = raw
+            .pointer("/claim/host_key_binding/host_id")
+            .and_then(Value::as_str);
+        let snapshot = state.snapshot().await;
+        if host_id.is_some_and(|host_id| {
+            snapshot.host_claims.contains_key(host_id)
+                || snapshot.anchors.values().any(|anchor| {
+                    anchor.profile.as_deref() == Some("host.identity-anchor/v3")
+                        && anchor.issuer_did == host_id
+                })
+        }) {
+            return Err(ApiError::conflict(
+                "PROFILE_HOST_ANCHOR_MANAGEMENT_FORBIDDEN",
+                "legacy HIA registration is closed for Profile Hosts",
+            ));
+        }
+    }
     let anchor: HostIdentityAnchor = parse_body(&body)?;
     let now = now_unix();
     let host_id = anchor.claim.host_key_binding.host_id.clone();
@@ -2215,6 +3201,15 @@ async fn get_host_identity_status(
     let signer = require_attestation(&state)?;
     let current = {
         let snapshot = state.state.read().await;
+        if snapshot.host_claims.contains_key(&host_id)
+            || snapshot.anchors.values().any(|anchor| {
+                anchor.profile.as_deref() == Some("host.identity-anchor/v3")
+                    && (anchor.issuer_did == host_id
+                        || matches!(anchor.subject.as_ref(), Some(AnchorSubject::Host(value)) if value == &host_id))
+            })
+        {
+            return Err(legacy_profile_currentness_retired());
+        }
         current_host_anchor(&snapshot, &host_id).map_err(ApiError::internal)?
     };
     let Some(current) = current else {
@@ -3212,18 +4207,24 @@ async fn audit_head(State(state): ApiState) -> Json<Value> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SnapshotManifest {
     version: String,
     exported_at: u64,
     state_hash: String,
+    state_version: u64,
     audit_head: String,
     audit_id: u64,
+    authority_floor_version: u64,
+    authority_floor_digest: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Snapshot {
     manifest: SnapshotManifest,
     state: ServiceState,
+    authority_floor: crate::profile_host_state::AuthorityFloor,
     audit: Vec<AuditEntry>,
     signer: String,
     signature: String,
@@ -3232,7 +4233,8 @@ struct Snapshot {
 fn snapshot_signing_input(manifest: &SnapshotManifest) -> Result<Vec<u8>, ApiError> {
     let canonical = chain_sdk::canonical_json(manifest)
         .map_err(|error| ApiError::internal(format!("snapshot manifest: {error}")))?;
-    let mut input = b"ChainOwnerSnapshot-v3\n".to_vec();
+    let mut input = b"chain-owner-snapshot/v4".to_vec();
+    input.push(0);
     input.extend_from_slice(&canonical);
     Ok(input)
 }
@@ -3240,27 +4242,36 @@ fn snapshot_signing_input(manifest: &SnapshotManifest) -> Result<Vec<u8>, ApiErr
 async fn snapshot(State(state): ApiState, headers: HeaderMap) -> Result<Json<Snapshot>, ApiError> {
     require_admin(&state, &headers)?;
     let signer = require_attestation(&state)?;
-    let snapshot_state = state.snapshot().await;
-    let audit = if state.config.snapshot.include_audit {
-        state.db.list_all_audit()?
-    } else {
-        Vec::new()
+    let (snapshot_state, floor, audit, audit_head) = {
+        let guard = state.state.read().await;
+        let snapshot_state = guard.clone();
+        let floor = crate::profile_host_state::AuthorityFloor::from_state(snapshot_state.state());
+        let audit = if state.config.snapshot.include_audit {
+            state.db.list_all_audit()?
+        } else {
+            Vec::new()
+        };
+        let audit_head = state.audit_head().await;
+        (snapshot_state, floor, audit, audit_head)
     };
     let state_hash = snapshot_state.hash().to_string();
-    let audit_head = state.audit_head().await;
-    let audit_id = state.db.latest_audit_id()?;
+    let floor_digest = crate::db::floor_digest(&floor)?;
     let manifest = SnapshotManifest {
-        version: "chain-owner-snapshot/3".into(),
+        version: "chain-owner-snapshot/4".into(),
         exported_at: now_unix(),
         state_hash,
+        state_version: snapshot_state.state_version(),
         audit_head,
-        audit_id,
+        audit_id: snapshot_state.audit_id(),
+        authority_floor_version: floor.version,
+        authority_floor_digest: floor_digest,
     };
     let signature = signer.sign(&snapshot_signing_input(&manifest)?).await?;
-    state.db.raise_snapshot_floor(audit_id)?;
+    state.db.raise_snapshot_floor(manifest.audit_id)?;
     Ok(Json(Snapshot {
         manifest,
         state: snapshot_state.state().clone(),
+        authority_floor: floor,
         audit,
         signer: signer.signer_did().to_string(),
         signature: hex::encode(signature),
@@ -3274,14 +4285,28 @@ async fn restore(
 ) -> Result<StatusCode, ApiError> {
     require_admin(&state, &headers)?;
     let snapshot: Snapshot = parse_body(&body)?;
-    let signer = require_attestation(&state)?;
-    if snapshot.manifest.version != "chain-owner-snapshot/3" {
-        return Err(ApiError::invalid("unsupported snapshot version"));
+    if snapshot.manifest.version != "chain-owner-snapshot/4" {
+        return Err(ApiError::unprocessable(
+            "UNSUPPORTED_SNAPSHOT_VERSION",
+            "only chain-owner-snapshot/4 is accepted",
+        ));
     }
+    let signer = require_attestation(&state)?;
     if snapshot.signer != signer.signer_did() {
         return Err(ApiError::unprocessable(
             "INVALID_SNAPSHOT_SIGNATURE",
             "snapshot signer does not match the configured attestation signer",
+        ));
+    }
+    let signature_bytes = snapshot.signature.as_bytes();
+    if signature_bytes.len() != 128
+        || !signature_bytes
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    {
+        return Err(ApiError::unprocessable(
+            "INVALID_SNAPSHOT_SIGNATURE",
+            "snapshot signature must be 128 lowercase hex characters",
         ));
     }
     let signature = hex::decode(&snapshot.signature).map_err(|error| {
@@ -3300,24 +4325,52 @@ async fn restore(
             "snapshot manifest signature mismatch",
         ));
     }
+    let mut guard = state.state.write().await;
+    let live_floor = crate::profile_host_state::AuthorityFloor::from_state(guard.state());
+    if snapshot.manifest.authority_floor_version != snapshot.authority_floor.version
+        || snapshot.manifest.authority_floor_digest
+            != crate::db::floor_digest(&snapshot.authority_floor)?
+    {
+        return Err(ApiError::unprocessable(
+            "INVALID_SNAPSHOT_STATE",
+            "snapshot authority-floor metadata is inconsistent",
+        ));
+    }
+    if snapshot.state.schema_version != 4
+        || snapshot.state.authority_floor_version != snapshot.authority_floor.version
+        || crate::profile_host_state::AuthorityFloor::from_state(&snapshot.state)
+            != snapshot.authority_floor
+    {
+        return Err(ApiError::unprocessable(
+            "INVALID_SNAPSHOT_STATE",
+            "snapshot state projection does not equal its authority floor",
+        ));
+    }
     let computed = snapshot.state.hash();
     if computed != snapshot.manifest.state_hash {
-        return Err(ApiError::invalid("snapshot state_hash mismatch"));
+        return Err(ApiError::unprocessable(
+            "INVALID_SNAPSHOT_STATE",
+            "snapshot state_hash mismatch",
+        ));
     }
     if !snapshot.audit.is_empty() {
         crate::audit::verify_chain(&snapshot.audit, &snapshot.manifest.audit_head)
-            .map_err(ApiError::invalid)?;
-        if let Some(last) = snapshot.audit.last() {
-            if last.state_hash_after != snapshot.manifest.state_hash {
-                return Err(ApiError::invalid(
-                    "snapshot state_hash does not match the audit chain head",
-                ));
-            }
-            if last.id as u64 != snapshot.manifest.audit_id {
-                return Err(ApiError::invalid(
-                    "snapshot audit_id does not match the audit chain head",
-                ));
-            }
+            .map_err(|error| ApiError::unprocessable("INVALID_SNAPSHOT_STATE", error))?;
+        let entry = snapshot
+            .audit
+            .iter()
+            .find(|entry| entry.id as u64 == snapshot.manifest.audit_id)
+            .ok_or_else(|| {
+                ApiError::unprocessable(
+                    "INVALID_SNAPSHOT_STATE",
+                    "snapshot audit_id is absent from the audit chain",
+                )
+            })?;
+        if entry.state_hash_after != snapshot.manifest.state_hash {
+            return Err(ApiError::unprocessable(
+                "INVALID_SNAPSHOT_STATE",
+                "snapshot state_hash does not match the state-producing audit entry",
+            ));
         }
     }
     let floor = state.db.snapshot_floor()?;
@@ -3330,18 +4383,54 @@ async fn restore(
             ),
         ));
     }
+    if snapshot.authority_floor.version < live_floor.version {
+        if let Some(code) = live_floor.restore_regression(&snapshot.authority_floor)
+            && code != "AUTHORITY_FLOOR_ROLLBACK"
+        {
+            return Err(ApiError::conflict(
+                code,
+                "snapshot authority floor differs from the live floor",
+            ));
+        }
+        return Err(ApiError::conflict(
+            "AUTHORITY_FLOOR_ROLLBACK",
+            "snapshot authority floor version is older than live",
+        ));
+    }
+    if snapshot.authority_floor.version != live_floor.version {
+        if let Some(code) = live_floor.restore_regression(&snapshot.authority_floor)
+            && code != "AUTHORITY_FLOOR_MISMATCH"
+        {
+            return Err(ApiError::conflict(
+                code,
+                "snapshot authority floor differs from the live floor",
+            ));
+        }
+        return Err(ApiError::conflict(
+            "AUTHORITY_FLOOR_MISMATCH",
+            "snapshot authority floor version differs from live",
+        ));
+    }
+    if let Some(code) = live_floor.restore_regression(&snapshot.authority_floor) {
+        return Err(ApiError::conflict(
+            code,
+            "snapshot authority floor differs from the live floor",
+        ));
+    }
     snapshot
         .state
         .validate_invariants(&state.config.service.root_controller)
-        .map_err(ApiError::invalid)?;
-    state.db.raise_snapshot_floor(snapshot.manifest.audit_id)?;
-    let mut guard = state.state.write().await;
-    let before_hash = guard.hash().to_string();
+        .map_err(|error| ApiError::unprocessable("INVALID_SNAPSHOT_INVARIANT", error))?;
     let mut restored = snapshot.state;
+    restored.schema_version = 4;
     restored.rebuild_anchor_subject_index();
     let after_hash = restored.hash();
     let head = state.audit_head.read().await.clone();
     let id = state.db.next_audit_id()?;
+    let new_state_version = guard
+        .state_version()
+        .checked_add(1)
+        .ok_or_else(|| ApiError::internal("state version overflow"))?;
     let entry = AuditEntry::new(
         id,
         "restore".into(),
@@ -3352,12 +4441,25 @@ async fn restore(
             "audit_id": snapshot.manifest.audit_id
         }),
         AuditResult::Success,
-        before_hash,
+        guard.hash().to_string(),
         after_hash.clone(),
         head,
     );
-    state.db.save(&restored, &after_hash, Some(&entry))?;
-    *guard = Arc::new(crate::app::StateSnapshot::with_hash(restored, after_hash));
+    state.db.save_restore(
+        &restored,
+        &after_hash,
+        &live_floor,
+        new_state_version,
+        id as u64,
+        &entry,
+        snapshot.manifest.audit_id,
+    )?;
+    *guard = Arc::new(crate::app::StateSnapshot::with_metadata(
+        restored,
+        after_hash,
+        new_state_version,
+        id as u64,
+    ));
     *state.audit_head.write().await = entry.hash;
     Ok(StatusCode::OK)
 }
@@ -4065,10 +5167,24 @@ async fn register_person_provider(
     let provider_id = request.provider_id;
     let event_provider_id = provider_id.clone();
     let context = transition_context(&state, now_unix());
+    chain_owner_sdk::person_provider::normalize_input(&request.provider).map_err(|error| {
+        ApiError::new(
+            StatusCode::from_u16(error.status).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY),
+            error.code,
+            error.message,
+        )
+    })?;
+    let provider_public_key = resolve_provider_method_public_key(
+        &state,
+        &request.provider.service_id,
+        &request.provider.verification_method,
+    )
+    .await?;
     let command = transition::RegisterPersonProviderCommand {
         actor: transition_actor(&actor),
         provider_id: provider_id.clone(),
         input: request.provider,
+        provider_public_key,
     };
     let record = commit(
         &state,
@@ -4113,11 +5229,25 @@ async fn update_person_provider(
     let expected_revision = request.expected_revision;
     let event_provider_id = provider_id.clone();
     let context = transition_context(&state, now_unix());
+    chain_owner_sdk::person_provider::normalize_input(&request.provider).map_err(|error| {
+        ApiError::new(
+            StatusCode::from_u16(error.status).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY),
+            error.code,
+            error.message,
+        )
+    })?;
+    let provider_public_key = resolve_provider_method_public_key(
+        &state,
+        &request.provider.service_id,
+        &request.provider.verification_method,
+    )
+    .await?;
     let command = transition::UpdatePersonProviderCommand {
         actor: transition_actor(&actor),
         provider_id: provider_id.clone(),
         input: request.provider,
         expected_revision,
+        provider_public_key,
     };
     let (record, changed) = commit_outcome(
         &state,

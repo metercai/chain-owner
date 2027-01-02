@@ -21,6 +21,7 @@ fn context() -> TransitionContext {
             allow_all_issuers: true,
             allowed_vc_types: Vec::new(),
         },
+        trusted_signer_dids: Vec::new(),
     }
 }
 
@@ -172,23 +173,11 @@ fn revoke_anchor_error_paths_leave_state_unchanged() {
 }
 
 #[test]
-fn renew_anchor_updates_validity_at_block_time() {
+fn renew_anchor_is_permanently_retired() {
     let mut state = base_state();
     let anchor_id = apply_create_anchor(&mut state, &context(), create_command())
         .unwrap()
         .value;
-    let renewed = apply_renew_anchor(
-        &mut state,
-        &context(),
-        RenewAnchorCommand {
-            actor: root_actor(),
-            anchor_id: anchor_id.clone(),
-            valid_until: BLOCK_TIME + 5_000,
-        },
-    )
-    .unwrap();
-    assert!(renewed.changed);
-    assert_eq!(state.anchors[&anchor_id].valid_until, BLOCK_TIME + 5_000);
     let before = state.hash();
     let error = apply_renew_anchor(
         &mut state,
@@ -196,11 +185,12 @@ fn renew_anchor_updates_validity_at_block_time() {
         RenewAnchorCommand {
             actor: root_actor(),
             anchor_id,
-            valid_until: 0,
+            valid_until: BLOCK_TIME + 5_000,
         },
     )
     .unwrap_err();
-    assert_eq!(error.code, "INVALID_ARGUMENT");
+    assert_eq!(error.status, 410);
+    assert_eq!(error.code, "ANCHOR_RENEWAL_RETIRED");
     assert_eq!(state.hash(), before);
 }
 
@@ -348,10 +338,10 @@ fn state_hash_fixed_vectors_include_the_replay_ledger_projection() {
     // The canonical projection always includes the replay-ledger fields, even when empty.
     assert_eq!(
         State::default().hash(),
-        "sha256:f3b184419952842f91078d3a77b29f7e083a8dab11e8645204a8e02937e497ee"
+        "sha256:c0aea2362c5ef51261e11c9a6cc758e2b9e0843c9bbbb6604e6646e920112079"
     );
     assert_eq!(
         base_state().hash(),
-        "sha256:93079d6fba6d5c2106aa70e1cc0accd4c3ec096ed202e5047340c26b813ddf54"
+        "sha256:ec07d53d329e4bbe080613d181751e61539066b3b14006ba21833c4a935b3ce7"
     );
 }

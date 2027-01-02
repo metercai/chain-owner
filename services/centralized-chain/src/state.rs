@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chain_owner_sdk::governance::business_type_str;
 use chain_owner_sdk::types::{PersonProviderRecord, PersonProviderState, ServiceAuthorityRecord};
+use chain_sdk::did_sdk::host_lifecycle::{
+    AuthorityKeyBinding, AuthorityKeyRole, HostClaim, HostClaimState, PersonTombstone,
+};
 use chain_sdk::did_sdk::person_control::{
     PersonControlState, PersonDeletion, PersonDeletionReceipt, RecoveryTransitionReceipt,
 };
@@ -107,6 +110,7 @@ pub struct HostBindingRecord {
 
 /// Chain-shaped service state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct State {
     /// participants by id.
     pub participants: BTreeMap<u32, ParticipantRecord>,
@@ -175,6 +179,58 @@ pub struct State {
     /// Consumed service-binding credential ids -> consumption time (Unix seconds).
     #[serde(default)]
     pub consumed_service_binding_ids: BTreeMap<String, u64>,
+    /// v4 authority-floor version carried in canonical state.
+    #[serde(default)]
+    pub authority_floor_version: u64,
+    /// Permanent HostClaims keyed by HostID.
+    #[serde(default)]
+    pub host_claims: BTreeMap<String, HostClaim>,
+    /// Append-only HostClaim event histories keyed by HostID.
+    #[serde(default)]
+    pub host_claim_history: BTreeMap<String, Vec<crate::profile_host_state::HostClaimEvent>>,
+    /// Permanent Person tombstones for Profile Persons.
+    #[serde(default)]
+    pub person_tombstones: BTreeMap<String, PersonTombstone>,
+    /// Activated HIA lifecycle records keyed by HIA id.
+    #[serde(default)]
+    pub hia_lifecycle: BTreeMap<String, crate::profile_host_state::HiaLifecycleRecord>,
+    /// Permanent five-role authority-key registry.
+    #[serde(default)]
+    pub authority_key_bindings: BTreeMap<String, AuthorityKeyBinding>,
+    /// Permanent accepted reservation index.
+    #[serde(default)]
+    pub host_reservations: BTreeMap<String, crate::profile_host_state::HostReservationIndexRecord>,
+    /// Deterministic HIA id -> reservation id allocation.
+    #[serde(default)]
+    pub reserved_hia_ids: BTreeMap<String, String>,
+    /// Consumed reservation nonces.
+    #[serde(default)]
+    pub consumed_reservation_nonces: BTreeMap<String, String>,
+    /// Permanent accepted operation nonce records.
+    #[serde(default)]
+    pub consumed_operation_nonces:
+        BTreeMap<String, crate::profile_host_state::ConsumedOperationNonce>,
+    /// Anchor revocation timestamps keyed by anchor id.
+    #[serde(default)]
+    pub anchor_revocation_times: BTreeMap<String, u64>,
+    /// Complete per-Provider revision history (prior records only).
+    #[serde(default)]
+    pub person_provider_history: BTreeMap<String, Vec<PersonProviderRecord>>,
+    /// Permanent Service binding history with resolved keys.
+    #[serde(default)]
+    pub service_binding_records:
+        BTreeMap<String, Vec<crate::profile_host_state::ServiceRoleBindingHistoryRecord>>,
+    /// Permanent per-collection backup high-water marks.
+    #[serde(default)]
+    pub backup_collection_heads:
+        BTreeMap<String, BTreeMap<String, crate::profile_host_state::BackupCollectionHighWater>>,
+    /// Accepted profile Person deletion evidence (also present in operation ledger).
+    #[serde(default)]
+    pub profile_deletion_evidence:
+        BTreeMap<String, crate::profile_host_state::ConsumedOperationNonce>,
+    /// Identifies a state written with the v4 Profile Host schema.
+    #[serde(default)]
+    pub schema_version: u32,
     /// Derived subject -> anchor ids index. Rebuilt on load; excluded from wire/hash.
     #[serde(skip, default)]
     pub anchor_subject_index: BTreeMap<String, BTreeSet<String>>,
@@ -326,6 +382,8 @@ impl State {
             "business_types": business_types,
             "next_participant_id": self.next_participant_id,
             "next_anchor_seq": self.next_anchor_seq,
+            "authority_floor_version": self.authority_floor_version,
+            "authority_floor_digest": self.authority_floor_digest().unwrap_or_default(),
             "anchor_idempotency": self.anchor_idempotency,
             "service_authorities": self.service_authorities,
             "service_identities": self.service_identities,
@@ -360,6 +418,19 @@ impl State {
                 serde_json::to_value(issuance_policies).unwrap_or(serde_json::Value::Null);
         }
         value
+    }
+
+    /// Exact AuthorityFloor v2 digest.
+    pub fn authority_floor_digest(&self) -> Result<String, String> {
+        let floor = crate::profile_host_state::AuthorityFloor::from_state(self);
+        let value = serde_json::to_value(&floor)
+            .map_err(|error| format!("authority floor serialization: {error}"))?;
+        let canonical = chain_sdk::canonical_json(&value)
+            .map_err(|error| format!("authority floor canonicalization: {error}"))?;
+        use chain_sdk::did_sdk::keyvault_core::crypto::blake2::blake2b256;
+        let mut input = b"aimail.host.authority-floor/v2\0".to_vec();
+        input.extend_from_slice(&canonical);
+        Ok(format!("blake2b:{}", hex::encode(blake2b256(&input))))
     }
 
     /// `sha256:<hex>` over canonical JSON.
@@ -511,9 +582,19 @@ impl State {
             if digits.len() != 64 {
                 return Err(format!("anchor id {anchor_id} must have 64 hex digits"));
             }
-            let sequence = u64::from_str_radix(digits, 16)
-                .map_err(|error| format!("anchor id {anchor_id}: {error}"))?;
-            max_anchor_seq = max_anchor_seq.max(sequence);
+            if anchor.profile.as_deref() != Some("host.identity-anchor/v3") {
+                let sequence = u64::from_str_radix(digits, 16)
+                    .map_err(|error| format!("anchor id {anchor_id}: {error}"))?;
+                max_anchor_seq = max_anchor_seq.max(sequence);
+            }
+            if anchor.revoked && !self.anchor_revocation_times.contains_key(anchor_id) {
+                return Err(format!(
+                    "revoked anchor {anchor_id} has no permanent revocation time"
+                ));
+            }
+            if !anchor.revoked && self.anchor_revocation_times.contains_key(anchor_id) {
+                return Err(format!("active anchor {anchor_id} has a revocation time"));
+            }
             if !self.participants.contains_key(&anchor.submitter_id) {
                 return Err(format!(
                     "anchor {anchor_id} references missing submitter {}",
@@ -587,6 +668,382 @@ impl State {
                     ));
                 }
                 default_provider = Some(provider_id);
+            }
+        }
+
+        self.validate_profile_host_invariants()?;
+        Ok(())
+    }
+
+    fn validate_profile_host_invariants(&self) -> Result<(), String> {
+        // HostClaims and their append-only event histories.
+        for (host_id, claim) in &self.host_claims {
+            if claim.host_id != *host_id {
+                return Err(format!("HostClaim map key {host_id} does not match record"));
+            }
+            claim
+                .validate()
+                .map_err(|error| format!("HostClaim {host_id}: {error}"))?;
+            let events = self
+                .host_claim_history
+                .get(host_id)
+                .ok_or_else(|| format!("HostClaim {host_id} has no event history"))?;
+            if events.is_empty() {
+                return Err(format!("HostClaim {host_id} has empty event history"));
+            }
+            let mut expected_state = HostClaimState::Reserved;
+            for (index, event) in events.iter().enumerate() {
+                if event.sequence != index as u64 + 1 || event.host_id != *host_id {
+                    return Err(format!(
+                        "HostClaim {host_id} event history is non-contiguous"
+                    ));
+                }
+                match event.event.as_str() {
+                    "reserved" if index == 0 => expected_state = HostClaimState::Reserved,
+                    "activated" if expected_state == HostClaimState::Reserved => {
+                        expected_state = HostClaimState::Active
+                    }
+                    "retired" if expected_state != HostClaimState::Retired => {
+                        expected_state = HostClaimState::Retired
+                    }
+                    _ => {
+                        return Err(format!(
+                            "HostClaim {host_id} has an illegal lifecycle event"
+                        ));
+                    }
+                }
+            }
+            if claim.state != expected_state {
+                return Err(format!(
+                    "HostClaim {host_id} state disagrees with its event history"
+                ));
+            }
+            if self
+                .authority_key_bindings
+                .get(host_id)
+                .is_none_or(|binding| {
+                    binding.role != AuthorityKeyRole::Host
+                        || binding.principal_id != *host_id
+                        || (claim.state == HostClaimState::Retired) != binding.retired_at.is_some()
+                })
+            {
+                return Err(format!(
+                    "HostClaim {host_id} does not have a matching permanent Host-role lifetime"
+                ));
+            }
+        }
+        for host_id in self.host_claim_history.keys() {
+            if !self.host_claims.contains_key(host_id) {
+                return Err(format!(
+                    "HostClaim history for {host_id} has no current claim"
+                ));
+            }
+        }
+        // One active Host per Person and one PCS per Active Host.
+        let mut active_by_person: BTreeMap<&str, &str> = BTreeMap::new();
+        for claim in self
+            .host_claims
+            .values()
+            .filter(|claim| claim.state == HostClaimState::Active)
+        {
+            if let Some(previous) = active_by_person.insert(&claim.person_id, &claim.host_id) {
+                return Err(format!(
+                    "Person {} has two Active HostClaims {previous} and {}",
+                    claim.person_id, claim.host_id
+                ));
+            }
+            let pcs = self
+                .person_control_states
+                .get(&claim.person_id)
+                .ok_or_else(|| format!("Active HostClaim {} has no active PCS", claim.host_id))?;
+            if pcs.active_host.host_id != claim.host_id
+                || pcs.active_host.host_key_binding_hash != claim.host_key_binding_hash
+                || pcs.active_host.hia_id != claim.hia_id
+                || pcs.active_host.person_authority != claim.person_authority
+                || pcs.recovery_authority != claim.recovery_authority
+            {
+                return Err(format!(
+                    "Active HostClaim {} disagrees with its PCS",
+                    claim.host_id
+                ));
+            }
+        }
+        for (person_id, pcs) in &self.person_control_states {
+            if let Some(claim) = self.host_claims.get(&pcs.active_host.host_id) {
+                if claim.person_id != *person_id || claim.state != HostClaimState::Active {
+                    return Err(format!(
+                        "PCS {person_id} does not point to an Active matching HostClaim"
+                    ));
+                }
+            }
+        }
+        // Person tombstones and claim/hia state.
+        for (person_id, tombstone) in &self.person_tombstones {
+            if tombstone.person_id != *person_id {
+                return Err(format!("PersonTombstone map key {person_id} mismatch"));
+            }
+            tombstone
+                .validate()
+                .map_err(|error| format!("PersonTombstone {person_id}: {error}"))?;
+            if self.person_control_states.contains_key(person_id)
+                || self.host_claims.values().any(|claim| {
+                    claim.person_id == *person_id && claim.state != HostClaimState::Retired
+                })
+            {
+                return Err(format!(
+                    "tombstoned Person {person_id} retains PCS or non-terminal HostClaim"
+                ));
+            }
+            for host_id in &tombstone.retired_host_ids {
+                let claim = self.host_claims.get(host_id).ok_or_else(|| {
+                    format!(
+                        "PersonTombstone {person_id} references missing retired HostClaim {host_id}"
+                    )
+                })?;
+                if claim.person_id != *person_id || claim.state != HostClaimState::Retired {
+                    return Err(format!(
+                        "PersonTombstone {person_id} has a mismatched retired HostClaim {host_id}"
+                    ));
+                }
+            }
+        }
+        // HIA lifecycle.
+        for (hia_id, lifecycle) in &self.hia_lifecycle {
+            if lifecycle.hia_id != *hia_id {
+                return Err(format!("HIA lifecycle key {hia_id} mismatch"));
+            }
+            let claim = self
+                .host_claims
+                .get(&lifecycle.host_id)
+                .ok_or_else(|| format!("HIA lifecycle {hia_id} references missing HostClaim"))?;
+            if claim.person_id != lifecycle.person_id || claim.hia_id != *hia_id {
+                return Err(format!("HIA lifecycle {hia_id} does not match HostClaim"));
+            }
+            let anchor = self
+                .anchors
+                .get(hia_id)
+                .ok_or_else(|| format!("HIA lifecycle {hia_id} has no anchor record"))?;
+            if anchor.profile.as_deref() != Some("host.identity-anchor/v3")
+                || anchor.issuer_did != lifecycle.host_id
+            {
+                return Err(format!(
+                    "HIA lifecycle {hia_id} anchor is not matching HIA v3"
+                ));
+            }
+            if lifecycle.state == chain_sdk::did_sdk::host_lifecycle::HiaState::Active
+                && (anchor.revoked || claim.state != HostClaimState::Active)
+            {
+                return Err(format!(
+                    "active HIA {hia_id} is not backed by an active claim/anchor"
+                ));
+            }
+            if lifecycle.state == chain_sdk::did_sdk::host_lifecycle::HiaState::Retired
+                && (claim.state != HostClaimState::Retired || !anchor.revoked)
+            {
+                return Err(format!(
+                    "retired HIA {hia_id} disagrees with claim/anchor state"
+                ));
+            }
+        }
+        for claim in self.host_claims.values() {
+            if claim.activated_at.is_some() && !self.hia_lifecycle.contains_key(&claim.hia_id) {
+                return Err(format!(
+                    "activated HostClaim {} has no HIA lifecycle",
+                    claim.host_id
+                ));
+            }
+        }
+        for binding in self.host_bindings.values() {
+            if self
+                .authority_key_bindings
+                .get(&binding.host_id)
+                .is_none_or(|key| key.role != AuthorityKeyRole::Host)
+            {
+                return Err(format!(
+                    "HostBinding {} has no permanent Host role",
+                    binding.binding_hash
+                ));
+            }
+        }
+        for anchor in self.anchors.values() {
+            let mut host_uses = BTreeSet::new();
+            if anchor.anchor_type == AnchorType::HostIdentityAnchor {
+                if let Some(AnchorSubject::Host(host_id)) = anchor.subject.as_ref() {
+                    host_uses.insert(host_id.clone());
+                }
+                if anchor.profile.as_deref() == Some("host.identity-anchor/v3") {
+                    host_uses.insert(anchor.issuer_did.clone());
+                }
+            }
+            if let Some(host) = anchor.issuer_host.as_ref() {
+                host_uses.insert(host.host_id.clone());
+            }
+            if let Some(host) = anchor.subject_host.as_deref() {
+                host_uses.insert(host.to_string());
+            }
+            for host in host_uses {
+                if self
+                    .authority_key_bindings
+                    .get(&host)
+                    .is_none_or(|key| key.role != AuthorityKeyRole::Host)
+                {
+                    return Err(format!(
+                        "anchor {} host use has no permanent Host role",
+                        anchor.anchor_id
+                    ));
+                }
+            }
+        }
+        // Reservation indexes and operation nonces.
+        for (reservation_id, record) in &self.host_reservations {
+            if record.reservation_id != *reservation_id {
+                return Err(format!(
+                    "HostReservationIndexRecord key {reservation_id} mismatch"
+                ));
+            }
+            if self.reserved_hia_ids.get(&record.reserved_hia_id) != Some(reservation_id)
+                || self
+                    .consumed_reservation_nonces
+                    .get(&record.reservation_nonce)
+                    != Some(reservation_id)
+            {
+                return Err(format!(
+                    "reservation {reservation_id} indexes are inconsistent"
+                ));
+            }
+            let claim = self
+                .host_claims
+                .get(&record.host_id)
+                .ok_or_else(|| format!("reservation {reservation_id} has no HostClaim"))?;
+            if claim.reservation_id != *reservation_id
+                || claim.hia_id != record.reserved_hia_id
+                || claim.person_id != record.person_id
+            {
+                return Err(format!(
+                    "reservation {reservation_id} disagrees with HostClaim"
+                ));
+            }
+        }
+        for (nonce, operation) in &self.consumed_operation_nonces {
+            let valid = match operation {
+                crate::profile_host_state::ConsumedOperationNonce::BackupHeadAnchor { .. } => true,
+                crate::profile_host_state::ConsumedOperationNonce::ReservationCancel {
+                    reservation_id,
+                    ..
+                } => self
+                    .host_reservations
+                    .get(reservation_id)
+                    .is_some_and(|record| {
+                        record
+                            .cancellation
+                            .as_ref()
+                            .is_some_and(|cancel| cancel.nonce == *nonce)
+                    }),
+                crate::profile_host_state::ConsumedOperationNonce::RecoveryTransition {
+                    reservation_id,
+                    ..
+                } => self
+                    .host_reservations
+                    .get(reservation_id)
+                    .is_some_and(|record| {
+                        record
+                            .recovery_transition
+                            .as_ref()
+                            .is_some_and(|transition| transition.body.nonce == *nonce)
+                    }),
+                crate::profile_host_state::ConsumedOperationNonce::PersonDeletion {
+                    deletion,
+                    ..
+                } => deletion.body.nonce == *nonce,
+            };
+            if !valid {
+                return Err(format!(
+                    "operation nonce {nonce} does not match its accepted evidence"
+                ));
+            }
+        }
+        // Provider revision continuity.
+        for (provider_id, current) in &self.person_providers {
+            let history = self
+                .person_provider_history
+                .get(provider_id)
+                .cloned()
+                .unwrap_or_default();
+            if history.len() as u64 + 1 != current.revision {
+                return Err(format!("Provider {provider_id} revision history has a gap"));
+            }
+            let mut previous: u64 = 0;
+            for record in &history {
+                if record.revision != previous.saturating_add(1) {
+                    return Err(format!(
+                        "Provider {provider_id} revisions are not contiguous"
+                    ));
+                }
+                previous = record.revision;
+            }
+        }
+        // Service role history projection.
+        for (service_id, identity) in &self.service_identities {
+            let records = self
+                .service_binding_records
+                .get(service_id)
+                .cloned()
+                .unwrap_or_default();
+            let mut sequence = 0;
+            for record in &records {
+                if record.binding_sequence != sequence + 1 {
+                    return Err(format!(
+                        "Service {service_id} binding sequence is non-contiguous"
+                    ));
+                }
+                if !self.authority_key_bindings.contains_key(&record.key_did) {
+                    return Err(format!(
+                        "Service {service_id} role binding key has no registry entry"
+                    ));
+                }
+                sequence = record.binding_sequence;
+            }
+            if !records.is_empty() {
+                let projection: Vec<_> = records
+                    .iter()
+                    .map(|record| record.binding.clone())
+                    .collect();
+                if identity.role_bindings != projection {
+                    return Err(format!(
+                        "Service {service_id} role_bindings is not the complete history projection"
+                    ));
+                }
+            }
+        }
+        // High-water consistency with PCS active heads.
+        for (person_id, pcs) in &self.person_control_states {
+            if !self.host_claims.contains_key(&pcs.active_host.host_id) {
+                continue;
+            }
+            if let (Some(set), Some(head)) = (&pcs.active_backup_set_id, &pcs.backup_head) {
+                let high = self
+                    .backup_collection_heads
+                    .get(person_id)
+                    .and_then(|collections| collections.get(set));
+                if high
+                    .is_none_or(|high| high.revision != head.revision || high.digest != head.digest)
+                {
+                    return Err(format!(
+                        "PCS {person_id} active backup head disagrees with its high-water"
+                    ));
+                }
+                for (collection, high) in self
+                    .backup_collection_heads
+                    .get(person_id)
+                    .into_iter()
+                    .flatten()
+                {
+                    if high.revision == 0 || high.last_anchored_at == 0 {
+                        return Err(format!(
+                            "backup high-water {person_id}/{collection} is malformed"
+                        ));
+                    }
+                }
             }
         }
         Ok(())

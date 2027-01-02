@@ -2,10 +2,12 @@
 
 use chain_owner_sdk::types::{ServiceAuthorityRecord, ServiceRegistryRecord};
 use chain_sdk::did_sdk::host::HostIdentityStatusKind;
+use chain_sdk::did_sdk::host_lifecycle::{AuthorityKeyRole, AuthorityPrincipalKind};
 use chain_sdk::did_sdk::{
     AuthorityDelegation, AuthorityDelegationMode, AuthorityDelegationVerificationContext,
     ServiceIdentityBinding,
 };
+use chain_sdk::keyvault_core::crypto::encode_did_key;
 use chain_sdk::{
     DidDocument, ServiceIdentity, ServiceIdentityState, ServiceKind, ServiceRole,
     ServiceRoleBinding, ServiceRoleBindingState,
@@ -141,6 +143,35 @@ pub fn apply_approve_platform_authority(
         .service_authorities
         .insert(operator.clone(), record.clone());
     Ok(TransitionOutcome::changed(record))
+}
+
+fn expire_service_bindings(state: &mut State, service_id: &str, now: u64) {
+    let mut expired_keys = Vec::new();
+    if let Some(records) = state.service_binding_records.get_mut(service_id) {
+        for record in records {
+            if record.binding.state == ServiceRoleBindingState::Active
+                && !record.binding.is_valid_at(now)
+            {
+                record.binding.state = ServiceRoleBindingState::Expired;
+                expired_keys.push(record.key_did.clone());
+            }
+        }
+    }
+    for key in expired_keys {
+        crate::key_registry::retire_key(state, &key, now);
+    }
+    let projection: Vec<ServiceRoleBinding> = state
+        .service_binding_records
+        .get(service_id)
+        .into_iter()
+        .flatten()
+        .map(|record| record.binding.clone())
+        .collect();
+    if let Some(identity) = state.service_identities.get_mut(service_id)
+        && !projection.is_empty()
+    {
+        identity.role_bindings = projection;
+    }
 }
 
 /// Typed command for `POST /services`.
@@ -400,6 +431,24 @@ pub fn apply_register_service_role_binding(
         TransitionError::unprocessable("INVALID_SERVICE_BINDING", error.to_string())
     })?;
 
+    let method = chain_sdk::verify_service_did_web_method(
+        document,
+        &command.service_id,
+        &claims.verification_method,
+        role,
+    )
+    .map_err(|error| {
+        TransitionError::unprocessable("INVALID_SERVICE_BINDING", error.to_string())
+    })?;
+    let key_bytes: [u8; 32] = method.public_key_bytes.as_slice().try_into().map_err(|_| {
+        TransitionError::unprocessable(
+            "INVALID_SERVICE_BINDING",
+            "service verification method is not a 32-byte Ed25519 key",
+        )
+    })?;
+    let key_did = encode_did_key(&key_bytes);
+    expire_service_bindings(state, &command.service_id, now);
+
     let binding = ServiceRoleBinding {
         verification_method: claims.verification_method.clone(),
         role,
@@ -430,6 +479,29 @@ pub fn apply_register_service_role_binding(
         ));
     }
     identity.role_bindings.push(binding.clone());
+    let sequence = state
+        .service_binding_records
+        .get(&command.service_id)
+        .map_or(1, |records| records.len() as u64 + 1);
+    state
+        .service_binding_records
+        .entry(command.service_id.clone())
+        .or_default()
+        .push(crate::profile_host_state::ServiceRoleBindingHistoryRecord {
+            binding_sequence: sequence,
+            binding: binding.clone(),
+            key_did: key_did.clone(),
+        });
+    crate::key_registry::bind_key(
+        state,
+        &key_did,
+        AuthorityKeyRole::ServiceIssuer,
+        AuthorityPrincipalKind::Service,
+        &command.service_id,
+        Some(&claims.verification_method),
+        now,
+        &context.trusted_signer_dids,
+    )?;
     state
         .service_binding_history
         .entry(command.service_id.clone())
@@ -493,6 +565,19 @@ pub fn apply_revoke_service_role_binding(
     };
     binding.state = ServiceRoleBindingState::Revoked;
     let revoked = binding.clone();
+    let mut retired_key = None;
+    if let Some(records) = state.service_binding_records.get_mut(&command.service_id)
+        && let Some(record) = records.iter_mut().rev().find(|record| {
+            record.binding.verification_method == command.verification_method
+                && record.binding.state == ServiceRoleBindingState::Active
+        })
+    {
+        record.binding.state = ServiceRoleBindingState::Revoked;
+        retired_key = Some(record.key_did.clone());
+    }
+    if let Some(key) = retired_key {
+        crate::key_registry::retire_key(state, &key, context.block_time);
+    }
     state
         .service_binding_history
         .entry(command.service_id.clone())
@@ -517,6 +602,7 @@ pub fn apply_revoke_service(
     command: RevokeServiceCommand,
 ) -> Result<TransitionOutcome<()>, TransitionError> {
     ensure_root(&command.actor, context)?;
+    let now = context.block_time;
     let identity = state
         .service_identities
         .get_mut(&command.service_id)
@@ -525,7 +611,30 @@ pub fn apply_revoke_service(
     for binding in &mut identity.role_bindings {
         binding.state = ServiceRoleBindingState::Revoked;
     }
-    let now = context.block_time;
+    let mut revoked_keys = Vec::new();
+    if let Some(records) = state.service_binding_records.get_mut(&command.service_id) {
+        for record in records {
+            if record.binding.state == ServiceRoleBindingState::Active {
+                record.binding.state = ServiceRoleBindingState::Revoked;
+                revoked_keys.push(record.key_did.clone());
+            }
+        }
+    }
+    for key in revoked_keys {
+        crate::key_registry::retire_key(state, &key, now);
+    }
+    let projection: Vec<ServiceRoleBinding> = state
+        .service_binding_records
+        .get(&command.service_id)
+        .into_iter()
+        .flatten()
+        .map(|record| record.binding.clone())
+        .collect();
+    if let Some(identity) = state.service_identities.get_mut(&command.service_id)
+        && !projection.is_empty()
+    {
+        identity.role_bindings = projection;
+    }
     for binding in state.host_bindings.values_mut() {
         if binding.subject_kind == "service"
             && binding.subject_id == command.service_id

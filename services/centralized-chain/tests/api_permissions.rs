@@ -62,6 +62,7 @@ use chain_sdk::keyvault_core::{
     KeyAlgorithm, KeyId, KeyNamespace, KeyVault, MemoryKeystore, PublicKey,
 };
 use chain_sdk::{AttestedAnchor, BusinessType, ChainRole, DidDocument, VerificationMethod};
+use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -96,12 +97,18 @@ fn test_service_document(service_id: &str) -> DidDocument {
         ("issuer-mail", true),
         ("issuer-mail-2", true),
         ("issuer-platform", true),
+        ("person-issuer", true),
     ] {
         let id = format!("{service_id}#{fragment}");
+        let mut public_key = [7u8; 32];
+        for (index, byte) in service_id.bytes().chain(fragment.bytes()).enumerate() {
+            public_key[index % 32] = public_key[index % 32].wrapping_mul(31).wrapping_add(byte);
+            public_key[(index + 13) % 32] ^= byte.rotate_left(1);
+        }
         document.verification_methods.push(VerificationMethod {
             id: id.clone(),
             controller: service_id.to_string(),
-            public_key_bytes: vec![7u8; 32],
+            public_key_bytes: public_key.to_vec(),
         });
         if assertion {
             document.assertion_method.push(id);
@@ -781,10 +788,9 @@ async fn expired_anchor_does_not_own_address_but_cannot_be_renewed_after_a_new_o
         json!({"valid_until": now_unix() + 7_200}),
     )
     .await;
-    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(response.status(), reqwest::StatusCode::GONE);
     let error: Value = response.json().await.unwrap();
-    assert_eq!(error["code"], "ADDRESS_ISSUER_CONFLICT");
-    assert_eq!(error["details"]["existing_anchor_id"], new_id);
+    assert_eq!(error["code"], "ANCHOR_RENEWAL_RETIRED");
 
     let old: Value = reqwest::get(format!("{}/anchors/{expired_id}", fixture.base))
         .await
@@ -802,10 +808,9 @@ async fn expired_anchor_does_not_own_address_but_cannot_be_renewed_after_a_new_o
         json!({"valid_until": now_unix() + 7_200}),
     )
     .await;
-    assert!(
-        response.status().is_success(),
-        "the current owner can still renew its own anchor"
-    );
+    assert_eq!(response.status(), reqwest::StatusCode::GONE);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "ANCHOR_RENEWAL_RETIRED");
 }
 
 #[tokio::test]
@@ -1994,7 +1999,7 @@ async fn snapshot_signature_and_monotonic_floor() {
         .json()
         .await
         .unwrap();
-    assert_eq!(first["manifest"]["version"], "chain-owner-snapshot/3");
+    assert_eq!(first["manifest"]["version"], "chain-owner-snapshot/4");
     assert!(!first["signature"].as_str().unwrap().is_empty());
 
     // No legacy v2 snapshot compatibility: the old manifest version is rejected outright.
@@ -2007,10 +2012,9 @@ async fn snapshot_signature_and_monotonic_floor() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
     let error: Value = response.json().await.unwrap();
-    assert_eq!(error["code"], "INVALID_ARGUMENT");
-    assert_eq!(error["message"], "unsupported snapshot version");
+    assert_eq!(error["code"], "UNSUPPORTED_SNAPSHOT_VERSION");
 
     let response = post(
         &fixture,
@@ -4707,6 +4711,10 @@ async fn register_person_provider(
 ) -> Value {
     let mut body = person_provider_payload(display_name);
     body["provider_id"] = json!(provider_id);
+    if provider_id.starts_with("did:web:") {
+        body["service_id"] = json!(provider_id);
+        body["verification_method"] = json!(format!("{provider_id}#person-issuer"));
+    }
     let response = post(
         fixture,
         &fixture.owner,
@@ -5037,16 +5045,49 @@ async fn person_provider_registry_governance_flow() {
         json!({"expected_revision": 3}),
     )
     .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "AUTHORITY_KEY_ALREADY_OWNED");
+
+    // Reactivation requires a fresh issuer key. Rotate while suspended, then activate.
+    fixture
+        .resolver
+        .insert(test_service_document_with_key(provider_b, [0x77; 32]));
+    let mut rotated = person_provider_payload("Provider B");
+    rotated["provider_id"] = json!(provider_b);
+    rotated["service_id"] = json!(provider_b);
+    rotated["verification_method"] = json!(format!("{provider_b}#person-issuer"));
+    rotated["expected_revision"] = json!(3);
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "update_person_provider",
+        &format!("/person-providers/{provider_b}/update"),
+        rotated,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let refreshed: Value = response.json().await.unwrap();
+    assert_eq!(refreshed["revision"], 4);
+
+    let response = post(
+        &fixture,
+        &fixture.owner,
+        "activate_person_provider",
+        &format!("/person-providers/{provider_b}/activate"),
+        json!({"expected_revision": 4}),
+    )
+    .await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     let activated: Value = response.json().await.unwrap();
     assert_eq!(activated["state"], "active");
-    assert_eq!(activated["revision"], 4);
+    assert_eq!(activated["revision"], 5);
     let response = post(
         &fixture,
         &fixture.owner,
         "set_default_person_provider",
         &format!("/person-providers/{provider_b}/default"),
-        json!({"expected_revision": 4}),
+        json!({"expected_revision": 5}),
     )
     .await;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
@@ -5238,16 +5279,21 @@ async fn person_provider_registry_survives_snapshot_restore_and_restart() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    let restored: Value = reqwest::get(format!("{}/person-providers/default", fixture.base))
+    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+    let error: Value = response.json().await.unwrap();
+    assert_eq!(error["code"], "PROVIDER_AUTHORITY_REGRESSION");
+    let restored: Value = reqwest::get(format!("{}/person-providers/{provider}", fixture.base))
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(restored["provider_id"], provider);
-    assert_eq!(restored["default"], true);
-    assert_eq!(restored["revision"], 2);
+    assert_eq!(restored["state"], "suspended");
+    assert_eq!(restored["revision"], 3);
+    let default_response = reqwest::get(format!("{}/person-providers/default", fixture.base))
+        .await
+        .unwrap();
+    assert_eq!(default_response.status(), reqwest::StatusCode::NOT_FOUND);
 
     let fixture = restart_fixture(fixture).await;
     let listed: Vec<Value> = reqwest::get(format!("{}/person-providers", fixture.base))
@@ -5256,16 +5302,15 @@ async fn person_provider_registry_survives_snapshot_restore_and_restart() {
         .json()
         .await
         .unwrap();
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0]["provider_id"], provider);
-    assert_eq!(listed[0]["default"], true);
-    let default: Value = reqwest::get(format!("{}/person-providers/default", fixture.base))
+    assert!(listed.is_empty());
+    let persisted: Value = reqwest::get(format!("{}/person-providers/{provider}", fixture.base))
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(default["provider_id"], provider);
+    assert_eq!(persisted["state"], "suspended");
+    assert_eq!(persisted["revision"], 3);
 }
 
 #[tokio::test]
@@ -5691,6 +5736,7 @@ fn pc_deletion(
 }
 
 #[tokio::test]
+#[ignore = "legacy HIA v2 Person flow is retired by the WP2 Profile Host model"]
 async fn person_control_state_one_host_end_to_end() {
     let fixture = fixture().await;
     let trust_root = signer_did(0x11);
@@ -7396,4 +7442,1078 @@ async fn person_control_state_one_host_end_to_end() {
     .unwrap();
     assert_eq!(state_after_revoke.epoch, 2);
     assert_eq!(state_after_revoke.active_host, host_a1);
+}
+
+// ===== Profile Host v4 end-to-end =====
+
+struct ProfileEnrollmentFixture {
+    reservation: chain_sdk::did_sdk::host_lifecycle::HostReservation,
+    bootstrap: chain_sdk::did_sdk::host_lifecycle::HostBootstrapBinding,
+    claim: chain_sdk::did_sdk::host_lifecycle::HostClaim,
+    activation: chain_sdk::did_sdk::host_lifecycle::ProviderHostActivation,
+    a0_seed: [u8; 32],
+    r0_seed: [u8; 32],
+    host_seed: [u8; 32],
+    provider_seed: [u8; 32],
+    person_id: String,
+    provider_id: String,
+    host_id: String,
+    hia_id: String,
+}
+
+async fn make_profile_reservation(
+    fixture: &Fixture,
+    person_byte: u8,
+    host_byte: u8,
+    nonce_byte: u8,
+) -> ProfileEnrollmentFixture {
+    let now = now_unix();
+    let provider_seed = [0x61u8; 32];
+    let provider_id = "did:web:profile-provider.example.com".to_string();
+    let provider_public = SigningKey::from_bytes(&provider_seed)
+        .verifying_key()
+        .to_bytes();
+    fixture.resolver.insert(test_service_document_with_key(
+        &provider_id,
+        provider_public,
+    ));
+    let mut provider_body = person_provider_payload("Profile Provider");
+    provider_body["provider_id"] = json!(provider_id);
+    provider_body["service_id"] = json!(provider_id);
+    provider_body["verification_method"] = json!(format!("{provider_id}#person-issuer"));
+    let response = post(
+        fixture,
+        &fixture.owner,
+        "register_person_provider",
+        "/person-providers",
+        provider_body,
+    )
+    .await;
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+
+    let a0_seed = [0xa0u8; 32];
+    let r0_seed = [0xb0u8; 32];
+    let host_seed = [host_byte; 32];
+    let a0 = did_key_for_seed(&a0_seed);
+    let r0 = did_key_for_seed(&r0_seed);
+    let host_id = did_key_for_seed(&host_seed);
+    let person_id = format!("person:{}", format!("{person_byte:02x}").repeat(16));
+    let reserve_nonce = format!("{nonce_byte:02x}").repeat(32);
+    let hkb = test_host_key_binding(
+        &host_seed,
+        [0x41; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        None,
+    );
+    let hkb_hash = hkb.binding_hash();
+    let authorization = chain_sdk::did_sdk::host_lifecycle::ProviderReservationAuthorization {
+        profile: "aimail.provider-reservation-authorization/v1".into(),
+        provider_id: provider_id.clone(),
+        provider_service_id: provider_id.clone(),
+        verification_method: format!("{provider_id}#person-issuer"),
+        reservation_nonce: reserve_nonce.clone(),
+        person_id: person_id.clone(),
+        person_authority: a0.clone(),
+        recovery_authority: r0.clone(),
+        host_id: host_id.clone(),
+        host_key_binding_hash: hkb_hash.clone(),
+        issued_at: now,
+        expires_at: now + 600,
+        provider_signature: String::new(),
+    }
+    .sign(&provider_seed)
+    .unwrap();
+    authorization.validate_at(now).unwrap();
+    let authorization_digest = authorization.provider_authorization_digest().unwrap();
+    let body = chain_sdk::did_sdk::host_lifecycle::HostReservationBody {
+        profile: "aimail.host-reservation/v1".into(),
+        kind: chain_sdk::did_sdk::host_lifecycle::ReservationKind::Enrollment,
+        host_id: host_id.clone(),
+        host_key_binding_hash: hkb_hash,
+        person_id: person_id.clone(),
+        person_authority: a0,
+        recovery_authority: r0,
+        reservation_nonce: reserve_nonce.clone(),
+        provider_id: Some(provider_id.clone()),
+        provider_authorization: Some(authorization),
+        provider_authorization_digest: Some(authorization_digest),
+        previous_epoch: None,
+        previous_state_digest: None,
+    };
+    let reservation = chain_sdk::did_sdk::host_lifecycle::HostReservation::sign_enrollment(
+        body, hkb, &a0_seed, &r0_seed, &host_seed,
+    )
+    .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("{}/host-reservations", fixture.base))
+        .json(&reservation)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+    let proof: chain_sdk::did_sdk::host_lifecycle::HostProof = response.json().await.unwrap();
+    let receipt = chain_sdk::did_sdk::host_lifecycle::HostReservationReceiptPayload::verify_proof(
+        &proof,
+        &[signer_did(0x11)],
+        &reserve_nonce,
+    )
+    .unwrap();
+    let bootstrap = receipt.host_bootstrap_binding;
+    let claim = receipt.host_claim;
+    let acceptance = chain_sdk::did_sdk::host_lifecycle::HostBootstrapAcceptance::for_binding(
+        &bootstrap,
+        person_id.clone(),
+        did_key_for_seed(&a0_seed),
+        did_key_for_seed(&r0_seed),
+        now_unix().max(bootstrap.issued_at),
+        &host_seed,
+    )
+    .unwrap();
+    let hia = chain_sdk::did_sdk::host_lifecycle::HostIdentityAnchorV3::for_acceptance(
+        &acceptance,
+        &bootstrap,
+        &host_seed,
+    )
+    .unwrap();
+    let initial_body = InitialRegistrationBody {
+        provider_id: provider_id.clone(),
+        person_id: person_id.clone(),
+        canonical_nickname: "profile person".into(),
+        active_host: PersonActiveHost {
+            host_id: host_id.clone(),
+            host_key_binding_hash: hkb_hash_for(&claim),
+            hia_id: claim.hia_id.clone(),
+            person_authority: did_key_for_seed(&a0_seed),
+        },
+        recovery_authority: did_key_for_seed(&r0_seed),
+    };
+    let initial =
+        chain_sdk::did_sdk::host_lifecycle::HostInitialRegistration::sign(initial_body, &host_seed)
+            .unwrap();
+    let activation = chain_sdk::did_sdk::host_lifecycle::ProviderHostActivation {
+        profile: "aimail.provider-host-activation/v1".into(),
+        provider_id: provider_id.clone(),
+        provider_service_id: provider_id.clone(),
+        verification_method: format!("{provider_id}#person-issuer"),
+        reservation_id: reservation.reservation_id().unwrap(),
+        reserved_hia_id: reservation.reserved_hia_id().unwrap(),
+        host_id: host_id.clone(),
+        host_key_binding_hash: hkb_hash_for(&claim),
+        host_identity_anchor: hia,
+        host_bootstrap_acceptance: acceptance,
+        initial_registration: initial,
+        provider_signature: String::new(),
+    }
+    .sign(&provider_seed)
+    .unwrap();
+    let activation_digest = activation.activation_digest().unwrap();
+    assert!(!activation_digest.is_empty());
+    let hia_id = reservation.reserved_hia_id().unwrap();
+    ProfileEnrollmentFixture {
+        reservation,
+        bootstrap,
+        claim,
+        activation,
+        a0_seed,
+        r0_seed,
+        host_seed,
+        provider_seed,
+        person_id,
+        provider_id,
+        host_id,
+        hia_id,
+    }
+}
+
+fn hkb_hash_for(claim: &chain_sdk::did_sdk::host_lifecycle::HostClaim) -> String {
+    claim.host_key_binding_hash.clone()
+}
+
+#[tokio::test]
+async fn profile_host_enrollment_currentness_backup_snapshot_and_deletion() {
+    let fixture = fixture().await;
+    let now = now_unix();
+    let profile = make_profile_reservation(&fixture, 0x11, 0x32, 0x77).await;
+    let reservation_id = profile.reservation.reservation_id().unwrap();
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/host-reservations/{reservation_id}/enrollment-activation",
+            fixture.base
+        ))
+        .json(&profile.activation)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "activation failed: {text}"
+    );
+    let proof: chain_sdk::did_sdk::host_lifecycle::HostProof = serde_json::from_str(&text).unwrap();
+    let activation_receipt =
+        chain_sdk::did_sdk::host_lifecycle::HostEnrollmentActivationReceiptPayload::verify_proof(
+            &proof,
+            &[signer_did(0x11)],
+            &profile.reservation.body.reservation_nonce,
+        )
+        .unwrap();
+    assert_eq!(activation_receipt.person_control_state.epoch, 1);
+
+    // Signed reads and registry status.
+    let lifecycle: chain_sdk::did_sdk::host_lifecycle::HostProof = reqwest::get(format!(
+        "{}/hosts/{}/lifecycle-status?nonce={}",
+        fixture.base,
+        profile.host_id,
+        "11".repeat(32)
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let lifecycle_value = chain_sdk::did_sdk::host_lifecycle::HostLifecycleStatus::verify_proof(
+        &lifecycle,
+        &[signer_did(0x11)],
+        &"11".repeat(32),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(
+        lifecycle_value.host_claim_state,
+        chain_sdk::did_sdk::host_lifecycle::HostClaimState::Active
+    );
+    let bundle: chain_sdk::did_sdk::host_lifecycle::HostProof = reqwest::get(format!(
+        "{}/person-control-states/{}/host-currentness?nonce={}",
+        fixture.base,
+        profile.person_id,
+        "22".repeat(32)
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let bundle_value = chain_sdk::did_sdk::host_lifecycle::HostCurrentnessBundle::verify_proof(
+        &bundle,
+        &[signer_did(0x11)],
+        &"22".repeat(32),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(bundle_value.person_control_state.epoch, 1);
+    let registry: chain_sdk::did_sdk::host_lifecycle::HostProof = reqwest::get(format!(
+        "{}/authority-key-bindings/{}?nonce={}",
+        fixture.base,
+        profile.host_id,
+        "33".repeat(32)
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let binding_status =
+        chain_sdk::did_sdk::host_lifecycle::AuthorityKeyBindingStatus::verify_proof(
+            &registry,
+            &[signer_did(0x11)],
+            &"33".repeat(32),
+            now_unix(),
+        )
+        .unwrap();
+    assert_eq!(
+        binding_status.status,
+        chain_sdk::did_sdk::host_lifecycle::AuthorityKeyBindingStatusKind::Bound
+    );
+    let unbound_registry: chain_sdk::did_sdk::host_lifecycle::HostProof = reqwest::get(format!(
+        "{}/authority-key-bindings/{}?nonce={}",
+        fixture.base,
+        did_key_for_seed(&[0x99; 32]),
+        "44".repeat(32)
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let unbound = chain_sdk::did_sdk::host_lifecycle::AuthorityKeyBindingStatus::verify_proof(
+        &unbound_registry,
+        &[signer_did(0x11)],
+        &"44".repeat(32),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(
+        unbound.status,
+        chain_sdk::did_sdk::host_lifecycle::AuthorityKeyBindingStatusKind::Unbound
+    );
+
+    // Profile backup-head route: new collection rev1, then rev2, then an inactive-collection
+    // switch at its existing high-water.
+    let set_a = pc_backup_set(0xa1);
+    let set_b = pc_backup_set(0xb1);
+    let digest_a1 = pc_digest(0x01);
+    let digest_a2 = pc_digest(0x02);
+    let digest_b1 = pc_digest(0x03);
+    let mut nonce_counter = 0u8;
+    let mut head = |set: &str, revision: u64, digest: &str| {
+        nonce_counter += 1;
+        let body = chain_sdk::did_sdk::person_control::BackupHeadAnchorBody {
+            person_id: profile.person_id.clone(),
+            backup_set_id: set.to_string(),
+            revision,
+            digest: digest.to_string(),
+            nonce: format!("{:02x}", nonce_counter + 0x40).repeat(32),
+            issued_at: now,
+        };
+        let signature = sign_object(
+            chain_sdk::did_sdk::person_control::BACKUP_HEAD_ANCHOR_DOMAIN,
+            &body,
+            &profile.host_seed,
+        )
+        .unwrap();
+        (body, signature)
+    };
+    for (set, revision, digest, expected_status) in [
+        (&set_a, 1, &digest_a1, StatusCode::OK),
+        (&set_a, 2, &digest_a2, StatusCode::OK),
+        (&set_b, 1, &digest_b1, StatusCode::OK),
+        (&set_a, 2, &digest_a2, StatusCode::OK),
+    ] {
+        let (body, signature) = head(set, revision, digest);
+        let response = reqwest::Client::new()
+            .put(format!("{}/backup-heads/{set}", fixture.base))
+            .json(&BackupHeadAnchor {
+                body,
+                host_signature: signature,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status);
+    }
+    let snapshot: Value = reqwest::Client::new()
+        .post(format!("{}/snapshot", fixture.base))
+        .bearer_auth("test-admin")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snapshot["manifest"]["version"], "chain-owner-snapshot/4");
+    assert!(
+        snapshot["manifest"]["authority_floor_version"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    let (body, signature) = head(&set_b, 2, &pc_digest(0x04));
+    let response = reqwest::Client::new()
+        .put(format!("{}/backup-heads/{set_b}", fixture.base))
+        .json(&BackupHeadAnchor {
+            body,
+            host_signature: signature,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let restore = reqwest::Client::new()
+        .post(format!("{}/restore", fixture.base))
+        .bearer_auth("test-admin")
+        .json(&snapshot)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore.status(), StatusCode::CONFLICT);
+    let error: Value = restore.json().await.unwrap();
+    assert_eq!(error["code"], "BACKUP_COLLECTION_HIGH_WATER_REGRESSION");
+
+    // Exact replay and a fresh no-op both retain the existing write receipt shape.
+    let replay_response = reqwest::Client::new()
+        .put(format!("{}/backup-heads/{set_b}", fixture.base))
+        .json(&BackupHeadAnchor {
+            body: chain_sdk::did_sdk::person_control::BackupHeadAnchorBody {
+                person_id: profile.person_id.clone(),
+                backup_set_id: set_b.clone(),
+                revision: 2,
+                digest: pc_digest(0x04),
+                nonce: "99".repeat(32),
+                issued_at: now,
+            },
+            host_signature: sign_object(
+                chain_sdk::did_sdk::person_control::BACKUP_HEAD_ANCHOR_DOMAIN,
+                &chain_sdk::did_sdk::person_control::BackupHeadAnchorBody {
+                    person_id: profile.person_id.clone(),
+                    backup_set_id: set_b.clone(),
+                    revision: 2,
+                    digest: pc_digest(0x04),
+                    nonce: "99".repeat(32),
+                    issued_at: now,
+                },
+                &profile.host_seed,
+            )
+            .unwrap(),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_response.status(), StatusCode::OK);
+    let receipt: Value = replay_response.json().await.unwrap();
+    assert!(receipt["state_json"].is_string());
+    assert!(receipt["proof"]["signature"].is_string());
+
+    // Active Person deletion produces a HostProof result with the immutable retirement leaf.
+    let pcs = activation_receipt.person_control_state;
+    let deletion_nonce = "ab".repeat(16);
+    let deletion_body = PersonDeletionBody {
+        person_id: profile.person_id.clone(),
+        previous_epoch: pcs.epoch,
+        previous_state_digest: pcs.state_digest.clone(),
+        nonce: deletion_nonce.clone(),
+        issued_at: now,
+    };
+    let deletion =
+        PersonDeletion::sign(deletion_body, &profile.host_seed, &profile.r0_seed).unwrap();
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/person-control-states/{}/deletions",
+            fixture.base, profile.person_id
+        ))
+        .json(&deletion)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let proof: chain_sdk::did_sdk::host_lifecycle::HostProof = response.json().await.unwrap();
+    let result = chain_sdk::did_sdk::host_lifecycle::HostDeletionResultPayload::verify_proof_with_current_recovery_authority(
+        &proof,
+        &[signer_did(0x11)],
+        &deletion_nonce,
+        &did_key_for_seed(&profile.r0_seed),
+    )
+    .unwrap();
+    assert_eq!(result.retired_host_claims.len(), 1);
+    assert_eq!(result.host_retirement_attestations.len(), 1);
+    let replay = reqwest::Client::new()
+        .post(format!(
+            "{}/person-control-states/{}/deletions",
+            fixture.base, profile.person_id
+        ))
+        .json(&deletion)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let replay_proof: chain_sdk::did_sdk::host_lifecycle::HostProof = replay.json().await.unwrap();
+    chain_sdk::did_sdk::host_lifecycle::HostDeletionResultPayload::verify_proof_with_current_recovery_authority(
+        &replay_proof,
+        &[signer_did(0x11)],
+        &deletion_nonce,
+        &did_key_for_seed(&profile.r0_seed),
+    )
+    .unwrap();
+    let tombstoned = reqwest::get(format!(
+        "{}/person-control-states/{}/host-currentness?nonce={}",
+        fixture.base,
+        profile.person_id,
+        "55".repeat(32)
+    ))
+    .await
+    .unwrap();
+    assert_eq!(tombstoned.status(), StatusCode::GONE);
+    let retired_status: chain_sdk::did_sdk::host_lifecycle::HostProof = reqwest::get(format!(
+        "{}/hosts/{}/lifecycle-status?nonce={}",
+        fixture.base,
+        profile.host_id,
+        "66".repeat(32)
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let retired_status = chain_sdk::did_sdk::host_lifecycle::HostLifecycleStatus::verify_proof(
+        &retired_status,
+        &[signer_did(0x11)],
+        &"66".repeat(32),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(
+        retired_status.host_claim_state,
+        chain_sdk::did_sdk::host_lifecycle::HostClaimState::Retired
+    );
+    let retirement_proof: chain_sdk::did_sdk::host_lifecycle::HostProof = reqwest::get(format!(
+        "{}/hosts/{}/retirement-attestation?nonce={}",
+        fixture.base,
+        profile.host_id,
+        "77".repeat(32)
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    chain_sdk::did_sdk::host_lifecycle::HostRetirementAttestation::verify_read_proof(
+        &retirement_proof,
+        &[signer_did(0x11)],
+        &"77".repeat(32),
+        now_unix(),
+    )
+    .unwrap();
+    let _ = (
+        profile.a0_seed,
+        profile.bootstrap,
+        profile.provider_seed,
+        profile.provider_id,
+        profile.hia_id,
+        profile.claim.host_id,
+    );
+}
+
+async fn activate_profile_enrollment(
+    fixture: &Fixture,
+    profile: &ProfileEnrollmentFixture,
+) -> chain_sdk::did_sdk::host_lifecycle::HostEnrollmentActivationReceiptPayload {
+    let reservation_id = profile.reservation.reservation_id().unwrap();
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/host-reservations/{reservation_id}/enrollment-activation",
+            fixture.base
+        ))
+        .json(&profile.activation)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "activation failed: {text}");
+    let proof: chain_sdk::did_sdk::host_lifecycle::HostProof = serde_json::from_str(&text).unwrap();
+    chain_sdk::did_sdk::host_lifecycle::HostEnrollmentActivationReceiptPayload::verify_proof(
+        &proof,
+        &[signer_did(0x11)],
+        &profile.reservation.body.reservation_nonce,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn profile_host_enrollment_cancel_tombstones_and_replays() {
+    let fixture = fixture().await;
+    let profile = make_profile_reservation(&fixture, 0x21, 0x34, 0x78).await;
+    let reservation_id = profile.reservation.reservation_id().unwrap();
+    let nonce = "88".repeat(32);
+    let cancel = chain_sdk::did_sdk::host_lifecycle::HostReservationCancel {
+        profile: "aimail.host-reservation-cancel/v1".into(),
+        reservation_id: reservation_id.clone(),
+        reserved_hia_id: profile.reservation.reserved_hia_id().unwrap(),
+        reservation_kind: chain_sdk::did_sdk::host_lifecycle::ReservationKind::Enrollment,
+        host_id: profile.host_id.clone(),
+        host_key_binding_hash: profile.claim.host_key_binding_hash.clone(),
+        person_id: profile.person_id.clone(),
+        previous_epoch: None,
+        previous_state_digest: None,
+        nonce: nonce.clone(),
+        issued_at: now_unix(),
+        signature: String::new(),
+    }
+    .sign(&profile.r0_seed)
+    .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/host-reservations/{reservation_id}/cancel",
+            fixture.base
+        ))
+        .json(&cancel)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "cancel failed: {text}");
+    let proof: chain_sdk::did_sdk::host_lifecycle::HostProof = serde_json::from_str(&text).unwrap();
+    let receipt =
+        chain_sdk::did_sdk::host_lifecycle::HostReservationCancelReceiptPayload::verify_proof(
+            &proof,
+            &[signer_did(0x11)],
+            &nonce,
+        )
+        .unwrap();
+    assert_eq!(
+        receipt.person_tombstone.as_ref().unwrap().person_id,
+        profile.person_id
+    );
+    let replay = reqwest::Client::new()
+        .post(format!(
+            "{}/host-reservations/{reservation_id}/cancel",
+            fixture.base
+        ))
+        .json(&cancel)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    let tombstoned = reqwest::get(format!(
+        "{}/person-control-states/{}/host-currentness?nonce={}",
+        fixture.base,
+        profile.person_id,
+        "12".repeat(32)
+    ))
+    .await
+    .unwrap();
+    assert_eq!(tombstoned.status(), StatusCode::GONE);
+    let query_rejected = reqwest::Client::new()
+        .post(format!(
+            "{}/host-reservations/{reservation_id}/cancel?nonce={}",
+            fixture.base,
+            "00".repeat(32)
+        ))
+        .json(&cancel)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(query_rejected.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn profile_host_migration_retires_source_and_keeps_person_current() {
+    let fixture = fixture().await;
+    let now = now_unix();
+    let profile = make_profile_reservation(&fixture, 0x41, 0x36, 0x79).await;
+    let enrollment = activate_profile_enrollment(&fixture, &profile).await;
+    let source_pcs = enrollment.person_control_state;
+
+    let a1_seed = [0xa1u8; 32];
+    let r1_seed = [0xb1u8; 32];
+    let target_seed = [0x38u8; 32];
+    let a1 = did_key_for_seed(&a1_seed);
+    let r1 = did_key_for_seed(&r1_seed);
+    let target_host = did_key_for_seed(&target_seed);
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x42; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        None,
+    );
+    let target_hkb_hash = target_hkb.binding_hash();
+    let nonce = "89".repeat(32);
+    let migration_body = chain_sdk::did_sdk::host_lifecycle::HostReservationBody {
+        profile: "aimail.host-reservation/v1".into(),
+        kind: chain_sdk::did_sdk::host_lifecycle::ReservationKind::Migration,
+        host_id: target_host.clone(),
+        host_key_binding_hash: target_hkb_hash.clone(),
+        person_id: profile.person_id.clone(),
+        person_authority: a1.clone(),
+        recovery_authority: r1.clone(),
+        reservation_nonce: nonce.clone(),
+        provider_id: None,
+        provider_authorization: None,
+        provider_authorization_digest: None,
+        previous_epoch: Some(source_pcs.epoch),
+        previous_state_digest: Some(source_pcs.state_digest.clone()),
+    };
+    let migration_reservation =
+        chain_sdk::did_sdk::host_lifecycle::HostReservation::sign_migration(
+            migration_body,
+            target_hkb,
+            &a1_seed,
+            &r1_seed,
+            &profile.r0_seed,
+            &target_seed,
+        )
+        .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("{}/host-reservations", fixture.base))
+        .json(&migration_reservation)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "migration reservation failed: {text}"
+    );
+    let proof: chain_sdk::did_sdk::host_lifecycle::HostProof = serde_json::from_str(&text).unwrap();
+    let migration_receipt =
+        chain_sdk::did_sdk::host_lifecycle::HostReservationReceiptPayload::verify_proof_with_current_recovery_authority(
+            &proof,
+            &[signer_did(0x11)],
+            &nonce,
+            &did_key_for_seed(&profile.r0_seed),
+        )
+        .unwrap();
+    let bootstrap = migration_receipt.host_bootstrap_binding;
+    let target_claim = migration_receipt.host_claim;
+    let acceptance = chain_sdk::did_sdk::host_lifecycle::HostBootstrapAcceptance::for_binding(
+        &bootstrap,
+        profile.person_id.clone(),
+        a1.clone(),
+        r1.clone(),
+        now_unix().max(bootstrap.issued_at),
+        &target_seed,
+    )
+    .unwrap();
+    let hia = chain_sdk::did_sdk::host_lifecycle::HostIdentityAnchorV3::for_acceptance(
+        &acceptance,
+        &bootstrap,
+        &target_seed,
+    )
+    .unwrap();
+    let transition_nonce = "8a".repeat(32);
+    let transition_body = chain_sdk::did_sdk::host_lifecycle::RecoveryTransitionV2Body {
+        person_id: profile.person_id.clone(),
+        previous_epoch: source_pcs.epoch,
+        previous_state_digest: source_pcs.state_digest.clone(),
+        new_active_host: PersonActiveHost {
+            host_id: target_host.clone(),
+            host_key_binding_hash: target_hkb_hash,
+            hia_id: target_claim.hia_id.clone(),
+            person_authority: a1.clone(),
+        },
+        new_recovery_authority: r1.clone(),
+        reservation_id: migration_reservation.reservation_id().unwrap(),
+        host_identity_anchor_hash: hia.host_identity_anchor_hash().unwrap(),
+        host_bootstrap_acceptance_hash: acceptance.host_bootstrap_acceptance_hash().unwrap(),
+        nonce: transition_nonce.clone(),
+        issued_at: now_unix(),
+    };
+    let transition = chain_sdk::did_sdk::host_lifecycle::RecoveryTransitionV2::sign(
+        transition_body,
+        hia,
+        acceptance,
+        &profile.r0_seed,
+        &target_seed,
+        &a1_seed,
+        &r1_seed,
+    )
+    .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/host-reservations/{}/migration-activation",
+            fixture.base,
+            migration_reservation.reservation_id().unwrap()
+        ))
+        .json(&transition)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "migration activation failed: {text}"
+    );
+    let proof: chain_sdk::did_sdk::host_lifecycle::HostProof = serde_json::from_str(&text).unwrap();
+    let migration_receipt =
+        chain_sdk::did_sdk::host_lifecycle::HostMigrationActivationReceiptPayload::verify_proof(
+            &proof,
+            &[signer_did(0x11)],
+            &transition_nonce,
+        )
+        .unwrap();
+    assert_eq!(migration_receipt.person_control_state.epoch, 2);
+    assert_eq!(
+        migration_receipt.previous_host_claim.host_id,
+        profile.host_id
+    );
+    let bundle: chain_sdk::did_sdk::host_lifecycle::HostProof = reqwest::get(format!(
+        "{}/person-control-states/{}/host-currentness?nonce={}",
+        fixture.base,
+        profile.person_id,
+        "13".repeat(32)
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let bundle = chain_sdk::did_sdk::host_lifecycle::HostCurrentnessBundle::verify_proof(
+        &bundle,
+        &[signer_did(0x11)],
+        &"13".repeat(32),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(bundle.host_claim.host_id, target_host);
+    assert_eq!(bundle.person_control_state.recovery_authority, r1);
+
+    // Deleting a migrated Person preserves the historical source retirement and includes both
+    // Host identities in the deletion evidence.
+    let deletion_nonce = "ac".repeat(16);
+    let deletion_body = PersonDeletionBody {
+        person_id: profile.person_id.clone(),
+        previous_epoch: bundle.person_control_state.epoch,
+        previous_state_digest: bundle.person_control_state.state_digest.clone(),
+        nonce: deletion_nonce.clone(),
+        issued_at: now,
+    };
+    let deletion = PersonDeletion::sign(deletion_body, &target_seed, &r1_seed).unwrap();
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/person-control-states/{}/deletions",
+            fixture.base, profile.person_id
+        ))
+        .json(&deletion)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "deletion after migration failed: {text}"
+    );
+    let proof: chain_sdk::did_sdk::host_lifecycle::HostProof = serde_json::from_str(&text).unwrap();
+    let result = chain_sdk::did_sdk::host_lifecycle::HostDeletionResultPayload::verify_proof_with_current_recovery_authority(
+        &proof,
+        &[signer_did(0x11)],
+        &deletion_nonce,
+        &r1,
+    )
+    .unwrap();
+    assert_eq!(result.retired_host_claims.len(), 2);
+    assert_eq!(result.host_retirement_attestations.len(), 2);
+}
+
+#[tokio::test]
+async fn profile_host_legacy_currentness_and_hia_management_are_refused() {
+    let fixture = fixture().await;
+    let profile = make_profile_reservation(&fixture, 0x45, 0x39, 0x7b).await;
+    activate_profile_enrollment(&fixture, &profile).await;
+
+    let old_pcs = reqwest::get(format!(
+        "{}/person-control-states/{}?nonce={}",
+        fixture.base,
+        profile.person_id,
+        "47".repeat(32)
+    ))
+    .await
+    .unwrap();
+    assert_eq!(old_pcs.status(), StatusCode::GONE);
+    assert_eq!(
+        old_pcs.json::<Value>().await.unwrap()["code"],
+        "LEGACY_CURRENTNESS_READ_RETIRED"
+    );
+    let identity_status = reqwest::get(format!(
+        "{}/hosts/{}/identity-status?nonce={}",
+        fixture.base,
+        profile.host_id,
+        "48".repeat(32)
+    ))
+    .await
+    .unwrap();
+    assert_eq!(identity_status.status(), StatusCode::GONE);
+    let old_registration = reqwest::Client::new()
+        .post(format!(
+            "{}/person-control-states?nonce={}",
+            fixture.base,
+            "49".repeat(32)
+        ))
+        .json(&profile.activation)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_registration.status(), StatusCode::GONE);
+    assert_eq!(
+        old_registration.json::<Value>().await.unwrap()["code"],
+        "LEGACY_PCS_REGISTRATION_RETIRED"
+    );
+    let anchor_id = profile.activation.host_identity_anchor.anchor_id.clone();
+    let attested = reqwest::get(format!(
+        "{}/anchors/{}/attested?nonce={}",
+        fixture.base,
+        anchor_id,
+        "4a".repeat(32)
+    ))
+    .await
+    .unwrap();
+    assert_eq!(attested.status(), StatusCode::CONFLICT);
+    let legacy_hia = post(
+        &fixture,
+        &fixture.issuer,
+        "register_host_identity_anchor",
+        "/host-identity-anchors",
+        serde_json::to_value(&profile.activation.host_identity_anchor).unwrap(),
+    )
+    .await;
+    assert_eq!(legacy_hia.status(), StatusCode::CONFLICT);
+    let renew = post(
+        &fixture,
+        &fixture.issuer,
+        "renew_anchor",
+        &format!("/anchors/{anchor_id}/renew"),
+        json!({"valid_until": now_unix() + 60}),
+    )
+    .await;
+    assert_eq!(renew.status(), StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn profile_host_migration_cancel_preserves_person_and_retires_target_keys() {
+    let fixture = fixture().await;
+    let now = now_unix();
+    let profile = make_profile_reservation(&fixture, 0x47, 0x3a, 0x7c).await;
+    let enrollment = activate_profile_enrollment(&fixture, &profile).await;
+    let source_pcs = enrollment.person_control_state;
+    let a1_seed = [0xa2u8; 32];
+    let r1_seed = [0xb2u8; 32];
+    let target_seed = [0x3bu8; 32];
+    let a1 = did_key_for_seed(&a1_seed);
+    let r1 = did_key_for_seed(&r1_seed);
+    let target_host = did_key_for_seed(&target_seed);
+    let target_hkb = test_host_key_binding(
+        &target_seed,
+        [0x44; 32],
+        1,
+        None,
+        now.saturating_sub(60),
+        None,
+    );
+    let target_hkb_hash = target_hkb.binding_hash();
+    let nonce = "8b".repeat(32);
+    let migration_body = chain_sdk::did_sdk::host_lifecycle::HostReservationBody {
+        profile: "aimail.host-reservation/v1".into(),
+        kind: chain_sdk::did_sdk::host_lifecycle::ReservationKind::Migration,
+        host_id: target_host.clone(),
+        host_key_binding_hash: target_hkb_hash.clone(),
+        person_id: profile.person_id.clone(),
+        person_authority: a1.clone(),
+        recovery_authority: r1.clone(),
+        reservation_nonce: nonce.clone(),
+        provider_id: None,
+        provider_authorization: None,
+        provider_authorization_digest: None,
+        previous_epoch: Some(source_pcs.epoch),
+        previous_state_digest: Some(source_pcs.state_digest.clone()),
+    };
+    let reservation = chain_sdk::did_sdk::host_lifecycle::HostReservation::sign_migration(
+        migration_body,
+        target_hkb,
+        &a1_seed,
+        &r1_seed,
+        &profile.r0_seed,
+        &target_seed,
+    )
+    .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("{}/host-reservations", fixture.base))
+        .json(&reservation)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let cancel_nonce = "8c".repeat(32);
+    let cancel = chain_sdk::did_sdk::host_lifecycle::HostReservationCancel {
+        profile: "aimail.host-reservation-cancel/v1".into(),
+        reservation_id: reservation.reservation_id().unwrap(),
+        reserved_hia_id: reservation.reserved_hia_id().unwrap(),
+        reservation_kind: chain_sdk::did_sdk::host_lifecycle::ReservationKind::Migration,
+        host_id: target_host.clone(),
+        host_key_binding_hash: target_hkb_hash,
+        person_id: profile.person_id.clone(),
+        previous_epoch: Some(source_pcs.epoch),
+        previous_state_digest: Some(source_pcs.state_digest.clone()),
+        nonce: cancel_nonce.clone(),
+        issued_at: now,
+        signature: String::new(),
+    }
+    .sign(&profile.r0_seed)
+    .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{}/host-reservations/{}/cancel",
+            fixture.base,
+            reservation.reservation_id().unwrap()
+        ))
+        .json(&cancel)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "migration cancel failed: {text}");
+    let proof: chain_sdk::did_sdk::host_lifecycle::HostProof = serde_json::from_str(&text).unwrap();
+    let receipt = chain_sdk::did_sdk::host_lifecycle::HostReservationCancelReceiptPayload::verify_proof_with_current_recovery_authority(
+        &proof,
+        &[signer_did(0x11)],
+        &cancel_nonce,
+        &did_key_for_seed(&profile.r0_seed),
+    )
+    .unwrap();
+    assert!(receipt.person_tombstone.is_none());
+    let bundle: chain_sdk::did_sdk::host_lifecycle::HostProof = reqwest::get(format!(
+        "{}/person-control-states/{}/host-currentness?nonce={}",
+        fixture.base,
+        profile.person_id,
+        "8d".repeat(32)
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let bundle = chain_sdk::did_sdk::host_lifecycle::HostCurrentnessBundle::verify_proof(
+        &bundle,
+        &[signer_did(0x11)],
+        &"8d".repeat(32),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(bundle.person_control_state.epoch, 1);
+    assert_eq!(
+        bundle.person_control_state.active_host.host_id,
+        profile.host_id
+    );
+    for key in [a1, r1] {
+        let registry: chain_sdk::did_sdk::host_lifecycle::HostProof = reqwest::get(format!(
+            "{}/authority-key-bindings/{key}?nonce={}",
+            fixture.base,
+            "8e".repeat(32)
+        ))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        let status = chain_sdk::did_sdk::host_lifecycle::AuthorityKeyBindingStatus::verify_proof(
+            &registry,
+            &[signer_did(0x11)],
+            &"8e".repeat(32),
+            now_unix(),
+        )
+        .unwrap();
+        assert!(status.binding.unwrap().retired_at.is_some());
+    }
+    let lifecycle: chain_sdk::did_sdk::host_lifecycle::HostProof = reqwest::get(format!(
+        "{}/hosts/{target_host}/lifecycle-status?nonce={}",
+        fixture.base,
+        "8f".repeat(32)
+    ))
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let lifecycle = chain_sdk::did_sdk::host_lifecycle::HostLifecycleStatus::verify_proof(
+        &lifecycle,
+        &[signer_did(0x11)],
+        &"8f".repeat(32),
+        now_unix(),
+    )
+    .unwrap();
+    assert_eq!(
+        lifecycle.host_claim_state,
+        chain_sdk::did_sdk::host_lifecycle::HostClaimState::Retired
+    );
 }
